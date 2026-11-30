@@ -248,12 +248,13 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
     };
     return <div className="admin-grid progress-layout">
     <div className="progress-controls">{state.activities.map(activity => <ActivityControl key={activity.id + ':' + activity.revision} activity={activity} count={state.submittedCount} total={state.participants.length} action={action} busy={busy} field={field} startBlocked={dirty}/>)}</div>
-    <section className="panel share-panel">
-      <div><h2>투표 링크</h2>
+    <details className="panel share-panel">
+      <summary>참가자 입장 주소·QR</summary>
+      <div className="share-panel-content"><div>
         <a className="share-url" href={participantUrl} target="_blank" rel="noreferrer">{participantUrl}</a>
         <button className="secondary" type="button" onClick={copy}>주소 복사</button><Notice>{copied}</Notice>
-      </div>{qr && <img className="qr" src={qr} alt="참가자 입장 주소 QR 코드"/>}
-    </section>
+      </div>{qr && <img className="qr" src={qr} alt="참가자 입장 주소 QR 코드"/>}</div>
+    </details>
     <form id="progress-settings" className="panel progress-settings" onSubmit={saveSettings}>
       <h2>투표 정보</h2>
       <div className="progress-fields">

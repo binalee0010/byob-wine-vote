@@ -605,7 +605,7 @@ test('selected poll route pins admin requests and participant links instead of t
   } finally { app.close(); restore(); }
 });
 
-test('sharing, copying, QR and participant preview all use the short URL returned by the selected poll', async () => {
+test('collapsed native sharing keeps copying, QR and participant preview on the selected poll short URL', async () => {
   const restore = environment(); const previousQr = globalThis.memberQrCalls; const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
   const copied = []; globalThis.memberQrCalls = [];
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { copied.push(value); } } });
@@ -617,7 +617,14 @@ test('sharing, copying, QR and participant preview all use the short URL returne
     assert.equal(header.props.participantUrl, participantUrl);
     assert.equal(nodes(header.type(header.props)).find(node => node.type === 'a' && node.props.children === '참가자 화면 보기 ↗').props.href, participantUrl);
     const node = named(tree, 'Progress'); progress = mount(() => node.type(node.props)); progress.render(); await settle(); const progressTree = progress.render();
+    const disclosure = nodes(progressTree).find(node => node.type === 'details' && node.props.className === 'panel share-panel');
+    assert.ok(disclosure);
+    assert.equal(disclosure.props.open, undefined);
+    assert.equal(disclosure.props.onToggle, undefined);
+    assert.equal(disclosure.key, null);
+    assert.equal(nodes(disclosure).find(node => node.type === 'summary').props.children, '참가자 입장 주소·QR');
     const share = nodes(progressTree).find(node => node.type === 'a' && node.props.className === 'share-url'); assert.equal(share.props.href, participantUrl); assert.equal(share.props.children, participantUrl);
+    assert.ok(nodes(disclosure).includes(share));
     await button(progressTree, '주소 복사').props.onClick(); assert.deepEqual(copied, [participantUrl]); assert.deepEqual(globalThis.memberQrCalls, [participantUrl]);
     assert.equal(nodes(progressTree).find(node => node.type === 'img' && node.props.className === 'qr').props.src, 'data:image/png;base64,c2hvcnQ=');
   } finally { await settle(); progress?.close(); app.close(); globalThis.memberQrCalls = previousQr; if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard); else delete navigator.clipboard; restore(); }
