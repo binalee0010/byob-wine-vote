@@ -905,6 +905,10 @@ async function appManifest(request: Request, env: Env, path: string) {
   });
 }
 async function assetResponse(request: Request, env: Env, path: string) {
+  const roundedTouch = path === '/touch-rounded-180.png' && (request.method === 'GET' || request.method === 'HEAD');
+  const userAgent = request.headers.get('User-Agent') ?? '';
+  if (roundedTouch && !/Android/i.test(userAgent) && /iPhone|iPad|iPod|Macintosh/i.test(userAgent))
+    return new Response(null, { status: 302, headers: { Location: '/apple-touch-icon.png', Vary: 'User-Agent', 'Cache-Control': 'no-store', Pragma: 'no-cache' } });
   const versioned = path === '/assets' || path.startsWith('/assets/');
   if (!versioned && (request.headers.has('If-None-Match') || request.headers.has('If-Modified-Since'))) {
     const headers = new Headers(request.headers);
@@ -917,13 +921,15 @@ async function assetResponse(request: Request, env: Env, path: string) {
   if (html && (versioned || path === '/startup.js')) {
     return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' } });
   }
-  if (!html && path !== '/startup.js') return response;
+  if (!html && path !== '/startup.js' && !roundedTouch) return response;
   const headers = new Headers(response.headers);
+  if (roundedTouch && !headers.get('Vary')?.split(',').some(value => value.trim().toLowerCase() === 'user-agent'))
+    headers.append('Vary', 'User-Agent');
   headers.set('Cache-Control', 'no-store');
   headers.set('Pragma', 'no-cache');
   headers.delete('ETag');
   headers.delete('Last-Modified');
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  return new Response(roundedTouch && request.method === 'HEAD' ? null : response.body, { status: response.status, statusText: response.statusText, headers });
 }
 async function route(request: Request, env: Env): Promise<Response> {
   const path = new URL(request.url).pathname, method = request.method;

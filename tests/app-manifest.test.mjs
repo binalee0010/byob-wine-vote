@@ -25,8 +25,9 @@ function environment() {
 test('app metadata uses approved raster icons, the existing theme and a same-document manifest link', async () => {
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /<link rel="manifest" href="\?app-manifest" vite-ignore\s*\/>/);
-  assert.match(html, /href="\/favicon\.ico\?v=2"/);
-  assert.match(html, /href="\/apple-touch-icon\.png"/);
+  assert.match(html, /<link rel="icon" type="image\/x-icon" sizes="16x16 32x32 48x48" href="\/favicon\.ico\?v=2"\s*\/>/);
+  assert.match(html, /<link rel="icon" type="image\/png" sizes="192x192" href="\/icon-192\.png\?v=2"\s*\/>/);
+  assert.match(html, /<link rel="apple-touch-icon" sizes="180x180" href="\/touch-rounded-180\.png"\s*\/>/);
   assert.ok(!html.includes('.svg'));
   assert.equal(metadata.name, '와인 인기투표'); assert.equal(metadata.short_name, metadata.name);
   assert.equal(metadata.theme_color, '#7b283e'); assert.equal(metadata.display, 'standalone');
@@ -82,7 +83,7 @@ test('manifest flags cannot turn APIs, assets or malformed entry paths into inst
 test('versioned icons keep the existing asset paths and missing manifest metadata fails closed', async () => {
   const { env } = environment(); let assetUrl;
   env.ASSETS.fetch = async request => { assetUrl = new URL(request.url); return new Response('icon-bytes', { headers: { 'Content-Type': 'image/x-icon' } }); };
-  for (const path of ['/favicon.ico?v=2', '/icon-192.png?v=2', '/icon-512.png?v=2', '/apple-touch-icon.png']) {
+  for (const path of ['/favicon.ico?v=2', '/icon-192.png?v=2', '/icon-512.png?v=2', '/touch-rounded-180.png', '/apple-touch-icon.png']) {
     const icon = await worker.fetch(new Request(origin + path), env);
     assert.equal(icon.status, 200); assert.equal(assetUrl.pathname, path.split('?')[0]);
     assert.equal(assetUrl.pathname + assetUrl.search, path); assert.equal(await icon.text(), 'icon-bytes');
@@ -90,4 +91,51 @@ test('versioned icons keep the existing asset paths and missing manifest metadat
   env.ASSETS.fetch = async () => new Response('missing', { status: 404 });
   const response = await worker.fetch(new Request(origin + '/admin?app-manifest'), env);
   assert.equal(response.status, 500); assert.ok(!(await response.text()).includes('App manifest unavailable'));
+});
+
+for (const method of ['GET', 'HEAD']) test(`${method}: rounded touch icons separate Apple and Android responses in either request order`, async () => {
+  const { env } = environment(); const requests = [];
+  env.ASSETS.fetch = async request => {
+    const path = new URL(request.url).pathname; requests.push(path);
+    assert.equal(request.headers.get('If-None-Match'), null);
+    assert.equal(request.headers.get('If-Modified-Since'), null);
+    return new Response(method === 'HEAD' ? null : path === '/touch-rounded-180.png' ? 'rounded' : 'opaque', {
+      headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400', Vary: 'Accept-Encoding', ETag: 'old-icon', 'Last-Modified': 'Mon, 30 Nov 2026 00:00:00 GMT' }
+    });
+  };
+  const apple = [
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',
+    'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)',
+    'Mozilla/5.0 (iPod touch; CPU iPhone OS 18_0 like Mac OS X)',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15',
+  ];
+  const android = ['Mozilla/5.0 (Linux; Android 15) SamsungBrowser/28.0', 'Mozilla/5.0 (Android; Macintosh) SamsungBrowser/28.0', '', null];
+  for (const sequence of [[...apple, ...android], [...android, ...apple]]) for (const userAgent of sequence) {
+    const isApple = apple.includes(userAgent), before = requests.length;
+    const response = await worker.fetch(new Request(origin + '/touch-rounded-180.png', { method, headers: { ...(userAgent === null ? {} : { 'User-Agent': userAgent }), 'If-None-Match': 'old-icon', 'If-Modified-Since': 'Mon, 30 Nov 2026 00:00:00 GMT' } }), env);
+    assert.equal(response.status, isApple ? 302 : 200);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    const vary = response.headers.get('Vary').toLowerCase().split(',').map(value => value.trim());
+    assert.ok(vary.includes('user-agent')); assert.match(response.headers.get('Content-Security-Policy'), /default-src 'self'/);
+    if (isApple) {
+      assert.equal(requests.length, before); assert.equal(response.headers.get('Location'), '/apple-touch-icon.png'); assert.equal(await response.text(), '');
+      const fallback = await worker.fetch(new Request(new URL(response.headers.get('Location'), origin), { method, headers: { 'User-Agent': userAgent } }), env);
+      assert.equal(fallback.status, 200); assert.equal(await fallback.text(), method === 'HEAD' ? '' : 'opaque');
+      assert.equal(fallback.headers.get('Cache-Control'), 'public, max-age=86400');
+    } else {
+      assert.equal(requests.length, before + 1); assert.equal(response.headers.get('Location'), null);
+      assert.ok(vary.includes('accept-encoding')); assert.equal(await response.text(), method === 'HEAD' ? '' : 'rounded');
+    }
+  }
+});
+
+for (const method of ['GET', 'HEAD']) test(`${method}: rounded 304 responses retain User-Agent separation and forbid caching`, async () => {
+  const { env } = environment();
+  env.ASSETS.fetch = async () => new Response(null, { status: 304, headers: { Vary: 'Accept-Encoding, user-agent', 'Cache-Control': 'public, max-age=86400', ETag: 'cached' } });
+  for (const userAgent of ['Mozilla/5.0 Android SamsungBrowser/28.0', '', null]) {
+    const response = await worker.fetch(new Request(origin + '/touch-rounded-180.png', { method, headers: userAgent === null ? {} : { 'User-Agent': userAgent } }), env);
+    assert.equal(response.status, 304); assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Vary').toLowerCase().split(',').filter(value => value.trim() === 'user-agent').length, 1);
+    assert.equal(await response.text(), '');
+  }
 });
