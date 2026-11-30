@@ -892,6 +892,18 @@ async function participantLogin(request: Request, env: Env) {
   return json({ participant }, 200, { 'Set-Cookie': sessionCookie(env, 'participant', token, seconds) });
 }
 
+async function appManifest(request: Request, env: Env, path: string) {
+  if (path !== '/' && !/^\/admin(?:\/p\/[a-z0-9][a-z0-9-]{1,47})?\/?$/.test(path) && !/^\/v\/[a-z0-9][a-z0-9-]{1,47}\/?$/.test(path))
+    fail(404, '앱으로 저장할 수 없는 주소입니다.', 'not_found');
+  if (request.method !== 'GET' && request.method !== 'HEAD') fail(405, '지원하지 않는 요청입니다.', 'method_not_allowed');
+  const template = await env.ASSETS.fetch(new Request(new URL('/site.webmanifest', request.url)));
+  if (!template.ok) throw new Error('App manifest unavailable');
+  const metadata = await template.json<Record<string, unknown>>();
+  const id = path === '/' ? '/' : path.replace(/\/$/, '');
+  return new Response(request.method === 'HEAD' ? null : JSON.stringify({ ...metadata, start_url: path, id, scope: id }), {
+    headers: { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-store', Pragma: 'no-cache' }
+  });
+}
 async function assetResponse(request: Request, env: Env, path: string) {
   const versioned = path === '/assets' || path.startsWith('/assets/');
   if (!versioned && (request.headers.has('If-None-Match') || request.headers.has('If-Modified-Since'))) {
@@ -1014,10 +1026,13 @@ function errorResponse(error: unknown) {
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     let response: Response;
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url), path = url.pathname;
     try {
-      if (env.MEMBERSHIP_REQUIRED === 'true' && !env.SUPERADMIN_EMAIL?.trim()) fail(503, '회원 서비스 설정을 확인해 주세요.', 'members_unconfigured');
-      response = await (env.SUPERADMIN_EMAIL ? memberRoute(request, env, ctx) : route(request, env));
+      if (url.searchParams.has('app-manifest')) response = await appManifest(request, env, path);
+      else {
+        if (env.MEMBERSHIP_REQUIRED === 'true' && !env.SUPERADMIN_EMAIL?.trim()) fail(503, '회원 서비스 설정을 확인해 주세요.', 'members_unconfigured');
+        response = await (env.SUPERADMIN_EMAIL ? memberRoute(request, env, ctx) : route(request, env));
+      }
     }
     catch (error) { response = errorResponse(error); }
     const headers = new Headers(response.headers);
