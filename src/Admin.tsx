@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type InputHTMLAttributes, type MouseEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type InputHTMLAttributes, type MouseEvent } from 'react';
 import QRCode from 'qrcode';
 import { api, apiPath, ApiError, getMemberCsrfToken, statusText, type Activity, type AdminActivity, type AdminState, type Candidate, type Member } from './api';
 import { Notice, PhotoDialog, RankedResultList, Status } from './App';
@@ -25,7 +25,27 @@ export default function Admin({ member, pollSlug, onSettings, onLogout, loggingO
     const [state, setState] = useState<AdminState | null>(null);
     const eventTitle = state?.event.title;
     useEffect(() => { document.title = eventTitle ? `${eventTitle} · 투표 관리` : '투표 관리'; }, [eventTitle]);
-    const [tab, setTab] = useState(0);
+    const [tab, setTab] = useState(() => {
+        const saved = typeof history === 'undefined' ? null : history.state?.byobAdminTab;
+        return saved?.pathname === location.pathname && Number.isInteger(saved.index) && saved.index >= 0 && saved.index < voteTabs.length ? saved.index : 0;
+    });
+    const tabs = useRef<HTMLElement>(null);
+    const tabContent = useRef<HTMLDivElement>(null);
+    const tabScrollPending = useRef(false);
+    useLayoutEffect(() => {
+        if (!tabScrollPending.current) return;
+        tabScrollPending.current = false;
+        if (!tabs.current || !tabContent.current) return;
+        const gap = parseFloat(window.getComputedStyle(tabs.current).marginBottom) || 0;
+        window.scrollTo({ top: Math.max(0, window.scrollY + tabContent.current.getBoundingClientRect().top - tabs.current.getBoundingClientRect().height - gap), behavior: 'instant' });
+    }, [tab]);
+    function changeTab(index: number) {
+        if (index === tab) return;
+        try { history.replaceState({ ...history.state, byobAdminTab: { pathname: location.pathname, index } }, ''); }
+        catch { /* Tab navigation still works when browser history cannot be updated. */ }
+        tabScrollPending.current = true;
+        setTab(index); setMessage(''); setError('');
+    }
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [message, setMessage] = useState('');
@@ -153,10 +173,10 @@ export default function Admin({ member, pollSlug, onSettings, onLogout, loggingO
             ? <section className="panel login-panel"><h2>관리자 로그인</h2><form onSubmit={legacyLogin}><label>비밀번호<input ref={loginInput} type="password" autoComplete="current-password" required value={password} onChange={event => setPassword(event.target.value)}/></label><button className="primary" disabled={busy || !password}>{busy ? '확인 중…' : '로그인'}</button></form></section>
             : !state
             ? connectionError ? <button type="button" onClick={() => { setConnectionError(''); void refresh(); }}>다시 불러오기</button> : <p role="status">내 투표를 불러오고 있습니다…</p>
-            : <><nav className="admin-tabs" aria-label="관리 메뉴">{voteTabs.map((title, index) => <button key={title} aria-current={tab === index ? 'page' : undefined} className={tab === index ? 'active' : ''} onClick={() => { setTab(index); setMessage(''); setError(''); }}>{title}</button>)}</nav>
-    <div hidden={tab !== 0}><Progress state={state} action={action} busy={busy || uploadBusy || !!loggingOut} changePassword={member ? undefined : legacyChangePassword} onResetAll={() => setRegistrationDraftVersion(value => value + 1)} pollSlug={member ? pollSlug : undefined} removePoll={member && pollSlug ? removePoll : undefined}/></div>
-    <div hidden={tab !== 1}><Candidates key={registrationDraftVersion} state={state} action={action} busy={busy} refresh={refresh} onUploadBusy={setUploadBusy}/></div>
-    <div hidden={tab !== 2}><RankedResponses key={state.activities[0].revision} state={state} action={action} busy={busy || uploadBusy}/></div>
+            : <><nav ref={tabs} className="admin-tabs" aria-label="관리 메뉴">{voteTabs.map((title, index) => <button key={title} aria-current={tab === index ? 'page' : undefined} className={tab === index ? 'active' : ''} onClick={() => changeTab(index)}>{title}</button>)}</nav>
+    <div ref={tab === 0 ? tabContent : undefined} hidden={tab !== 0}><Progress state={state} action={action} busy={busy || uploadBusy || !!loggingOut} changePassword={member ? undefined : legacyChangePassword} onResetAll={() => setRegistrationDraftVersion(value => value + 1)} pollSlug={member ? pollSlug : undefined} removePoll={member && pollSlug ? removePoll : undefined}/></div>
+    <div ref={tab === 1 ? tabContent : undefined} hidden={tab !== 1}><Candidates key={registrationDraftVersion} state={state} action={action} busy={busy} refresh={refresh} onUploadBusy={setUploadBusy}/></div>
+    <div ref={tab === 2 ? tabContent : undefined} hidden={tab !== 2}><RankedResponses key={state.activities[0].revision} state={state} action={action} busy={busy || uploadBusy}/></div>
   </>}</main></div>;
 }
 export function Progress({ state, action, busy, changePassword, onResetAll, pollSlug, removePoll }: {

@@ -267,6 +267,8 @@ body{padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inse
   .progress-layout { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 650px) {
+  .admin-header-actions { font-size: 14px; }
+  .admin-tabs button { font-size: 14px; }
   .progress-settings > .primary { width: 100%; }
 }
 @media (max-width: 420px) {

@@ -508,6 +508,72 @@ test('standalone poll administration does not offer member poll deletion', async
   } finally { await settle(); progress?.close(); app.close(); restore(); }
 });
 
+test('host tab changes reveal the new panel below the full menu without jumping on polling or reselection', async () => {
+  const restore = environment(); const polls = []; const scrolls = []; const replacements = [];
+  globalThis.location.pathname = '/admin/p/managed-poll';
+  globalThis.history.state = { existing: 'preserved' };
+  globalThis.history.replaceState = state => { globalThis.history.state = state; replacements.push(state); };
+  globalThis.window.setTimeout = fn => { polls.push(fn); return polls.length; };
+  globalThis.window.getComputedStyle = () => ({ marginBottom: '22px' });
+  globalThis.window.scrollY = 700;
+  globalThis.window.scrollTo = options => { scrolls.push(options); };
+  globalThis.fetch = async () => Response.json({ event: { title: '예시 투표' }, activities: [{ id: 'byob', revision: 1 }], participants: [], candidates: [], submittedCount: 0 });
+  const app = mount(() => uploadApi.Admin({ member: member(), pollSlug: 'managed-poll' }));
+  const panels = tree => nodes(tree).filter(node => node.type === 'div' && typeof node.props.hidden === 'boolean');
+  try {
+    app.render(); await settle(); let tree = app.render();
+    assert.deepEqual(scrolls, []);
+    const menu = nodes(tree).find(node => node.props?.className === 'admin-tabs');
+    menu.props.ref.current = { getBoundingClientRect: () => ({ height: 58 }) };
+    panels(tree)[0].props.ref.current = { getBoundingClientRect: () => ({ top: -380 }) };
+    const children = panels(tree).map(node => node.props.children.type);
+    for (const [label, index] of [['후보 등록', 1], ['투표 결과', 2], ['투표 진행', 0]]) {
+      button(tree, label).props.onClick(); tree = app.render();
+      assert.deepEqual(panels(tree).map(node => node.props.hidden), [0, 1, 2].map(value => value !== index));
+      assert.deepEqual(panels(tree).map(node => node.props.children.type), children);
+      assert.deepEqual(scrolls.at(-1), { top: 240, behavior: 'instant' });
+      assert.equal(nodes(tree).filter(node => node.props?.['aria-current'] === 'page').length, 1);
+      const count = scrolls.length;
+      button(tree, label).props.onClick(); tree = app.render();
+      await polls.shift()(); tree = app.render();
+      assert.equal(scrolls.length, count);
+    }
+    assert.equal(replacements.length, 3);
+    assert.deepEqual(globalThis.history.state, { existing: 'preserved', byobAdminTab: { pathname: location.pathname, index: 0 } });
+    globalThis.window.scrollY = 0;
+    panels(tree)[0].props.ref.current = { getBoundingClientRect: () => ({ top: 40 }) };
+    button(tree, '투표 결과').props.onClick(); tree = app.render();
+    assert.equal(scrolls.at(-1).top, 0);
+    app.close();
+    const returned = mount(() => uploadApi.Admin({ member: member(), pollSlug: 'managed-poll' }));
+    try {
+      const count = scrolls.length;
+      returned.render(); await settle(); tree = returned.render();
+      assert.deepEqual(panels(tree).map(node => node.props.hidden), [true, true, false]);
+      assert.equal(scrolls.length, count);
+    } finally { returned.close(); }
+  } finally { app.close(); restore(); }
+});
+
+test('host tab history is scoped to its poll and rejects invalid indexes while navigation tolerates unavailable history', async () => {
+  const restore = environment();
+  globalThis.location.pathname = '/admin/p/current';
+  globalThis.fetch = async () => Response.json({ event: { title: '예시 투표' }, activities: [{ id: 'byob', revision: 1 }], participants: [], candidates: [], submittedCount: 0 });
+  try {
+    for (const saved of [{ pathname: '/admin/p/other', index: 2 }, { pathname: location.pathname, index: -1 }, { pathname: location.pathname, index: 3 }, { pathname: location.pathname, index: '2' }, { pathname: location.pathname, index: 1.5 }, null]) {
+      globalThis.history.state = { byobAdminTab: saved };
+      globalThis.history.replaceState = () => { throw new Error('unavailable'); };
+      const app = mount(() => uploadApi.Admin({ member: member(), pollSlug: 'current' }));
+      try {
+        app.render(); await settle(); let tree = app.render();
+        assert.equal(button(tree, '투표 진행').props['aria-current'], 'page');
+        button(tree, '투표 결과').props.onClick(); tree = app.render();
+        assert.equal(button(tree, '투표 결과').props['aria-current'], 'page');
+      } finally { app.close(); }
+    }
+  } finally { restore(); }
+});
+
 test('poll list reloads failed reads and ends an expired member session without creating', async () => {
   const restore = environment(); let calls = 0; let ended = 0;
   globalThis.fetch = async () => { calls++; return calls === 1 ? Response.json({ error: '연결 실패' }, { status: 503 }) : Response.json({ error: '로그인 필요' }, { status: 401 }); };

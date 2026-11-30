@@ -1,0 +1,312 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+
+const require = createRequire(import.meta.url);
+const bundle = await build({ stdin: { contents: `export {default as App} from './App';`, resolveDir: fileURLToPath(new URL('../src', import.meta.url)), loader: 'tsx' }, bundle: true, write: false, format: 'esm', platform: 'browser', plugins: [{ name: 'participant-hooks', setup(builder) {
+  builder.onResolve({ filter: /^react$/ }, () => ({ path: 'hooks', namespace: 'test' }));
+  builder.onLoad({ filter: /^hooks$/, namespace: 'test' }, () => ({ contents: `export const useState=v=>globalThis.participantHooks.state(v);export const useRef=v=>globalThis.participantHooks.memo(()=>({current:v}),[]);export const useEffect=(fn,deps)=>globalThis.participantHooks.effect(fn,deps);export const useLayoutEffect=useEffect;export const useCallback=(fn,deps)=>globalThis.participantHooks.memo(()=>fn,deps);export const useMemo=(fn,deps)=>globalThis.participantHooks.memo(fn,deps);export const useId=()=>globalThis.participantHooks.memo(()=> 'participant',[]);` }));
+  builder.onResolve({ filter: /^react\/jsx-runtime$/ }, ({ path }) => ({ path: pathToFileURL(require.resolve(path)).href, external: true }));
+} }] });
+const { App } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+const nodes = tree => !tree || typeof tree !== 'object' ? [] : Array.isArray(tree) ? tree.flatMap(nodes) : [tree, ...nodes(tree.props?.children)];
+const named = (tree, name) => nodes(tree).find(node => node.type?.name === name);
+const settle = () => new Promise(resolve => setImmediate(resolve));
+function mount(render) {
+  let cursor = 0; const slots = [], pending = [];
+  const changed = (a, b) => !a || !b || a.length !== b.length || a.some((value, index) => !Object.is(value, b[index]));
+  const hooks = {
+    state(initial) { const index = cursor++; if (!(index in slots)) slots[index] = { value: typeof initial === 'function' ? initial() : initial }; return [slots[index].value, value => { slots[index].value = typeof value === 'function' ? value(slots[index].value) : value; }]; },
+    memo(fn, deps) { const index = cursor++; if (!slots[index] || changed(slots[index].deps, deps)) slots[index] = { value: fn(), deps }; return slots[index].value; },
+    effect(fn, deps) { const index = cursor++; if (!slots[index] || changed(slots[index].deps, deps)) { const previous = slots[index]; slots[index] = { deps }; pending.push(() => { previous?.cleanup?.(); slots[index].cleanup = fn(); }); } },
+  };
+  return { render() { cursor = 0; globalThis.participantHooks = hooks; const tree = render(); pending.splice(0).forEach(run => run()); return tree; }, close() { slots.forEach(slot => slot.cleanup?.()); } };
+}
+function environment(method = 'winner', saved = null) {
+  const previous = Object.fromEntries(['window', 'document', 'fetch', 'location', 'sessionStorage', 'clearTimeout', 'participantHooks'].map(key => [key, globalThis[key]]));
+  const polls = [], timers = new Map(), storage = new Map(), requests = []; let nextTimer = 0;
+  globalThis.sessionStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
+  globalThis.window = { setTimeout(fn, delay) { const id = ++nextTimer; if (delay === 3000) { polls.push(id); timers.set(id, fn); } return id; }, clearTimeout(id) { timers.delete(id); }, requestAnimationFrame() {} };
+  globalThis.clearTimeout = window.clearTimeout;
+  globalThis.document = { getElementById: () => null };
+  globalThis.location = { pathname: '/v/poll' };
+  const state = {
+    activity: { id: 'byob', title: '질문', revision: 2, status: 'open', started: true, published: false, resultVisibility: 'private', votingMethod: method, rankPoints: [5, 2] },
+    participant: { id: 'joined', name: '참가자', submitted: { byob: !!saved } },
+    saved, bootstrapFailure: false, saveFailure: false,
+  };
+  const candidates = ['a', 'b', 'c'].map((id, index) => ({ id, name: id, number: index + 1, photoUrl: null }));
+  globalThis.fetch = async (path, init) => {
+    requests.push([path, init.method, init.body && JSON.parse(init.body)]);
+    if (path.endsWith('/bootstrap')) return state.bootstrapFailure ? Response.json({ error: '연결 오류' }, { status: 503 }) : Response.json({ event: { title: '모임' }, activities: [state.activity], participant: state.participant, admin: false });
+    if (path.endsWith('/session') && init.method === 'DELETE') { state.participant = null; return Response.json({ ok: true }); }
+    if (init.method === 'GET') return Response.json({ activity: state.activity, candidates, selectionCount: method === 'full' ? 3 : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
+    if (state.saveFailure) return Response.json({ error: '실제 저장 실패' }, { status: 503 });
+    state.saved = JSON.parse(init.body).ranking;
+    state.participant = { ...state.participant, submitted: { byob: true } };
+    return Response.json({ ok: true });
+  };
+  return { state, storage, polls, requests, async poll() { let id; do { id = polls.shift(); } while (id !== undefined && !timers.has(id)); assert.ok(id !== undefined, 'an active poll is scheduled'); const fn = timers.get(id); timers.delete(id); await fn(); await settle(); }, restore() { Object.assign(globalThis, previous); } };
+}
+function screen() {
+  const entry = mount(App), node = entry.render();
+  const app = mount(() => node.type(node.props));
+  let rankedNode, ranked, answerNode, answer, key;
+  return {
+    render() {
+      const appTree = app.render(); rankedNode = named(appTree, 'RankedVote');
+      if (key !== rankedNode?.key) { answer?.close(); ranked?.close(); answer = ranked = undefined; key = rankedNode?.key; }
+      if (!rankedNode) return { appTree };
+      ranked ??= mount(() => rankedNode.type(rankedNode.props));
+      answerNode = named(ranked.render(), 'AnswerForm');
+      if (!answerNode) { answer?.close(); answer = undefined; return { appTree, key }; }
+      answer ??= mount(() => answerNode.type(answerNode.props));
+      return { appTree, key, tree: answer.render() };
+    },
+    close() { answer?.close(); ranked?.close(); app.close(); entry.close(); },
+  };
+}
+async function open() { const app = screen(); app.render(); await settle(); app.render(); await settle(); app.render(); return app; }
+function choose(app, method) {
+  const ballot = named(app.render().tree, method === 'winner' ? 'SingleWineBallot' : method === 'full' ? 'RankedBallot' : 'CustomRankBallot');
+  if (method === 'winner') ballot.props.onSelect('b');
+  else if (method === 'full') { ballot.props.onMove('b', 0); ballot.props.onMove('c', 1); }
+  else { ballot.props.onSelect('b', 0); ballot.props.onSelect('c', 1); }
+  app.render();
+  return method === 'winner' ? ['b'] : method === 'full' ? ['b', 'c', 'a'] : ['b', 'c'];
+}
+function ranking(app, method) {
+  const ballot = named(app.render().tree, method === 'winner' ? 'SingleWineBallot' : method === 'full' ? 'RankedBallot' : 'CustomRankBallot');
+  return method === 'winner' ? ballot.props.selectedId ? [ballot.props.selectedId] : [] : ballot.props.ranking;
+}
+const submit = app => nodes(app.render().tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+const hasText = (app, text) => JSON.stringify(app.render().tree).includes(text);
+
+for (const method of ['winner', 'full', 'custom']) for (const submitted of [false, true]) test(`${method}: ordinary polls and result audience changes preserve ${submitted ? 'edited submitted' : 'unsubmitted'} draft without remounting`, async () => {
+  const saved = submitted ? method === 'winner' ? ['a'] : method === 'full' ? ['a', 'b', 'c'] : ['a', 'b'] : null;
+  const env = environment(method, saved); let app;
+  try {
+    app = await open(); const key = app.render().key, expected = choose(app, method);
+    for (const resultVisibility of ['private', 'participants', 'public', 'private']) {
+      env.state.activity = { ...env.state.activity, resultVisibility };
+      await env.poll(); assert.equal(app.render().key, key); assert.deepEqual(ranking(app, method), expected);
+    }
+    assert.equal(env.requests.filter(([path]) => path.endsWith('/activities/byob')).length, 1);
+    assert.deepEqual(env.state.saved, saved);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const method of ['winner', 'full', 'custom']) test(`${method}: reload restores only the tab draft and successful submission removes it`, async () => {
+  const env = environment(method); let app;
+  try {
+    app = await open(); const expected = choose(app, method);
+    assert.equal(env.storage.size, 1); app.close(); app = await open();
+    assert.deepEqual(ranking(app, method), expected);
+    await submit(app); app.render(); assert.equal(env.storage.size, 0); assert.deepEqual(env.state.saved, expected);
+    assert.deepEqual(env.requests.find(([, verb]) => verb === 'PUT')[2], { ranking: expected, revision: 2, expectedParticipantId: 'joined' });
+    app.close(); app = await open(); assert.deepEqual(ranking(app, method), expected);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('partial custom drafts preserve empty rank slots across reload', async () => {
+  const env = environment('custom'); let app;
+  try {
+    app = await open(); named(app.render().tree, 'CustomRankBallot').props.onSelect('c', 1); app.render(); app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'custom'), ['', 'c']);
+    assert.equal(nodes(app.render().tree).find(node => node.type === 'button' && node.props.className === 'primary').props.disabled, true);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a selection is persisted before another render or effect can run', async () => {
+  const env = environment('custom'); let app;
+  try {
+    app = await open(); named(app.render().tree, 'CustomRankBallot').props.onSelect('c', 1);
+    assert.deepEqual(JSON.parse([...env.storage.values()][0]).ranking, ['', 'c']);
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'custom'), ['', 'c']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('drafts are isolated by poll, revision and participant; identity change and logout clear the previous draft', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner'); const [key, draft] = [...env.storage][0]; app.close();
+    location.pathname = '/v/another'; app = await open(); assert.deepEqual(ranking(app, 'winner'), []); app.close();
+    location.pathname = '/v/poll'; env.state.activity = { ...env.state.activity, revision: 3 }; app = await open(); assert.deepEqual(ranking(app, 'winner'), []); app.close();
+    env.state.activity = { ...env.state.activity, revision: 2 }; env.state.participant = { id: 'another', name: '다른 참가자' }; app = await open(); assert.deepEqual(ranking(app, 'winner'), []); app.close();
+    env.state.participant = { id: 'joined', name: '참가자' }; app = await open(); assert.deepEqual(ranking(app, 'winner'), ['b']);
+    env.state.participant = { id: 'another', name: '다른 참가자' }; await env.poll(); app.render(); await settle(); app.render();
+    assert.equal(env.storage.has(key), false); assert.deepEqual(ranking(app, 'winner'), []);
+    choose(app, 'winner'); assert.equal(env.storage.size, 1);
+    await nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '로그아웃').props.onClick();
+    assert.equal(env.storage.size, 0); app.render();
+    assert.equal(env.storage.size, 0); assert.equal(env.state.participant, null);
+    assert.ok(draft.includes('"b"'));
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a round reset clears the current tab draft and never restores it in the new round', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner');
+    env.state.activity = { ...env.state.activity, revision: 3 }; env.state.participant = null;
+    await env.poll(); app.render(); assert.equal(env.storage.size, 0);
+    env.state.participant = { id: 'joined', name: '참가자' }; await env.poll(); app.render(); await settle(); app.render();
+    assert.deepEqual(ranking(app, 'winner'), []);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a newer server submission supersedes a stale tab draft without writing to the server', async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    app = await open(); choose(app, 'winner'); app.close(); env.state.saved = ['c']; app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['c']); assert.equal(env.storage.size, 0);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('separate tab storage keeps two drafts independent without submitting either one', async () => {
+  const env = environment(); let app;
+  const firstStorage = sessionStorage, secondDrafts = new Map();
+  const secondStorage = { getItem: key => secondDrafts.get(key) ?? null, setItem: (key, value) => secondDrafts.set(key, value), removeItem: key => secondDrafts.delete(key) };
+  try {
+    app = await open(); choose(app, 'winner'); app.close();
+    globalThis.sessionStorage = secondStorage; app = await open(); assert.deepEqual(ranking(app, 'winner'), []);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c'); app.close();
+    globalThis.sessionStorage = firstStorage; app = await open(); assert.deepEqual(ranking(app, 'winner'), ['b']); app.close();
+    globalThis.sessionStorage = secondStorage; app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a delayed submission blocks identity remounts, then a newer draft survives reload after saving completes', async () => {
+  const env = environment(); let app, release;
+  const originalFetch = fetch;
+  globalThis.fetch = (path, init) => init.method === 'PUT' ? new Promise(resolve => { release = async () => resolve(await originalFetch(path, init)); }) : originalFetch(path, init);
+  try {
+    app = await open(); choose(app, 'winner'); const key = app.render().key;
+    const saving = submit(app); const tree = app.render().appTree;
+    const changeName = nodes(tree).find(node => node.type === 'button' && node.props.children === '이름 변경');
+    const logout = nodes(tree).find(node => node.type === 'button' && node.props.children === '로그아웃');
+    assert.equal(changeName.props.disabled, true); assert.equal(logout.props.disabled, true);
+    changeName.props.onClick(); await logout.props.onClick();
+    assert.equal(app.render().key, key); assert.ok(app.render().tree);
+    assert.equal(named(app.render().tree, 'SingleWineBallot').props.disabled, true);
+    assert.equal(env.requests.filter(([path]) => path.endsWith('/session')).length, 0);
+    await release(); await saving; app.render();
+    assert.equal(nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경').props.disabled, false);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']); assert.deepEqual(env.state.saved, ['b']);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const commitBeforeResponse of [true, false]) test(`closing and reopening the same round waits for the previous submission before loading an editable ballot (${commitBeforeResponse ? 'committed response delayed' : 'commit delayed'})`, async () => {
+  const env = environment(); let app, release;
+  const originalFetch = fetch;
+  globalThis.fetch = async (path, init) => {
+    if (init.method !== 'PUT') return originalFetch(path, init);
+    const response = commitBeforeResponse ? await originalFetch(path, init) : null;
+    return new Promise(resolve => { release = async () => resolve(response ?? await originalFetch(path, init)); });
+  };
+  try {
+    app = await open(); choose(app, 'winner'); const saving = submit(app); await settle(); app.render();
+    assert.deepEqual(env.state.saved, commitBeforeResponse ? ['b'] : null);
+    env.state.activity = { ...env.state.activity, status: 'closed' }; await env.poll(); app.render();
+    env.state.activity = { ...env.state.activity, status: 'open' }; await env.poll(); app.render(); await settle();
+    const before = app.render().tree, ballot = named(before, 'SingleWineBallot');
+    assert.ok(!ballot || ballot.props.disabled, 'the replacement form must wait for the previous submission');
+    assert.equal(env.requests.filter(([path]) => path.endsWith('/activities/byob')).length, 1, 'a replacement form must not load an outdated server ballot');
+    await release(); await saving; app.render(); await settle(); app.render();
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    app.render(); env.state.saveFailure = true;
+    const failed = submit(app); await settle(); app.render(); await release(); await failed; app.render(); await settle(); app.render();
+    assert.equal(hasText(app, '실제 저장 실패'), true, 'resuming an old submission cannot make future submissions reset the form');
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']); assert.deepEqual(env.state.saved, ['b']);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const changedScope of ['round', 'participant']) test(`an old ${changedScope} submission cannot unlock or overwrite a newer scope submission`, async () => {
+  const env = environment(); let app;
+  const originalFetch = fetch, releases = [];
+  globalThis.fetch = async (path, init) => {
+    const response = await originalFetch(path, init);
+    return init.method === 'PUT' ? new Promise(resolve => { releases.push(() => resolve(response)); }) : response;
+  };
+  try {
+    app = await open(); choose(app, 'winner'); const first = submit(app); await settle(); app.render();
+    env.state.activity = { ...env.state.activity, revision: changedScope === 'round' ? 3 : 2 };
+    env.state.participant = { id: changedScope === 'participant' ? 'another' : 'joined', name: '현재 참가자', submitted: { byob: false } };
+    env.state.saved = null;
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.equal(named(app.render().tree, 'SingleWineBallot').props.disabled, false, 'an old scope cannot lock the new scope');
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c'); app.render();
+    const second = submit(app); await settle(); app.render();
+    releases[0](); await first; app.render();
+    assert.equal(named(app.render().tree, 'SingleWineBallot').props.disabled, true, 'ending an old request cannot unlock the current request');
+    assert.equal(nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경').props.disabled, true);
+    assert.deepEqual(ranking(app, 'winner'), ['c']); assert.deepEqual(env.state.saved, ['c']);
+    releases[1](); await second; app.render();
+    assert.equal(named(app.render().tree, 'SingleWineBallot').props.disabled, false);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('a');
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['a']); assert.deepEqual(env.state.saved, ['c']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('corrupt or incompatible local drafts and blocked storage never prevent server ballots loading', async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    app = await open(); choose(app, 'winner'); const key = [...env.storage.keys()][0]; app.close();
+    for (const value of ['{invalid', JSON.stringify({ method: 'winner', count: 1, submittedRanking: ['a'], ranking: ['missing'] }), JSON.stringify({ method: 'full', count: 3, submittedRanking: ['a'], ranking: ['b'] })]) {
+      env.storage.set(key, value); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['a']); app.close();
+    }
+    globalThis.sessionStorage = { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('full'); }, removeItem() { throw new Error('blocked'); } };
+    app = await open(); assert.deepEqual(ranking(app, 'winner'), ['a']); choose(app, 'winner'); await submit(app); assert.deepEqual(env.state.saved, ['b']);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const method of ['winner', 'full', 'custom']) for (const previouslySubmitted of [false, true]) test(`${method}: a fresh successful poll clears only the post-save confirmation warning (${previouslySubmitted ? 'update' : 'first submission'})`, async () => {
+  const saved = previouslySubmitted ? method === 'winner' ? ['a'] : method === 'full' ? ['a', 'b', 'c'] : ['a', 'b'] : null;
+  const env = environment(method, saved); let app;
+  try {
+    app = await open(); choose(app, method); env.state.bootstrapFailure = true; await submit(app);
+    assert.equal(hasText(app, '투표는 저장됐지만'), true);
+    assert.equal(hasText(app, '제출 완료'), false);
+    // An old submitted=true flag cannot confirm this update before another successful response.
+    app.render(); assert.equal(hasText(app, '투표는 저장됐지만'), true);
+    env.state.bootstrapFailure = false; await env.poll(); app.render();
+    assert.equal(hasText(app, '투표는 저장됐지만'), false);
+    assert.equal(hasText(app, '제출 완료'), true);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 1);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a successful poll cannot hide a new draft save failure after an earlier confirmation warning', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner'); env.state.bootstrapFailure = true; await submit(app); app.render();
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c'); app.render();
+    env.state.saveFailure = true; await submit(app); app.render();
+    env.state.bootstrapFailure = false; await env.poll(); app.render();
+    assert.equal(hasText(app, '실제 저장 실패'), true); assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.equal(hasText(app, '투표를 저장했어요.'), false); assert.deepEqual(env.state.saved, ['b']);
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('confirmation recovery preserves a newer unsaved draft and never presents it as saved', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner'); env.state.bootstrapFailure = true; await submit(app); app.render();
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c'); app.render();
+    env.state.bootstrapFailure = false; env.state.participant = { ...env.state.participant, submitted: { byob: false } };
+    await env.poll(); app.render(); assert.equal(hasText(app, '투표는 저장됐지만'), true);
+    env.state.participant = { ...env.state.participant, submitted: { byob: true } };
+    await env.poll(); app.render(); assert.equal(hasText(app, '투표는 저장됐지만'), false);
+    assert.equal(hasText(app, '투표를 저장했어요.'), false); assert.deepEqual(ranking(app, 'winner'), ['c']);
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']); assert.deepEqual(env.state.saved, ['b']);
+  } finally { app?.close(); env.restore(); }
+});
