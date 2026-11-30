@@ -33,12 +33,14 @@ export function dragGhostTransform(x: number, y: number, offsetX: number, offset
   return `translate3d(${x - offsetX}px, ${y - offsetY}px, 0)`;
 }
 
-export function dragPreviewSlot(index: number, source: number, target: number) {
-  if (source < 0 || target < 0) return index;
-  if (index === source) return target;
-  if (source < index && index <= target) return index - 1;
-  if (target <= index && index < source) return index + 1;
-  return index;
+export function dragPreviewOffset(index: number, source: number, target: number, rows: Pick<HTMLElement, 'offsetTop' | 'offsetHeight'>[]) {
+  if (!rows[source] || !rows[target] || source === target) return 0;
+  const start = rows[source], end = rows[target];
+  if (index === source) return end.offsetTop - start.offsetTop + (source < target ? end.offsetHeight - start.offsetHeight : 0);
+  const gap = rows[1].offsetTop - rows[0].offsetTop - rows[0].offsetHeight;
+  if (source < index && index <= target) return -start.offsetHeight - gap;
+  if (target <= index && index < source) return start.offsetHeight + gap;
+  return 0;
 }
 
 export function dragScrollDelta(bounds: Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'>, x: number, y: number, viewportHeight: number, elapsed: number) {
@@ -156,7 +158,7 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
   function liftDrag(active: Drag) {
     const { width, height } = active.row.getBoundingClientRect();
     const ghost = document.createElement('div');
-    ghost.className = 'rank-row rank-ghost' + (compact ? ' custom-rank-summary-row' : '');
+    ghost.className = 'rank-row rank-ghost' + (!compact && !active.candidate.photoUrl ? ' candidate-no-photo' : '') + (compact ? ' custom-rank-summary-row' : '');
     ghost.setAttribute('aria-hidden', 'true');
     ghost.inert = true;
     // Copy the row once so the preview can follow the pointer without rendering the ballot on every move.
@@ -193,6 +195,7 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
   }
 
   const sourceIndex = draggedId ? ordered.indexOf(draggedId) : -1;
+  const rowOffsets = draggedId && list.current ? Array.from(list.current.children, row => ({ offsetTop: (row as HTMLElement).offsetTop, offsetHeight: (row as HTMLElement).offsetHeight })) : [];
   const rows = <ol className={'rank-list' + (compact ? ' custom-rank-summary' : '') + (draggedId ? ' rank-preview' : '')} ref={list} role="list" aria-label={compact ? '선택한 순위' : undefined} onClickCapture={event => {
       if (suppressClick.current && event.detail !== 0) {
         event.preventDefault();
@@ -203,9 +206,9 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
         const candidate = byId.get(id)!;
         const place = compact ? ranking.indexOf(id) : index;
         const movable = !disabled && ordered.length > 1;
-        const shift = dragPreviewSlot(index, sourceIndex, dropIndex) - index;
-        const shiftStyle = shift ? { transform: `translateY(calc(${shift} * (var(--rank-row-height) + var(--rank-row-gap))))` } : undefined;
-        return <li className={'rank-row' + (movable ? ' rank-movable' : '') + (index === sourceIndex ? ' rank-placeholder' : '')}
+        const shift = dragPreviewOffset(index, sourceIndex, dropIndex, rowOffsets);
+        const shiftStyle = shift ? { transform: `translateY(${shift}px)` } : undefined;
+        return <li className={'rank-row' + (!compact && !candidate.photoUrl ? ' candidate-no-photo' : '') + (movable ? ' rank-movable' : '') + (index === sourceIndex ? ' rank-placeholder' : '')}
           style={shiftStyle} key={id} onPointerDown={e => startDrag(e, candidate)} onPointerMove={updateDrag}
           onPointerUp={e => endDrag(e, true)} onPointerCancel={e => endDrag(e)} onLostPointerCapture={e => endDrag(e)}>
           <div className={movable ? 'rank-grip can-drag' : 'rank-grip'}>

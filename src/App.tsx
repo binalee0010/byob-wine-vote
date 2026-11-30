@@ -294,7 +294,7 @@ export function SingleWineBallot({ candidates, selectedId, disabled, onSelect, o
     return <fieldset className="compact-single-ballot">
     <legend>와인 선택</legend>
     <ul className="ranked-result-list" role="list">
-      {candidates.map(candidate => <li className={'single-choice-row' + (selectedId === candidate.id ? ' selected' : '')} key={candidate.id}>
+      {candidates.map(candidate => <li className={'single-choice-row' + (!candidate.photoUrl ? ' candidate-no-photo' : '') + (selectedId === candidate.id ? ' selected' : '')} key={candidate.id}>
         <CandidatePhoto candidate={candidate} onPhoto={onPhoto} compact/>
         <label className="single-choice-label">
           <span className="ranked-result-wine"><small>와인 {candidate.number}</small><strong>{candidate.name}</strong></span>
@@ -319,7 +319,7 @@ export function CustomRankBallot({ candidates, ranking, rankPoints, disabled, on
     <p className="rank-draft" role="status">{ranking.filter(Boolean).length} / {rankPoints.length}개 선택</p>
     {ranking.some(Boolean) && <RankedBallot candidates={candidates} ranking={ranking} rankPoints={rankPoints} compact submitted={false} disabled={disabled} onMove={onMove} onDragMove={onDragMove} onPhoto={onPhoto}/>}
     <ul className="ranked-result-list" role="list">
-      {candidates.map(candidate => <li className="custom-rank-row" key={candidate.id}>
+      {candidates.map(candidate => <li className={'custom-rank-row' + (!candidate.photoUrl ? ' candidate-no-photo' : '')} key={candidate.id}>
         <CandidatePhoto candidate={candidate} onPhoto={onPhoto} compact/>
         <div className="ranked-result-wine"><small>와인 {candidate.number}</small><strong>{candidate.name}</strong></div>
         <select className="activity-reveal-select" aria-label={candidate.name + ' 순위'} disabled={disabled} value={ranking.includes(candidate.id) ? ranking.indexOf(candidate.id) : ''} onChange={event => onSelect(candidate.id, event.target.value === '' ? null : Number(event.target.value))}>
@@ -338,7 +338,7 @@ export function RankedResultList({ rows, onPhoto, method = 'full', nameEditor }:
 }) {
     const ranks = rows.map(row => row.rank);
     return <ol className="ranked-result-list" role="list" aria-label={method === 'winner' ? '와인별 순위와 득표수' : '와인별 순위와 총점'}>
-    {rows.map(row => <li className="ranked-result-row" key={row.candidateId}>
+    {rows.map(row => <li className={'ranked-result-row' + (!row.photoUrl ? ' candidate-no-photo' : '')} key={row.candidateId}>
       <strong className="ranked-result-rank">{rankLabel(row.rank, ranks)}</strong>
       <CandidatePhoto candidate={{ ...row, id: row.candidateId }} onPhoto={onPhoto} compact/>
       <div className="ranked-result-wine"><small>와인 {row.number}</small>{nameEditor ? nameEditor(row) : <strong>{row.name}</strong>}</div>
