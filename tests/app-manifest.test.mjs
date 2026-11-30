@@ -25,14 +25,14 @@ function environment() {
 test('app metadata uses approved raster icons, the existing theme and a same-document manifest link', async () => {
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /<link rel="manifest" href="\?app-manifest" vite-ignore\s*\/>/);
-  assert.match(html, /href="\/favicon\.ico"/);
+  assert.match(html, /href="\/favicon\.ico\?v=2"/);
   assert.match(html, /href="\/apple-touch-icon\.png"/);
   assert.ok(!html.includes('.svg'));
   assert.equal(metadata.name, '와인 인기투표'); assert.equal(metadata.short_name, metadata.name);
   assert.equal(metadata.theme_color, '#7b283e'); assert.equal(metadata.display, 'standalone');
   assert.deepEqual(metadata.icons, [
-    { src: '/icon-192.png', sizes: '192x192', type: 'image/png' },
-    { src: '/icon-512.png', sizes: '512x512', type: 'image/png' },
+    { src: '/icon-192.png?v=2', sizes: '192x192', type: 'image/png' },
+    { src: '/icon-512.png?v=2', sizes: '512x512', type: 'image/png' },
   ]);
 });
 
@@ -79,11 +79,14 @@ test('manifest flags cannot turn APIs, assets or malformed entry paths into inst
   assert.equal(assets.length, 0);
 });
 
-test('ordinary static requests keep the existing asset path and missing manifest metadata fails closed', async () => {
-  const { env } = environment(); let assetPath;
-  env.ASSETS.fetch = async request => { assetPath = new URL(request.url).pathname; return new Response('icon-bytes', { headers: { 'Content-Type': 'image/x-icon' } }); };
-  const icon = await worker.fetch(new Request(origin + '/favicon.ico?v=1'), env);
-  assert.equal(icon.status, 200); assert.equal(assetPath, '/favicon.ico'); assert.equal(await icon.text(), 'icon-bytes');
+test('versioned icons keep the existing asset paths and missing manifest metadata fails closed', async () => {
+  const { env } = environment(); let assetUrl;
+  env.ASSETS.fetch = async request => { assetUrl = new URL(request.url); return new Response('icon-bytes', { headers: { 'Content-Type': 'image/x-icon' } }); };
+  for (const path of ['/favicon.ico?v=2', '/icon-192.png?v=2', '/icon-512.png?v=2', '/apple-touch-icon.png']) {
+    const icon = await worker.fetch(new Request(origin + path), env);
+    assert.equal(icon.status, 200); assert.equal(assetUrl.pathname, path.split('?')[0]);
+    assert.equal(assetUrl.pathname + assetUrl.search, path); assert.equal(await icon.text(), 'icon-bytes');
+  }
   env.ASSETS.fetch = async () => new Response('missing', { status: 404 });
   const response = await worker.fetch(new Request(origin + '/admin?app-manifest'), env);
   assert.equal(response.status, 500); assert.ok(!(await response.text()).includes('App manifest unavailable'));
