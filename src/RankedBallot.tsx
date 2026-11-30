@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
 import type { Candidate } from './api';
-import CandidatePhoto from './CandidatePhoto';
+import CandidatePhoto, { candidatePhotoClass } from './CandidatePhoto';
 
 type Props = {
   candidates: Candidate[];
@@ -62,6 +62,7 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
   const [announcement, setAnnouncement] = useState('');
   const byId = new Map(candidates.map(candidate => [candidate.id, candidate]));
   const ordered = compact ? ranking.filter(Boolean) : ranking;
+  const hasPhotos = !compact && ordered.some(id => byId.get(id)?.photoUrl);
 
   useLayoutEffect(() => {
     const button = focusAfterMove.current;
@@ -158,7 +159,7 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
   function liftDrag(active: Drag) {
     const { width, height } = active.row.getBoundingClientRect();
     const ghost = document.createElement('div');
-    ghost.className = 'rank-row rank-ghost' + (!compact && !active.candidate.photoUrl ? ' candidate-no-photo' : '') + (compact ? ' custom-rank-summary-row' : '');
+    ghost.className = active.row.className + ' rank-ghost' + (compact ? ' custom-rank-summary-row' : '');
     ghost.setAttribute('aria-hidden', 'true');
     ghost.inert = true;
     // Copy the row once so the preview can follow the pointer without rendering the ballot on every move.
@@ -208,7 +209,7 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
         const movable = !disabled && ordered.length > 1;
         const shift = dragPreviewOffset(index, sourceIndex, dropIndex, rowOffsets);
         const shiftStyle = shift ? { transform: `translateY(${shift}px)` } : undefined;
-        return <li className={'rank-row' + (!compact && !candidate.photoUrl ? ' candidate-no-photo' : '') + (movable ? ' rank-movable' : '') + (index === sourceIndex ? ' rank-placeholder' : '')}
+        return <li className={'rank-row' + (compact ? '' : candidatePhotoClass(candidate, hasPhotos)) + (movable ? ' rank-movable' : '') + (index === sourceIndex ? ' rank-placeholder' : '')}
           style={shiftStyle} key={id} onPointerDown={e => startDrag(e, candidate)} onPointerMove={updateDrag}
           onPointerUp={e => endDrag(e, true)} onPointerCancel={e => endDrag(e)} onLostPointerCapture={e => endDrag(e)}>
           <div className={movable ? 'rank-grip can-drag' : 'rank-grip'}>

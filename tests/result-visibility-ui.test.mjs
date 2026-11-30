@@ -5,12 +5,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 const require = createRequire(import.meta.url);
-const bundle = await build({ stdin: { contents: `export {default as App,RankedVote,viewChangeReason} from './App'; export {Progress} from './Admin'; export {progressServerFields,progressSettingsUpdate} from './forms';`, resolveDir: fileURLToPath(new URL('../src', import.meta.url)), loader: 'tsx' }, bundle: true, write: false, format: 'esm', platform: 'browser', plugins: [{ name: 'visibility-hooks', setup(builder) {
+const bundle = await build({ stdin: { contents: `export {default as App,RankedVote,viewChangeReason,SingleWineBallot,CustomRankBallot,RankedResultList} from './App'; export {default as RankedBallot} from './RankedBallot'; export {Progress} from './Admin'; export {progressServerFields,progressSettingsUpdate} from './forms';`, resolveDir: fileURLToPath(new URL('../src', import.meta.url)), loader: 'tsx' }, bundle: true, write: false, format: 'esm', platform: 'browser', plugins: [{ name: 'visibility-hooks', setup(builder) {
   builder.onResolve({ filter: /^react$/ }, () => ({ path: 'hooks', namespace: 'test' }));
   builder.onLoad({ filter: /^hooks$/, namespace: 'test' }, () => ({ contents: `export const useState=v=>globalThis.visibilityHooks.state(v);export const useRef=v=>globalThis.visibilityHooks.memo(()=>({current:v}),[]);export const useEffect=(fn,deps)=>globalThis.visibilityHooks.effect(fn,deps);export const useLayoutEffect=useEffect;export const useCallback=(fn,deps)=>globalThis.visibilityHooks.memo(()=>fn,deps);export const useMemo=(fn,deps)=>globalThis.visibilityHooks.memo(fn,deps);export const useId=()=>globalThis.visibilityHooks.memo(()=> 'visibility',[]);` }));
   builder.onResolve({ filter: /^react\/jsx-runtime$/ }, ({ path }) => ({ path: pathToFileURL(require.resolve(path)).href, external: true }));
 } }] });
-const { App, RankedVote, Progress, viewChangeReason, progressServerFields, progressSettingsUpdate } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+const { App, RankedVote, Progress, RankedBallot, SingleWineBallot, CustomRankBallot, RankedResultList, viewChangeReason, progressServerFields, progressSettingsUpdate } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
 const nodes = tree => !tree || typeof tree !== 'object' ? [] : Array.isArray(tree) ? tree.flatMap(nodes) : [tree, ...nodes(tree.props?.children)];
 const named = (tree, name) => nodes(tree).find(node => node.type?.name === name);
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -32,6 +32,47 @@ function environment() {
 }
 const activity = (resultVisibility, status = 'closed') => ({ id: 'byob', title: '질문', revision: 2, status, started: true, published: resultVisibility !== 'private' && status === 'closed', resultVisibility, resultsLocked: true });
 const participant = { id: 'joined', name: '먼저 참여한 이름' };
+
+test('photo slots follow the whole list through photo additions and removals, including dragged rows', () => {
+  const env = environment(); const previousCancel = globalThis.cancelAnimationFrame; const ghosts = [];
+  window.addEventListener = window.removeEventListener = () => {};
+  globalThis.cancelAnimationFrame = () => {};
+  document.createElement = () => ({ style: {}, setAttribute() {}, appendChild() {}, remove() {} });
+  document.body = { appendChild: ghost => ghosts.push(ghost) };
+  let candidates; let compact = false;
+  const common = { disabled: false, onPhoto() {}, onMove() {}, onDragMove() {}, onSelect() {}, rankPoints: [5, 2], submitted: false };
+  const app = mount(() => RankedBallot({ ...common, candidates, ranking: candidates.map(row => row.id), compact }));
+  try {
+    for (const photos of [[], [0], [2], [0, 1, 2], []]) {
+      candidates = ['a', 'b', 'c'].map((id, index) => ({ id, candidateId: id, name: id + ' 2020', number: index + 1, rank: index + 1, points: 5, photoUrl: photos.includes(index) ? '/photo-' + id : null, description: index === 1 ? '설명 보존' : '' }));
+      const trees = [SingleWineBallot({ ...common, candidates }), CustomRankBallot({ ...common, candidates, ranking: [] }), RankedResultList({ ...common, rows: candidates }), app.render()];
+      for (const tree of trees) {
+        const rows = nodes(tree).filter(node => node.type === 'li');
+        assert.equal(rows.length, 3);
+        rows.forEach((row, index) => {
+          assert.equal(row.props.className.includes('candidate-empty-photo'), photos.length > 0 && !photos.includes(index));
+          assert.equal(row.props.className.includes('candidate-no-photo'), photos.length === 0);
+        });
+      }
+      const description = named(trees[0], 'CandidatePhoto');
+      const noPhotoDescription = nodes(trees[0]).find(node => node.type?.name === 'CandidatePhoto' && node.props.candidate.description);
+      if (!noPhotoDescription.props.candidate.photoUrl) {
+        const button = noPhotoDescription.type(noPhotoDescription.props);
+        assert.equal(button.type, 'button'); assert.equal(button.props['aria-label'], 'b 2020 설명 보기');
+      }
+      assert.ok(description);
+      const row = nodes(trees[3]).filter(node => node.type === 'li')[1];
+      const capture = { closest: selector => selector === '.rank-grip' ? {} : null, setPointerCapture() {}, hasPointerCapture: () => true, releasePointerCapture() {} };
+      row.props.onPointerDown({ currentTarget: { className: row.props.className, children: [], getBoundingClientRect: () => ({ left: 20, top: 30, width: 350, height: 108 }) }, target: capture, clientX: 25, clientY: 35, pointerId: 1, button: 0, isPrimary: true, pointerType: 'touch' });
+      assert.equal(ghosts.at(-1).className, row.props.className + ' rank-ghost');
+      assert.equal(ghosts.at(-1).style.width, '350px'); assert.equal(ghosts.at(-1).style.height, '108px');
+      row.props.onPointerCancel({ pointerId: 1 });
+      compact = true;
+      assert.ok(nodes(app.render()).filter(node => node.type === 'li').every(node => !/candidate-(empty|no)-photo/.test(node.props.className)));
+      compact = false;
+    }
+  } finally { app.close(); globalThis.cancelAnimationFrame = previousCancel; env.restore(); }
+});
 
 test('three result scopes save before or after closing and show the requested labels', async () => {
   const env = environment(); const state = { event: { title: '모임', memo: '' }, activities: [activity('private')], participants: [], submittedCount: 0, candidates: [] };

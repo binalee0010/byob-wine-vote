@@ -1,5 +1,10 @@
 import type { Candidate } from './api';
 
+export function candidatePhotoClass(candidate: Pick<Candidate, 'photoUrl'>, hasPhotos: boolean) {
+  if (candidate.photoUrl) return '';
+  return hasPhotos ? ' candidate-empty-photo' : ' candidate-no-photo';
+}
+
 export default function CandidatePhoto({ candidate, onPhoto, compact = false, eager = false, draggable }: {
   candidate: Candidate;
   onPhoto: (candidate: Candidate) => void;
@@ -7,7 +12,7 @@ export default function CandidatePhoto({ candidate, onPhoto, compact = false, ea
   eager?: boolean;
   draggable?: boolean;
 }) {
-  if (!candidate.photoUrl && candidate.description) return <button className={compact ? 'rank-photo wine-number' : 'wine-number'} type="button" onClick={() => onPhoto(candidate)} aria-label={candidate.name + ' 설명 보기'}>와인 {String(candidate.number).padStart(2, '0')}{!compact && <small>설명 보기</small>}</button>;
+  if (!candidate.photoUrl && candidate.description) return <button className={compact ? 'rank-photo wine-number' : 'wine-number'} type="button" onClick={() => onPhoto(candidate)} aria-label={candidate.name + ' 설명 보기'}><span className="photo-number-label">와인 {String(candidate.number).padStart(2, '0')}</span><small className={compact ? 'compact-photo-description' : undefined}>설명 보기</small></button>;
   if (!candidate.photoUrl) return <span className={compact ? 'rank-photo wine-number' : 'wine-number'} aria-hidden={compact || undefined}>
     와인 {String(candidate.number).padStart(2, '0')}
   </span>;

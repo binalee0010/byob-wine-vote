@@ -5,7 +5,7 @@ import Admin from './Admin';
 import { rankLabel, submissionStatusText } from './format';
 import { isCompleteRanking, moveCandidateRank, moveSelectedCandidateRank, selectCustomRank } from './forms';
 import RankedBallot from './RankedBallot';
-import CandidatePhoto from './CandidatePhoto';
+import CandidatePhoto, { candidatePhotoClass } from './CandidatePhoto';
 import { siteTitle } from './branding';
 import { Notice, SiteHeader } from './SiteChrome';
 export { Notice };
@@ -291,10 +291,11 @@ export function SingleWineBallot({ candidates, selectedId, disabled, onSelect, o
     onPhoto: (candidate: Candidate) => void;
 }) {
     const radio = (candidate: Candidate) => <input type="radio" name="wine" value={candidate.id} checked={selectedId === candidate.id} onChange={() => onSelect(candidate.id)} disabled={disabled} required/>;
+    const hasPhotos = candidates.some(candidate => candidate.photoUrl);
     return <fieldset className="compact-single-ballot">
     <legend>와인 선택</legend>
     <ul className="ranked-result-list" role="list">
-      {candidates.map(candidate => <li className={'single-choice-row' + (!candidate.photoUrl ? ' candidate-no-photo' : '') + (selectedId === candidate.id ? ' selected' : '')} key={candidate.id}>
+      {candidates.map(candidate => <li className={'single-choice-row' + candidatePhotoClass(candidate, hasPhotos) + (selectedId === candidate.id ? ' selected' : '')} key={candidate.id}>
         <CandidatePhoto candidate={candidate} onPhoto={onPhoto} compact/>
         <label className="single-choice-label">
           <span className="ranked-result-wine"><small>와인 {candidate.number}</small><strong>{candidate.name}</strong></span>
@@ -314,12 +315,13 @@ export function CustomRankBallot({ candidates, ranking, rankPoints, disabled, on
     onDragMove: (id: string, place: number) => void;
     onPhoto: (candidate: Candidate) => void;
 }) {
+    const hasPhotos = candidates.some(candidate => candidate.photoUrl);
     return <fieldset className="custom-rank-ballot">
     <legend>{`상위 ${rankPoints.length}개 순위`}</legend>
     <p className="rank-draft" role="status">{ranking.filter(Boolean).length} / {rankPoints.length}개 선택</p>
     {ranking.some(Boolean) && <RankedBallot candidates={candidates} ranking={ranking} rankPoints={rankPoints} compact submitted={false} disabled={disabled} onMove={onMove} onDragMove={onDragMove} onPhoto={onPhoto}/>}
     <ul className="ranked-result-list" role="list">
-      {candidates.map(candidate => <li className={'custom-rank-row' + (!candidate.photoUrl ? ' candidate-no-photo' : '')} key={candidate.id}>
+      {candidates.map(candidate => <li className={'custom-rank-row' + candidatePhotoClass(candidate, hasPhotos)} key={candidate.id}>
         <CandidatePhoto candidate={candidate} onPhoto={onPhoto} compact/>
         <div className="ranked-result-wine"><small>와인 {candidate.number}</small><strong>{candidate.name}</strong></div>
         <select className="activity-reveal-select" aria-label={candidate.name + ' 순위'} disabled={disabled} value={ranking.includes(candidate.id) ? ranking.indexOf(candidate.id) : ''} onChange={event => onSelect(candidate.id, event.target.value === '' ? null : Number(event.target.value))}>
@@ -337,8 +339,9 @@ export function RankedResultList({ rows, onPhoto, method = 'full', nameEditor }:
     nameEditor?: (row: ByobResult) => ReactNode;
 }) {
     const ranks = rows.map(row => row.rank);
+    const hasPhotos = rows.some(row => row.photoUrl);
     return <ol className="ranked-result-list" role="list" aria-label={method === 'winner' ? '와인별 순위와 득표수' : '와인별 순위와 총점'}>
-    {rows.map(row => <li className={'ranked-result-row' + (!row.photoUrl ? ' candidate-no-photo' : '')} key={row.candidateId}>
+    {rows.map(row => <li className={'ranked-result-row' + candidatePhotoClass(row, hasPhotos)} key={row.candidateId}>
       <strong className="ranked-result-rank">{rankLabel(row.rank, ranks)}</strong>
       <CandidatePhoto candidate={{ ...row, id: row.candidateId }} onPhoto={onPhoto} compact/>
       <div className="ranked-result-wine"><small>와인 {row.number}</small>{nameEditor ? nameEditor(row) : <strong>{row.name}</strong>}</div>
