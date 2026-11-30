@@ -735,7 +735,7 @@ export function RankedResponses({ state, action, busy }: {
             if (await saveCandidateNames(event, state, action, setNameError, setNameFeedback)) setEditing(false);
         } finally { saving.current = false; }
     }
-    return <section className="panel">
+    return <section className="panel vote-results-panel">
     <div className="section-heading"><h2 id="vote-results-heading" tabIndex={-1}>{activity.title}</h2><span>{statusText[activity.status]} · {activity.published ? '결과 공개됨' : '결과 비공개 (관리자만)'}</span></div>
     <p className="muted">투표 {state.submittedCount}건</p>
     {rows.length ? <form ref={form} onSubmit={saveNames} onChange={() => { setNameError(''); setNameFeedback(''); }}>
