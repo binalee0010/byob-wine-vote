@@ -837,26 +837,36 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
   const data = await body(request);
   if (data.confirm !== 'reset-wines') fail(400, '와인 초기화를 확인해 주세요.');
   const revision = revisionNumber(data.revision);
-  const guard = `${activeAdmin(env)}
-    AND EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND started_at IS NULL AND status='waiting' AND published=0)
-    AND NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob')`;
-  const bindings = [admin.token_hash, Date.now(), revision];
-  const [removed, updated] = await env.DB.batch([
-    env.DB.prepare(`DELETE FROM candidates WHERE ${guard} RETURNING object_key`).bind(...bindings),
-    env.DB.prepare(`UPDATE activities SET revision=revision+1 WHERE id='byob' AND ${guard} RETURNING revision,result_visibility,publish_on_close`).bind(...bindings)
-  ]);
-  const next = updated.results[0] as { revision: number; result_visibility: ResultVisibility; publish_on_close: number } | undefined;
-  if (!next) {
+  const waiting = "started_at IS NULL AND status='waiting' AND published=0";
+  const attempt = async () => {
+    // The revision trigger hides results as it does for a new round. No vote existed here, so the host's audience choice returns
+    // in the same batch, and the batch runs only while that choice is still the one read here: a setting saved meanwhile is never undone.
+    const kept = await env.DB.prepare("SELECT result_visibility,publish_on_close FROM activities WHERE id='byob'").first<Pick<Activity, 'result_visibility' | 'publish_on_close'>>();
+    const audience = [kept?.result_visibility ?? 'private', kept?.publish_on_close ?? 0];
+    const guard = `${activeAdmin(env)}
+      AND EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND ${waiting} AND result_visibility=? AND publish_on_close=?)
+      AND NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob')`;
+    const now = Date.now(), bindings = [admin.token_hash, now, revision, ...audience];
+    const [removed, updated] = await env.DB.batch([
+      env.DB.prepare(`DELETE FROM candidates WHERE ${guard} RETURNING object_key`).bind(...bindings),
+      env.DB.prepare(`UPDATE activities SET revision=revision+1 WHERE id='byob' AND ${guard} RETURNING revision`).bind(...bindings),
+      // The round opened just above is the one left hidden with no wines.
+      // shortcut: a vote with no wines that another screen reset between the read and this batch looks the same and takes this audience, mark the batch's own round if resets ever run unattended.
+      env.DB.prepare(`UPDATE activities SET result_visibility=?,publish_on_close=? WHERE id='byob' AND revision=? AND ${waiting}
+        AND result_visibility='private' AND publish_on_close=0 AND NOT EXISTS(SELECT 1 FROM candidates) AND ${activeAdmin(env)}`)
+        .bind(...audience, revision + 1, admin.token_hash, now)
+    ]);
+    return { deleted: removed.results.length, revision: (updated.results[0] as { revision: number } | undefined)?.revision };
+  };
+  // A setting saved between the read and the batch stops the batch once; the second try reads that setting.
+  let done = await attempt();
+  if (done.revision === undefined) done = await attempt();
+  if (done.revision === undefined) {
     await requireAdmin(request, env);
     sameRevision(await activity(env, 'byob'), revision);
     fail(409, '투표 시작 후 와인을 변경할 수 없습니다.', 'candidates_locked');
   }
-  // The revision trigger hides results as it does for a new round; no vote existed here, so the host's audience choice returns.
-  // RETURNING reports the values from before that trigger ran.
-  if (next.result_visibility !== 'private') await env.DB.prepare(`UPDATE activities SET result_visibility=?,publish_on_close=?
-    WHERE id='byob' AND revision=? AND status='waiting' AND published=0 AND ${activeAdmin(env)}`)
-    .bind(next.result_visibility, next.publish_on_close, next.revision, admin.token_hash, Date.now()).run();
-  return json({ ok: true, deleted: removed.results.length, revision: next.revision, cleanupPending: await retryCandidatePhotoCleanup(env) });
+  return json({ ok: true, deleted: done.deleted, revision: done.revision, cleanupPending: await retryCandidatePhotoCleanup(env) });
 }
 async function photo(request: Request, env: Env, id: string) {
   const a = await activity(env, 'byob');
@@ -899,8 +909,10 @@ async function participantLogin(request: Request, env: Env) {
 }
 async function renameParticipant(request: Request, env: Env) {
   await rateLimit(request, env, 'participant', 120);
-  const participant = await requireParticipant(request, env);
-  const name = normalizeName((await body(request)).name), key = nameKey(name);
+  const participant = await requireParticipant(request, env), data = await body(request);
+  // A name form left open while another tab entered as someone else must not rename that other participant.
+  checkParticipantIdentity(data.expectedParticipantId, participant.id);
+  const name = normalizeName(data.name), key = nameKey(name);
   // The row keeps its id, so its ballot, session and entry records follow the new name.
   const renamed = await env.DB.prepare(`UPDATE participants SET name=?,name_key=? WHERE id=?
     AND NOT EXISTS(SELECT 1 FROM participants other WHERE other.name_key=? AND other.id<>?)

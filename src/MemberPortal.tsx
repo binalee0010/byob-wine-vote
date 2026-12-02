@@ -192,7 +192,8 @@ export function MembershipRequests({ onSessionEnded }: { onSessionEnded: () => v
     try {
       // The server changes a member only from the status this screen was showing.
       await api('/members/requests/' + encodeURIComponent(request.id) + '/' + decision, 'POST', request.status === 'pending' ? {} : { expectedStatus: request.status });
-      if (request.status === 'pending') setRequests(current => current?.filter(item => item.id !== request.id) ?? null);
+      // The saved decision shows on its row at once; the reload below only confirms it.
+      setRequests(current => current?.map((item): JoinRequest => item.id === request.id ? { ...item, status: decision === 'approve' ? 'approved' : 'rejected' } : item) ?? null);
       setMessage(request.email + (request.status === 'approved' ? ' 회원을 정지했습니다.' : request.status === 'rejected' ? ' 회원을 다시 승인했습니다.' : decision === 'approve' ? ' 가입을 승인했습니다.' : ' 가입을 거절했습니다.'));
       // The decision is saved by now, so a failed reload is reported above the lists instead of as a failed decision.
       await refresh().catch(e => { if (e instanceof ApiError && e.status === 401) throw e; setError((e as Error).message); });

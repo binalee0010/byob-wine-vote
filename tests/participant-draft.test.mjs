@@ -44,7 +44,10 @@ function environment(method = 'winner', saved = null) {
     if (path.endsWith('/session') && init.method === 'DELETE') { state.participant = null; return Response.json({ ok: true }); }
     if (path.endsWith('/session') && init.method === 'PATCH') {
       if (state.nameTaken) return Response.json({ error: '이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.', code: 'name_taken' }, { status: 409 });
-      state.participant = { ...state.participant, id: state.continueAs ?? state.participant.id, name: JSON.parse(init.body).name }; return Response.json({ participant: { id: state.participant.id, name: state.participant.name } });
+      if (JSON.parse(init.body).expectedParticipantId !== state.participant.id) return Response.json({ error: '참가자 이름이 바뀌었습니다. 현재 이름을 확인한 뒤 다시 시도해 주세요.', code: 'participant_changed' }, { status: 409 });
+      state.participant = { ...state.participant, id: state.continueAs ?? state.participant.id, name: JSON.parse(init.body).name };
+      // The server has renamed by now; holding the reply lets a reload overtake it.
+      const reply = { participant: { id: state.participant.id, name: state.participant.name } }; await state.renameReply; return Response.json(reply);
     }
     if (init.method === 'GET') return Response.json({ activity: state.activity, candidates, selectionCount: method === 'full' ? 3 : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
     if (state.saveFailure) return Response.json({ error: '실제 저장 실패' }, { status: 503 });
@@ -223,7 +226,7 @@ test('renaming sends PATCH and keeps the same ballot, unsaved choice and draft; 
     env.state.nameTaken = true; text = await rename('쓰는 이름');
     assert.ok(text.includes('이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.')); assert.ok(find('취소'), 'the form stays open after a refused name');
     env.state.nameTaken = false; text = await rename('새 이름');
-    assert.deepEqual(env.requests.filter(([path]) => path.endsWith('/session')), [['/v/poll/api/session', 'PATCH', { name: '쓰는 이름' }], ['/v/poll/api/session', 'PATCH', { name: '새 이름' }]], 'renaming never enters again with POST');
+    assert.deepEqual(env.requests.filter(([path]) => path.endsWith('/session')), ['쓰는 이름', '새 이름'].map(name => ['/v/poll/api/session', 'PATCH', { name, expectedParticipantId: 'joined' }]), 'renaming never enters again with POST and names the participant on screen');
     assert.ok(text.includes('이름을 변경했습니다.')); assert.ok(find('이름 변경')); assert.equal(env.state.participant.id, 'joined');
     assert.ok(nodes(app.render().appTree).some(node => node.type === 'strong' && node.props.children === '새 이름'));
     assert.equal(app.render().key, key); assert.deepEqual(ranking(app, 'winner'), ['b']); assert.equal(JSON.stringify([...env.storage]), drafts);
@@ -250,6 +253,31 @@ for (const submitted of [false, true]) test(`renaming to a name an earlier round
     await submit(app);
     assert.deepEqual(env.requests.filter(([, verb]) => verb === 'PUT').map(([, , body]) => [body.expectedParticipantId, body.ranking]), [['earlier', ['b']]], 'the vote is sent for the new id');
     assert.ok(hasText(app, '투표를 저장했습니다.')); assert.deepEqual(draftIds(), []);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a reload that overtakes the rename reply does not drop the unsent selection, and a form showing someone else renames nobody', async () => {
+  const env = environment(); let app, release;
+  const draftIds = () => [...env.storage.keys()].map(key => JSON.parse(key.slice(key.indexOf(':') + 1))[2]);
+  const rename = name => {
+    nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경')?.props.onClick();
+    nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.onChange({ target: { value: name } });
+    return nodes(app.render().appTree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  };
+  try {
+    app = await open(); choose(app, 'winner'); const key = app.render().key;
+    env.state.continueAs = 'earlier'; env.state.renameReply = new Promise(resolve => { release = resolve; });
+    const saving = rename('예전 이름'); await settle();
+    await env.poll(); assert.equal(app.render().key, key, 'the reload waits for the rename'); assert.deepEqual(draftIds(), ['joined']);
+    release(); await saving; app.render(); await settle(); app.render(); await settle();
+    assert.notEqual(app.render().key, key); assert.deepEqual(ranking(app, 'winner'), ['b']); assert.deepEqual(draftIds(), ['earlier']);
+    // Another tab entered as someone else: the server refuses the stale form, which closes onto the name bar of who this browser is now.
+    env.state.continueAs = undefined; env.state.participant = { id: 'other', name: '다른 사람', submitted: { byob: false } };
+    await rename('잘못 바뀔 이름'); app.render(); await settle();
+    const text = JSON.stringify(app.render().appTree);
+    assert.ok(text.includes('다른 화면에서 참가자 이름이 바뀌었습니다.')); assert.equal(env.state.participant.name, '다른 사람');
+    assert.ok(nodes(app.render().appTree).some(node => node.type === 'strong' && node.props.children === '다른 사람'));
+    assert.ok(!nodes(app.render().appTree).some(node => node.type === 'input' && node.props.id === 'participant-name'));
   } finally { app?.close(); env.restore(); }
 });
 

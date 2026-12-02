@@ -182,3 +182,26 @@ for (const legacy of [false, true]) test(`resetting wine registration keeps the 
     assert.equal((await state(admin)).activities[0].resultVisibility, 'private');
   } finally { await local.mf.dispose(); }
 });
+
+test('a result audience saved while a wine registration reset is under way is kept, and the reset completes', async () => {
+  const local = await createApp();
+  try {
+    const admin = client(local.mf);
+    const cookie = (await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD })).headers.getSetCookie().map(set => set.split(';')[0]).join('; ');
+    assert.equal((await scope(admin, 'public')).status, 200);
+    assert.equal((await admin('/api/admin/candidates', 'POST', { name: 'Draft wine', requestId: 'race-wine', revision: 0 })).status, 200);
+    const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
+    const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
+    // Another screen saves a narrower audience after the reset has read the current one and before its batch runs.
+    let attempts = 0;
+    const DB = { prepare(sql) { if (sql.startsWith('DELETE FROM candidates')) attempts++; return local.db.prepare(sql); },
+      async batch(list) { if (attempts === 1) assert.equal((await scope(admin, 'participants')).status, 200); return local.db.batch(list); } };
+    const response = await worker.fetch(new Request('https://vote.test/api/admin/candidates/reset', { method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://vote.test', 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: 'reset-wines', revision: 0 }) }),
+      { DB, PHOTOS: await local.mf.getR2Bucket('PHOTOS'), PASSWORD_VERIFIER: await local.mf.getDurableObjectNamespace('PASSWORD_VERIFIER') }, { waitUntil() {} });
+    assert.equal(response.status, 200, await response.clone().text()); assert.equal((await response.json()).revision, 1);
+    assert.equal(attempts, 2, 'the stopped batch ran once more with the audience saved meanwhile');
+    const after = await state(admin);
+    assert.equal(after.activities[0].resultVisibility, 'participants'); assert.equal(after.activities[0].revision, 1); assert.deepEqual(after.candidates, []);
+  } finally { await local.mf.dispose(); }
+});

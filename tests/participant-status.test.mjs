@@ -137,7 +137,12 @@ for(const legacy of [false,true])test(`a participant renames in place and keeps 
     const taken=await person('/api/session','PATCH',{name:'  taken   NAME '});
     assert.equal(taken.status,409);assert.deepEqual(taken.body,{error:'이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.',code:'name_taken'});
     assert.deepEqual(await state(admin),before);assert.deepEqual(await dump(),stored);
-    const renamed=await person('/api/session','PATCH',{name:'  New   name '});
+    // A form that was showing another participant renames nobody; the participant the screen names is renamed as before.
+    const otherId=(await other('/api/bootstrap')).body.participant.id;
+    const stale=await person('/api/session','PATCH',{name:'Wrong target',expectedParticipantId:otherId});
+    assert.equal(stale.status,409);assert.equal(stale.body.code,'participant_changed');assert.deepEqual(await dump(),stored);
+    assert.equal((await person('/api/session','PATCH',{name:'Wrong target',expectedParticipantId:5})).status,400);assert.deepEqual(await dump(),stored);
+    const renamed=await person('/api/session','PATCH',{name:'  New   name ',expectedParticipantId:id});
     assert.equal(renamed.status,200);assert.deepEqual(renamed.body,{participant:{id,name:'New name'}});assert.equal(renamed.headers.get('set-cookie'),null);
     const after=await state(admin);
     assert.equal(after.submittedCount,1);assert.deepEqual(after.byobResults,before.byobResults);assert.deepEqual(after.answers,before.answers);

@@ -83,6 +83,8 @@ function ParticipantApp() {
     const [changingName, setChangingName] = useState(false);
     const [missing, setMissing] = useState(false);
     const pollEpoch = useRef(0);
+    // A reload that lands while a rename is being saved would show the new participant id before the unsent selection has moved to it.
+    const renamePending = useRef(false);
     const previousRankedActivity = useRef<Activity | undefined>(undefined);
     const refresh = useCallback(async () => {
         const epoch = ++pollEpoch.current;
@@ -90,7 +92,7 @@ function ParticipantApp() {
             const next = await api<Bootstrap>('/bootstrap');
             if (typeof next.event?.title !== 'string' || !Array.isArray(next.activities))
                 throw new Error('투표 정보를 불러오지 못했습니다. 다시 시도해 주세요.');
-            if (epoch === pollEpoch.current) {
+            if (epoch === pollEpoch.current && !renamePending.current) {
                 setData(next);
                 setConnectionError('');
             }
@@ -142,10 +144,12 @@ function ParticipantApp() {
         setBusy(true);
         setError('');
         // Renaming keeps the same participant, so the ballot, its draft and the submitted vote stay as they are.
-        const renaming = changingName && !!data?.participant;
+        const shown = changingName ? data?.participant : null, renaming = !!shown;
         try {
             ++pollEpoch.current;
-            const entered = await api<{ participant?: Participant }>('/session', renaming ? 'PATCH' : 'POST', { name });
+            renamePending.current = renaming;
+            // The server renames only the participant this screen is showing.
+            const entered = await api<{ participant?: Participant }>('/session', shown ? 'PATCH' : 'POST', shown ? { name, expectedParticipantId: shown.id } : { name });
             // A name only an earlier round left behind continues as that participant, with a new id. The server moves the submitted
             // vote; the unsent selection is keyed by id in this tab, so it moves here before the ballot reloads under the new id.
             // shortcut: with browser storage blocked there is no draft to move and the unsent selection resets, lift it into state if that matters.
@@ -154,6 +158,7 @@ function ParticipantApp() {
                 const draft = sessionStorage.getItem(draftKey);
                 if (draft !== null) sessionStorage.setItem(ballotDraftKey(rankedActivity, nextId), draft);
             } catch { /* Voting remains available when browser storage is blocked. */ }
+            renamePending.current = false;
             await refresh();
             setChangingName(false);
             setName('');
@@ -161,7 +166,10 @@ function ParticipantApp() {
             window.requestAnimationFrame(() => document.getElementById('ranked-vote-heading')?.focus());
         }
         catch (e) {
-            setError((e as Error).message);
+            renamePending.current = false;
+            // The form was showing someone this browser no longer is, so it closes and the name bar shows the current participant.
+            if (isParticipantChanged(e)) { setChangingName(false); setName(''); setNotice(participantChangedMessage); void refresh().catch(() => { }); }
+            else setError((e as Error).message);
         }
         finally {
             setBusy(false);

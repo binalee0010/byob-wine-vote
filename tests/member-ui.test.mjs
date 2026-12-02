@@ -473,10 +473,11 @@ test('an owner suspends a member only after confirming and re-approves a stopped
     reapprove(tree, 'member@example.com').props.onClick(); await settle(); tree = app.render(); text = JSON.stringify(tree);
     assert.deepEqual(posts().at(-1), ['/api/members/requests/member-id/approve', { expectedStatus: 'rejected' }]);
     assert.ok(text.includes('member@example.com 회원을 다시 승인했습니다.')); assert.equal(named(tree, 'DestructiveAction').props.accessibleLabel, 'member@example.com 정지');
-    // A saved suspension whose reload fails is still a success: the dialog closes and the reload error shows above the lists.
+    // A saved suspension whose reload fails is still a success: the dialog closes, the row shows the new status and the reload error shows above the lists.
     loadFail = true; const sent = posts().length;
-    assert.equal(await confirm(named(tree, 'DestructiveAction')), true); text = JSON.stringify(app.render());
+    assert.equal(await confirm(named(tree, 'DestructiveAction')), true); tree = app.render(); text = JSON.stringify(tree);
     assert.equal(posts().length, sent + 1); assert.equal(inDialog.length, 2); assert.ok(text.includes('member@example.com 회원을 정지했습니다.')); assert.ok(text.includes('목록 실패'));
+    assert.equal(named(tree, 'DestructiveAction'), undefined, 'the suspended row no longer offers suspension'); assert.ok(reapprove(tree, 'member@example.com'));
   } finally { app.close(); restore(); }
 });
 
