@@ -145,7 +145,15 @@ function ParticipantApp() {
         const renaming = changingName && !!data?.participant;
         try {
             ++pollEpoch.current;
-            await api('/session', renaming ? 'PATCH' : 'POST', { name });
+            const entered = await api<{ participant?: Participant }>('/session', renaming ? 'PATCH' : 'POST', { name });
+            // A name only an earlier round left behind continues as that participant, with a new id. The server moves the submitted
+            // vote; the unsent selection is keyed by id in this tab, so it moves here before the ballot reloads under the new id.
+            // shortcut: with browser storage blocked there is no draft to move and the unsent selection resets, lift it into state if that matters.
+            const nextId = renaming ? entered.participant?.id : undefined;
+            if (draftKey && rankedActivity && nextId && ballotDraftKey(rankedActivity, nextId) !== draftKey) try {
+                const draft = sessionStorage.getItem(draftKey);
+                if (draft !== null) sessionStorage.setItem(ballotDraftKey(rankedActivity, nextId), draft);
+            } catch { /* Voting remains available when browser storage is blocked. */ }
             await refresh();
             setChangingName(false);
             setName('');

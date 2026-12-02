@@ -44,7 +44,7 @@ function environment(method = 'winner', saved = null) {
     if (path.endsWith('/session') && init.method === 'DELETE') { state.participant = null; return Response.json({ ok: true }); }
     if (path.endsWith('/session') && init.method === 'PATCH') {
       if (state.nameTaken) return Response.json({ error: '이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.', code: 'name_taken' }, { status: 409 });
-      state.participant = { ...state.participant, name: JSON.parse(init.body).name }; return Response.json({ participant: { id: state.participant.id, name: state.participant.name } });
+      state.participant = { ...state.participant, id: state.continueAs ?? state.participant.id, name: JSON.parse(init.body).name }; return Response.json({ participant: { id: state.participant.id, name: state.participant.name } });
     }
     if (init.method === 'GET') return Response.json({ activity: state.activity, candidates, selectionCount: method === 'full' ? 3 : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
     if (state.saveFailure) return Response.json({ error: '실제 저장 실패' }, { status: 503 });
@@ -228,6 +228,28 @@ test('renaming sends PATCH and keeps the same ballot, unsaved choice and draft; 
     assert.ok(nodes(app.render().appTree).some(node => node.type === 'strong' && node.props.children === '새 이름'));
     assert.equal(app.render().key, key); assert.deepEqual(ranking(app, 'winner'), ['b']); assert.equal(JSON.stringify([...env.storage]), drafts);
     assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const submitted of [false, true]) test(`renaming to a name an earlier round left behind follows the new participant id with the ${submitted ? 'submitted vote and its unsent edit' : 'unsent selection'}`, async () => {
+  const env = environment('winner', submitted ? ['a'] : null); let app;
+  const draftIds = () => [...env.storage.keys()].map(key => JSON.parse(key.slice(key.indexOf(':') + 1))[2]);
+  try {
+    app = await open(); choose(app, 'winner'); const key = app.render().key; assert.deepEqual(draftIds(), ['joined']);
+    nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경').props.onClick();
+    nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.onChange({ target: { value: '예전 이름' } });
+    env.state.continueAs = 'earlier';
+    await nodes(app.render().appTree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+    app.render(); await settle(); app.render(); await settle();
+    assert.ok(JSON.stringify(app.render().appTree).includes('이름을 변경했습니다.'));
+    assert.notEqual(app.render().key, key, 'the ballot reloads under the new participant id');
+    assert.deepEqual(ranking(app, 'winner'), ['b'], 'the selection on screen follows');
+    assert.deepEqual(draftIds(), ['earlier'], 'the draft moves to the new id and the old one is cleared');
+    assert.equal(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'), submitted, 'the submitted state stays as the server has it');
+    await env.poll(); app.render(); assert.deepEqual(ranking(app, 'winner'), ['b'], 'a later refresh keeps it');
+    await submit(app);
+    assert.deepEqual(env.requests.filter(([, verb]) => verb === 'PUT').map(([, , body]) => [body.expectedParticipantId, body.ranking]), [['earlier', ['b']]], 'the vote is sent for the new id');
+    assert.ok(hasText(app, '투표를 저장했습니다.')); assert.deepEqual(draftIds(), []);
   } finally { app?.close(); env.restore(); }
 });
 
