@@ -433,34 +433,45 @@ test('account settings stay open when a confirmation dialog inside them is dismi
 });
 
 test('an owner suspends a member only after confirming and re-approves a stopped one, each from the status the screen showed', async () => {
-  const restore = environment(); const requests = []; const status = { 'member-id': 'approved', 'other-id': 'rejected' }; let conflict = false;
+  const restore = environment(); const requests = []; const status = { 'member-id': 'approved', 'other-id': 'rejected' }; let conflict = false, fail = false;
   globalThis.window.requestAnimationFrame = () => {}; globalThis.document.getElementById = () => null;
   globalThis.fetch = async (url, init) => {
     requests.push([url, init]);
     if (init.method !== 'POST') return Response.json({ requests: [{ ...member(status['member-id']), createdAt: '2026-11-21T10:00:00Z' }, { ...member(status['other-id']), id: 'other-id', email: 'other@example.com', createdAt: '2026-11-20T10:00:00Z' }] });
-    if (conflict) { conflict = false; status['other-id'] = 'approved'; return Response.json({ error: '이미 처리되었거나 세션이 변경되었습니다. 화면을 새로 고쳐 주세요.', code: 'request_changed' }, { status: 409 }); }
-    const [, id, decision] = url.match(/requests\/([^/]+)\/(approve|reject)$/); status[id] = decision === 'approve' ? 'approved' : 'rejected'; return Response.json({ ok: true });
+    if (fail) return Response.json({ error: '정지 실패' }, { status: 503 });
+    const [, id, decision] = url.match(/requests\/([^/]+)\/(approve|reject)$/); status[id] = decision === 'approve' ? 'approved' : 'rejected';
+    // A conflict here means another screen already made the same change.
+    if (conflict) { conflict = false; return Response.json({ error: '이미 처리되었거나 세션이 변경되었습니다. 화면을 새로 고쳐 주세요.', code: 'request_changed' }, { status: 409 }); }
+    return Response.json({ ok: true });
   };
   const app = mount(() => MembershipRequests({ onSessionEnded() {} }));
   const posts = () => requests.filter(([, init]) => init.method === 'POST').map(([url, init]) => [url, JSON.parse(init.body)]);
   const reapprove = (tree, email) => nodes(tree).find(node => node.type === 'button' && node.props['aria-label'] === email + ' 다시 승인');
+  // The shared dialog calls the action with its own error reporter and stays open while the action returns false.
+  const inDialog = []; const confirm = node => node.props.action(node.props.request.path, 'POST', node.props.request.body, { error: message => inDialog.push(message), success: node.props.request.success });
   try {
     setMemberCsrfToken('csrf'); app.render(); await settle(); let tree = app.render(), text = JSON.stringify(tree);
     assert.ok(text.includes('승인 대기 중인 가입 신청이 없습니다.')); assert.ok(text.includes('회원 관리')); assert.ok(text.includes('승인됨')); assert.ok(text.includes('이용 중지 (거절 또는 정지)'));
     const suspend = named(tree, 'DestructiveAction');
     assert.equal(suspend.props.label, '정지'); assert.equal(suspend.props.accessibleLabel, 'member@example.com 정지'); assert.match(suspend.props.request.title, /member@example\.com 회원을 정지할까요/); assert.match(suspend.props.request.description, /로그인이 바로 끊기고.*다시 승인하면/);
     assert.deepEqual(posts(), [], 'nothing is sent before the dialog is confirmed');
-    assert.equal(await suspend.props.action(), true); tree = app.render(); text = JSON.stringify(tree);
-    assert.deepEqual(posts(), [['/api/members/requests/member-id/reject', { expectedStatus: 'approved' }]]);
+    fail = true; assert.equal(await confirm(suspend), false); tree = app.render();
+    assert.deepEqual(inDialog, ['정지 실패'], 'a refused suspension is reported inside the open dialog'); assert.ok(!JSON.stringify(tree).includes('정지 실패'));
+    fail = false; assert.equal(await confirm(named(tree, 'DestructiveAction')), true); tree = app.render(); text = JSON.stringify(tree);
+    assert.deepEqual(posts(), Array(2).fill(['/api/members/requests/member-id/reject', { expectedStatus: 'approved' }]));
     assert.ok(text.includes('member@example.com 회원을 정지했습니다.')); assert.equal(named(tree, 'DestructiveAction'), undefined);
-    conflict = true; const loads = requests.length - posts().length;
+    conflict = true; let loads = requests.length - posts().length;
     reapprove(tree, 'other@example.com').props.onClick(); await settle(); tree = app.render(); text = JSON.stringify(tree);
-    assert.deepEqual(posts()[1], ['/api/members/requests/other-id/approve', { expectedStatus: 'rejected' }]);
+    assert.deepEqual(posts().at(-1), ['/api/members/requests/other-id/approve', { expectedStatus: 'rejected' }]);
     assert.ok(text.includes('이미 처리되었거나 세션이 변경되었습니다.')); assert.equal(requests.length - posts().length, loads + 1, 'a changed request reloads the list');
     assert.equal(named(tree, 'DestructiveAction').props.accessibleLabel, 'other@example.com 정지', 'the reloaded row offers the action for its real status');
+    conflict = true; loads = requests.length - posts().length;
+    assert.equal(await confirm(named(tree, 'DestructiveAction')), false); tree = app.render(); text = JSON.stringify(tree);
+    assert.equal(requests.length - posts().length, loads + 1); assert.equal(named(tree, 'DestructiveAction'), undefined, 'the reloaded row no longer has the dialog that was open');
+    assert.equal(inDialog.length, 2); assert.ok(text.includes('이미 처리되었거나 세션이 변경되었습니다.'), 'so the reason also shows above the lists');
     reapprove(tree, 'member@example.com').props.onClick(); await settle(); tree = app.render(); text = JSON.stringify(tree);
-    assert.deepEqual(posts()[2], ['/api/members/requests/member-id/approve', { expectedStatus: 'rejected' }]);
-    assert.ok(text.includes('member@example.com 회원을 다시 승인했습니다.')); assert.ok(!text.includes('이용 중지'));
+    assert.deepEqual(posts().at(-1), ['/api/members/requests/member-id/approve', { expectedStatus: 'rejected' }]);
+    assert.ok(text.includes('member@example.com 회원을 다시 승인했습니다.')); assert.equal(named(tree, 'DestructiveAction').props.accessibleLabel, 'member@example.com 정지');
   } finally { app.close(); restore(); }
 });
 
@@ -545,6 +556,38 @@ test('selected poll deletion confirms its title, retries failures and returns to
     assert.deepEqual(globalThis.location.replacements, ['/admin']);
     assert.equal(requests.filter(([, init]) => init.method === 'GET').length, 1);
   } finally { await settle(); confirmation?.close(); progress?.close(); app.close(); isolated.setMemberCsrfToken(null); restore(); }
+});
+
+test('unsaved settings ask before leaving until they are saved, cancelled or the poll is deleted', async () => {
+  const restore = environment(); const guards = new Set(); const left = [];
+  globalThis.window.addEventListener = (type, guard) => { if (type === 'beforeunload') guards.add(guard); };
+  globalThis.window.removeEventListener = (type, guard) => { if (type === 'beforeunload') guards.delete(guard); };
+  globalThis.window.requestAnimationFrame = () => {};
+  const asks = () => { let asked = false; for (const guard of guards) guard({ preventDefault() { asked = true; } }); return asked; };
+  globalThis.location.pathname = '/admin/p/guarded-poll'; globalThis.location.replace = path => { left.push([path, asks()]); };
+  const isolated = await import('data:text/javascript;base64,' + Buffer.from(uploadBundle.outputFiles[0].text).toString('base64') + '#unsaved-guard');
+  isolated.setMemberWorkspaceSlug('guarded-poll'); isolated.setMemberCsrfToken('guard-csrf');
+  let state = { event: { title: '원래 제목' }, participantUrl: 'https://vote.example/v/guarded-poll', activities: [{ id: 'byob', title: '선택', revision: 1, started: false, status: 'waiting', published: false, resultsLocked: false, resultVisibility: 'private' }], participants: [], submittedCount: 0, rosterRevision: 1, candidates: [], photoCleanupPending: 0 };
+  globalThis.fetch = async (path, init) => {
+    if (init.method === 'GET') return Response.json(state);
+    if (init.method === 'PATCH') { state = { ...state, event: { ...state.event, ...JSON.parse(init.body).event } }; return Response.json({ ok: true }); }
+    return Response.json({ ok: true, slug: 'guarded-poll' });
+  };
+  const app = mount(() => isolated.Admin({ member: member(), pollSlug: 'guarded-poll', onSessionEnded() { assert.fail('session should remain active'); } }));
+  let props; const progress = mount(() => isolated.Progress(props));
+  const view = () => { props = named(app.render(), 'Progress').props; return progress.render(); };
+  const retitle = value => { nodes(view()).find(node => node.type === 'input').props.onChange({ target: { value } }); return view(); };
+  try {
+    app.render(); await settle(); view(); assert.equal(asks(), false);
+    let tree = retitle('바꾼 제목'); assert.equal(asks(), true, 'an edited setting blocks leaving');
+    await nodes(tree).find(node => node.type === 'form' && node.props.id === 'progress-settings').props.onSubmit({ preventDefault }); view();
+    assert.equal(state.event.title, '바꾼 제목'); assert.equal(asks(), false, 'saving releases the guard');
+    tree = retitle('버릴 제목'); assert.equal(asks(), true); button(tree, '설정 변경 취소').props.onClick(); view(); assert.equal(asks(), false, 'cancelling releases the guard');
+    tree = retitle('삭제 전 제목'); assert.equal(asks(), true);
+    const deletion = nodes(tree).find(node => node.type?.name === 'DestructiveAction' && node.props.label === '투표 삭제');
+    assert.equal(await deletion.props.action(deletion.props.request.path, 'DELETE', deletion.props.request.body, { error: message => assert.fail(message), success: '' }), true);
+    assert.deepEqual(left, [['/admin', false]], 'the deleted poll is left without the browser asking about its unsaved settings');
+  } finally { await settle(); progress.close(); app.close(); isolated.setMemberCsrfToken(null); restore(); }
 });
 
 test('standalone poll administration does not offer member poll deletion', async () => {
@@ -717,15 +760,28 @@ test('candidate registration edits names only and keeps existing descriptions ou
         const tree = app.render();
         assert.equal(named(tree, 'ServerTextInput').props.disabled, status === 'open'); assert.equal(named(tree, 'ServerTextArea'), undefined);
         assert.ok(!JSON.stringify(tree).includes('설명 (선택)')); assert.equal(named(tree, 'CandidatePhotoEditor').props.candidate, original[0]);
-        const form = nodes(tree).find(node => node.type === 'form' && node.props.className === 'candidate-names-form');
-        assert.equal(nodes(form).filter(node => node.type === 'textarea').length, 0);
+        const cards = nodes(tree).find(node => node.props?.className === 'candidate-names-form'); assert.equal(cards.type, 'div');
+        assert.equal(nodes(cards).filter(node => node.type === 'textarea').length, 0);
+        // The save bar is the form and the name fields join it by id, so no confirmation dialog (which has its own form) sits inside a form.
+        const form = nodes(tree).find(node => node.type === 'form' && node.props.id === 'candidate-names');
+        assert.equal(!!form, status !== 'open'); assert.equal(named(tree, 'ServerTextInput').props.form, 'candidate-names');
+        assert.equal(nodes(tree).some(node => node.type === 'form' && nodes(node).some(child => child.type?.name === 'DestructiveAction')), false);
         assert.equal(!!button(tree, '와인 정보 저장'), status !== 'open');
-        await form.props.onSubmit({ preventDefault, currentTarget: { a: '수정 후보', b: '다른 후보', 'description:a': '', 'description:b': '덮어쓰지 않을 설명' } });
+        await form?.props.onSubmit({ preventDefault, currentTarget: { a: '수정 후보', b: '다른 후보', 'description:a': '', 'description:b': '덮어쓰지 않을 설명' } });
         assert.deepEqual(requests, status === 'open' ? [] : [{ path: '/admin/candidates/names', method: 'PUT', body: { names: [{ id: 'a', name: '수정 후보' }], revision: 1 } }]);
+        if (form) assert.ok(JSON.stringify(nodes(app.render()).find(node => node.props?.className === 'candidate-save-bar')).includes('와인 정보 1개를 저장했습니다.'), 'the sticky bar repeats the success message');
         assert.deepEqual(state, before);
+        // The bar's message is about the list that was saved, so it goes when a wine is added, removed or moved.
+        if (form) { state.candidates = [original[1]]; app.render(); assert.ok(!JSON.stringify(nodes(app.render()).find(node => node.props?.className === 'candidate-save-bar')).includes('저장했습니다'), 'a changed wine list drops the old save message'); state.candidates = original; }
+        const removals =nodes(tree).filter(node => node.type?.name === 'DestructiveAction' && node.props.label === '삭제');
+        assert.equal(nodes(tree).some(node => node.props?.className === 'confirm-box'), false, 'deleting a wine asks in the shared dialog');
         if (status !== 'waiting') {
-          assert.equal(button(tree, '삭제'), undefined); assert.equal(nodes(tree).filter(node => node.type === 'input' && node.props.type === 'file').length, 0);
-        } else assert.equal(nodes(tree).filter(node => node.type === 'textarea').length, 1);
+          assert.equal(removals.length, 0); assert.equal(nodes(tree).filter(node => node.type === 'input' && node.props.type === 'file').length, 0);
+        } else {
+          assert.equal(nodes(tree).filter(node => node.type === 'textarea').length, 1);
+          assert.deepEqual(removals.map(node => [node.props.accessibleLabel, node.props.request.method, node.props.request.path, node.props.request.body]), [['기존 후보 삭제', 'DELETE', '/admin/candidates/a', { revision: 1 }], ['다른 후보 삭제', 'DELETE', '/admin/candidates/b', { revision: 1 }]]);
+          assert.match(removals[0].props.request.title, /‘기존 후보’ 와인을 삭제할까요/); assert.equal(removals[0].props.focusFallback, 'registered-wines-heading');
+        }
       } finally { app.close(); }
     }
     const candidate = { ...original[0], photoUrl: null }; let opened;

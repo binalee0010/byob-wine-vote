@@ -242,6 +242,23 @@ test('an address with no vote explains it once and stops polling and retrying', 
   } finally { app?.close(); env.restore(); }
 });
 
+test('other addresses under /v/ show the same notice instead of the host login, without asking the server', () => {
+  const env = environment();
+  try {
+    for (const pathname of ['/v/poll/extra', '/v/poll/extra/more', '/v/']) {
+      location.pathname = pathname; const entry = mount(App);
+      try {
+        const tree = entry.render(), text = JSON.stringify(tree);
+        assert.ok(text.includes('투표 주소가 없습니다') && text.includes('호스트에게 투표 주소를 다시 확인해 주세요.'), pathname);
+        assert.equal(named(tree, 'MemberPortal'), undefined); assert.equal(named(tree, 'ParticipantApp'), undefined);
+      } finally { entry.close(); }
+    }
+    location.pathname = '/v/poll'; const entry = mount(App);
+    try { assert.equal(entry.render().type.name, 'ParticipantApp', 'a vote address still opens the vote'); } finally { entry.close(); }
+    assert.equal(env.requests.length, 0);
+  } finally { env.restore(); }
+});
+
 for (const commitBeforeResponse of [true, false]) test(`closing and reopening the same round waits for the previous submission before loading an editable ballot (${commitBeforeResponse ? 'committed response delayed' : 'commit delayed'})`, async () => {
   const env = environment(); let app, release;
   const originalFetch = fetch;

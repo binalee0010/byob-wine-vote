@@ -3,6 +3,7 @@ import Admin, { PasswordChange } from './Admin';
 import { api, ApiError, setMemberCsrfToken, setMemberWorkspaceSlug, type Member, type MemberSession } from './api';
 import { siteTitle } from './branding';
 import DestructiveAction from './DestructiveAction';
+import { leave } from './forms';
 import { Notice, SiteHeader } from './SiteChrome';
 import MemberPolls from './MemberPolls';
 
@@ -76,7 +77,7 @@ export default function MemberPortal({ onStandalone }: { onStandalone?: () => vo
     setSettings(false);
     setMessage('로그인 세션이 종료되었습니다. 다시 로그인해 주세요.');
     document.title = siteTitle + ' · 로그인';
-    if (location.pathname !== '/') location.replace('/');
+    if (location.pathname !== '/') leave('/');
   }, [applySession]);
   async function authenticate(event: FormEvent) {
     event.preventDefault();
@@ -94,7 +95,7 @@ export default function MemberPortal({ onStandalone }: { onStandalone?: () => vo
     if (submitting.current) return;
     ++sessionEpoch.current;
     submitting.current = true; setBusy(true); setError('');
-    try { await api('/members/session', 'DELETE'); applySession({ authenticated: false, csrfToken: null, member: null }); setSettings(false); setPassword(''); setMessage('로그아웃했습니다.'); document.title = siteTitle + ' · 로그인'; location.replace('/'); }
+    try { await api('/members/session', 'DELETE'); applySession({ authenticated: false, csrfToken: null, member: null }); setSettings(false); setPassword(''); setMessage('로그아웃했습니다.'); document.title = siteTitle + ' · 로그인'; leave('/'); }
     catch (e) { setError((e as Error).message); throw e; }
     finally { submitting.current = false; setBusy(false); }
   }
@@ -184,8 +185,9 @@ export function MembershipRequests({ onSessionEnded }: { onSessionEnded: () => v
     setRequests(next.requests);
   }, []);
   useEffect(() => { let stopped = false; void api<{ requests: JoinRequest[] }>('/members/requests').then(next => { if (!stopped) setRequests(next.requests); }).catch(e => { if (!stopped) setError((e as Error).message); }); return () => { stopped = true; }; }, []);
-  async function decide(request: JoinRequest, decision: 'approve' | 'reject') {
-    if (submitting.current) return;
+  // The suspension dialog passes its own reporter, so its failure shows inside the open dialog.
+  async function decide(request: JoinRequest, decision: 'approve' | 'reject', report: (message: string) => void = setError) {
+    if (submitting.current) return false;
     submitting.current = true; setBusy(true); setError(''); setMessage('');
     try {
       // The server changes a member only from the status this screen was showing.
@@ -194,9 +196,16 @@ export function MembershipRequests({ onSessionEnded }: { onSessionEnded: () => v
       setMessage(request.email + (request.status === 'approved' ? ' 회원을 정지했습니다.' : request.status === 'rejected' ? ' 회원을 다시 승인했습니다.' : decision === 'approve' ? ' 가입을 승인했습니다.' : ' 가입을 거절했습니다.'));
       await refresh();
       if (request.status === 'rejected') window.requestAnimationFrame(() => document.getElementById('member-list-heading')?.focus());
+      return true;
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onSessionEnded();
-      else { setError((e as Error).message); if (e instanceof ApiError && e.code === 'request_changed') await refresh().catch(() => {}); }
+      else {
+        const message = (e as Error).message;
+        report(message);
+        // Reloading swaps the row's buttons, which closes its dialog, so this error also shows above the lists.
+        if (e instanceof ApiError && e.code === 'request_changed') { setError(message); await refresh().catch(() => {}); }
+      }
+      return false;
     }
     finally { submitting.current = false; setBusy(false); }
   }
@@ -205,8 +214,7 @@ export function MembershipRequests({ onSessionEnded }: { onSessionEnded: () => v
   return <section className="panel membership-requests"><div className="row spread"><h3>가입 승인</h3><button type="button" disabled={busy} onClick={() => { setError(''); void refresh().catch(e => setError((e as Error).message)); }}>새로고침</button></div><Notice error>{error}</Notice><Notice>{message}</Notice>
     {!requests ? <p role="status">{error ? '가입 신청을 불러오지 못했습니다.' : '가입 신청을 불러오고 있습니다…'}</p> : !pending?.length ? <p className="muted">승인 대기 중인 가입 신청이 없습니다.</p> : <ul className="member-request-list">{pending.map(request => <li key={request.id}><div><strong>{request.email}</strong><small>신청 {new Date(request.createdAt).toLocaleString('ko-KR')}</small></div><div className="row"><button type="button" className="primary" disabled={busy} aria-label={request.email + ' 가입 승인'} onClick={() => { void decide(request, 'approve'); }}>승인</button><button type="button" disabled={busy} aria-label={request.email + ' 가입 거절'} onClick={() => { void decide(request, 'reject'); }}>거절</button></div></li>)}</ul>}
     {!!members?.length && <><h3 id="member-list-heading" tabIndex={-1}>회원 관리</h3><ul className="member-request-list">{members.map(request => <li key={request.id}><div><strong>{request.email}</strong><small>{request.status === 'approved' ? '승인됨' : '이용 중지 (거절 또는 정지)'}</small></div><div className="row">{request.status === 'approved'
-      // A failed suspension also dismisses the dialog; the error shows above the lists.
-      ? <DestructiveAction label="정지" accessibleLabel={request.email + ' 정지'} busy={busy} focusFallback="member-list-heading" action={async () => { await decide(request, 'reject'); return true; }} request={{ title: `${request.email} 회원을 정지할까요?`, description: '정지하면 이 회원의 로그인이 바로 끊기고, 투표를 만들거나 관리할 수 없습니다. 이미 만든 투표와 참가 링크는 계속 열려 있고, 다시 승인하면 그대로 관리할 수 있습니다.', path: '/members/requests/' + encodeURIComponent(request.id) + '/reject', method: 'POST', body: { expectedStatus: 'approved' }, success: request.email + ' 회원을 정지했습니다.' }}/>
+      ? <DestructiveAction label="정지" accessibleLabel={request.email + ' 정지'} busy={busy} focusFallback="member-list-heading" action={(_path, _method, _body, feedback) => decide(request, 'reject', feedback?.error)} request={{ title: `${request.email} 회원을 정지할까요?`, description: '정지하면 이 회원의 로그인이 바로 끊기고, 투표를 만들거나 관리할 수 없습니다. 이미 만든 투표와 참가 링크는 계속 열려 있고, 다시 승인하면 그대로 관리할 수 있습니다.', path: '/members/requests/' + encodeURIComponent(request.id) + '/reject', method: 'POST', body: { expectedStatus: 'approved' }, success: request.email + ' 회원을 정지했습니다.' }}/>
       : <button type="button" disabled={busy} aria-label={request.email + ' 다시 승인'} onClick={() => { void decide(request, 'approve'); }}>다시 승인</button>}</div></li>)}</ul></>}
   </section>;
 }

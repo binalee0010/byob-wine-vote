@@ -345,6 +345,7 @@ test('result refresh denial clears displayed rows and photo, and stale responses
   globalThis.fetch = async () => Response.json({ id: 'byob', title: '결과', revision: 2, participantId: 'joined', rows: [row] });
   try {
     const node = named(entry.render(), 'PublicResults'); results = mount(() => node.type(node.props)); results.render(); await settle(); let tree = results.render();
+    const heading = nodes(tree).find(item => item.type === 'h2'); assert.equal(heading.props.id, 'ranked-vote-heading', 'renaming on the results screen returns focus to this title'); assert.equal(heading.props.tabIndex, -1);
     assert.ok(!JSON.stringify(tree).includes('같으면 공동 순위')); assert.ok(!JSON.stringify(tree).includes('함께 나누는 결과'));
     named(tree, 'RankedResultList').props.onPhoto(row); tree = results.render(); assert.equal(named(tree, 'PhotoDialog').props.photo, row);
     globalThis.fetch = async () => Response.json({ error: '참여했던 이름으로 로그인해 주세요.', code: 'participant_required' }, { status: 403 });
@@ -357,7 +358,7 @@ test('result refresh denial clears displayed rows and photo, and stale responses
   } finally { results?.close(); entry.close(); env.restore(); }
 });
 
-test('start explains why it is off, and a failed close dismisses the dialog with its error beside the buttons', async () => {
+test('start explains why it is off, and a failed close keeps the dialog open with its error inside', async () => {
   const env = environment();
   const wines = count => Array.from({ length: count }, (_, i) => ({ id: 'wine-' + i, number: i + 1, name: '와인 ' + i, photoUrl: null }));
   let state = { event: { title: '모임' }, activities: [{ ...activity('private', 'waiting'), started: false, resultsLocked: false, votingMethod: 'custom', rankPoints: [5, 3, 1] }], participants: [], submittedCount: 0, candidates: [] };
@@ -382,12 +383,28 @@ test('start explains why it is off, and a failed close dismisses the dialog with
     const closeNode = confirming(control.render(), '마감'); assert.match(closeNode.props.request.description, /결과는 호스트만 볼 수 있고/);
     dialog = mount(() => closeNode.type(closeNode.props)); button(dialog.render(), '마감').props.onClick(); dialog.render();
     await nodes(dialog.render()).find(item => item.type === 'form').props.onSubmit({ preventDefault() {} });
-    assert.equal(nodes(dialog.render()).find(item => item.type === 'dialog'), undefined);
-    assert.ok(JSON.stringify(control.render()).includes('마감 실패'));
+    assert.ok(nodes(dialog.render()).find(item => item.type === 'dialog'), 'a refused close stays in the dialog, like reset and delete');
+    assert.ok(JSON.stringify(dialog.render()).includes('마감 실패')); assert.ok(!JSON.stringify(control.render()).includes('마감 실패'));
   } finally { await settle(); dialog?.close(); control?.close(); app.close(); env.restore(); }
 });
 
-test('a closed vote asks before saving a wider result audience and reports a failed save above the buttons', async () => {
+test('the start and close confirmations remount when a setting they describe changes behind an open dialog', () => {
+  const env = environment();
+  let state = { event: { title: '모임' }, activities: [{ ...activity('private', 'open'), resultsLocked: false, votingMethod: 'full' }], participants: [], submittedCount: 0, candidates: [{ id: 'wine', number: 1, name: '와인', photoUrl: null }] };
+  const app = mount(() => Progress({ state, action: async () => true, busy: false }));
+  // A new key remounts the shared dialog, which closes it, so it cannot confirm with the wording it copied when it opened.
+  const keys = () => { const node = named(app.render(), 'ActivityControl'); const control = mount(() => node.type(node.props)); try { return nodes(control.render()).filter(item => item.type?.name === 'DestructiveAction').map(item => item.key); } finally { control.close(); } };
+  try {
+    let previous = keys(); assert.equal(new Set(previous).size, 2); assert.ok(previous.every(Boolean));
+    state = { ...state, participants: [{ id: 'person', name: '참가자' }], submittedCount: 1 }; assert.deepEqual(keys(), previous, 'an ordinary refresh keeps an open dialog');
+    for (const change of [{ resultVisibility: 'public' }, { votingMethod: 'winner' }, { revision: 3 }]) {
+      state = { ...state, activities: [{ ...state.activities[0], ...change }] }; const next = keys();
+      assert.ok(next.every((key, index) => key !== previous[index]), JSON.stringify(change)); previous = next;
+    }
+  } finally { app.close(); env.restore(); }
+});
+
+test('a closed vote asks before saving a wider result audience and keeps a failed save inside the dialog', async () => {
   const env = environment(); const requests = []; let fail = true; let dialog;
   let state = { event: { title: '모임', memo: '' }, activities: [{ ...activity('private', 'closed'), resultsLocked: false }], participants: [], submittedCount: 0, candidates: [] };
   const action = async (path, method, body, feedback) => {
@@ -403,9 +420,9 @@ test('a closed vote asks before saving a wider result audience and reports a fai
   const confirmSave = async node => {
     dialog?.close(); dialog = mount(() => node.type(node.props)); button(dialog.render(), '설정 모두 저장').props.onClick(); dialog.render();
     await nodes(dialog.render()).find(item => item.type === 'form').props.onSubmit({ preventDefault() {} });
-    assert.equal(nodes(dialog.render()).find(item => item.type === 'dialog'), undefined, 'the dialog closes whether or not the save worked');
     return app.render();
   };
+  const dialogOpen = () => !!nodes(dialog.render()).find(item => item.type === 'dialog');
   try {
     let tree = app.render(); assert.equal(confirm(tree), undefined);
     tree = choose(tree, 'participants');
@@ -413,8 +430,9 @@ test('a closed vote asks before saving a wider result audience and reports a fai
     assert.match(confirm(tree).props.request.description, /^저장하면 바로 이 투표에 참여했던 이름으로 로그인한 참가자가 결과를 볼 수 있습니다\./);
     assert.match(confirm(tree).props.request.description, /‘호스트만 보기’로 되돌려도 다시 시작할 수 없고, 투표 기록을 초기화해야/);
     await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }); assert.equal(requests.length, 0, 'submitting the form cannot skip the confirmation');
-    tree = await confirmSave(confirm(tree)); assert.equal(requests.length, 1); assert.ok(JSON.stringify(panel(tree)).includes('공개 저장 실패')); assert.ok(confirm(tree));
-    fail = false; tree = await confirmSave(confirm(tree));
+    tree = await confirmSave(confirm(tree)); assert.equal(requests.length, 1); assert.ok(confirm(tree));
+    assert.equal(dialogOpen(), true, 'a refused save stays in the dialog'); assert.ok(JSON.stringify(dialog.render()).includes('공개 저장 실패')); assert.ok(!JSON.stringify(panel(tree)).includes('공개 저장 실패'));
+    fail = false; tree = await confirmSave(confirm(tree)); assert.equal(dialogOpen(), false);
     assert.deepEqual(requests.at(-1), ['/admin/settings', 'PATCH', { activities: [{ id: 'byob', revision: 2, resultVisibility: 'participants' }] }]);
     assert.equal(confirm(tree), undefined); assert.equal(button(panel(tree), '설정 모두 저장').props.disabled, true);
     tree = choose(tree, 'public');

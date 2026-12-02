@@ -52,6 +52,12 @@ export function dragScrollDelta(bounds: Pick<DOMRect, 'left' | 'right' | 'top' |
   return 0;
 }
 
+// A sticky submit bar covers the bottom of the screen, so the list scrolls as the pointer nears the bar, not the edge hidden under it.
+export function dragFloor(list: Element | null, viewportHeight: number) {
+  const bar = list?.closest('form')?.querySelector('.form-footer');
+  return bar && getComputedStyle(bar).position === 'sticky' ? Math.min(viewportHeight, bar.getBoundingClientRect().top) : viewportHeight;
+}
+
 export default function RankedBallot({ candidates, ranking, submitted, disabled, compact = false, rankPoints, onMove, onDragMove, onPhoto }: Props) {
   const list = useRef<HTMLOListElement>(null);
   const drag = useRef<Drag | null>(null);
@@ -127,7 +133,7 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
     if (!active || !bounds) return;
     active.frame = 0;
     const elapsed = active.lastFrame === null ? 16 : now - active.lastFrame;
-    const delta = dragScrollDelta(bounds, active.x, active.y, window.innerHeight, elapsed);
+    const delta = dragScrollDelta(bounds, active.x, active.y, dragFloor(list.current, window.innerHeight), elapsed);
     const before = window.scrollY;
     if (delta) window.scrollBy(0, delta);
     setDropIndex(indexAt(active.x, active.y));

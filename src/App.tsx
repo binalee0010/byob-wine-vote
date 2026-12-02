@@ -26,10 +26,15 @@ export function PhotoDialog({ photo, onClose }: {
     return <dialog ref={ref} className="photo-dialog" aria-labelledby={titleId} onCancel={onClose} onClick={e => { if (e.target === e.currentTarget)
         onClose(); }}><div className="row spread"><h2 id={titleId}>{photo?.name}</h2><button type="button" onClick={onClose} aria-label="와인 상세 닫기">닫기</button></div>{photo?.description && <p className="candidate-description">{photo.description}</p>}{photo?.photoUrl && <img src={photo.photoUrl} alt={photo.name + ' 확대 사진'}/>}</dialog>;
 }
+const missingVote = <div className="participant-shell ballot-shell"><SiteHeader title={siteTitle}/><main id="main-content"><section className="panel ballot-status">
+    <h2>투표 주소가 없습니다</h2><Notice error>주소가 잘못되었거나 삭제된 투표입니다. 호스트에게 투표 주소를 다시 확인해 주세요.</Notice>
+  </section></main></div>;
 export default function App() {
     const [standalone, setStandalone] = useState(false);
     const useStandalone = useCallback(() => setStandalone(true), []);
     if (/^\/v\/[^/]+\/?$/.test(location.pathname)) return <ParticipantApp />;
+    // The server answers any other address under /v/ with the app and a 404, so it is a vote that does not exist, not the host login.
+    if (location.pathname.startsWith('/v/')) return missingVote;
     if (standalone) return location.pathname.startsWith('/admin') ? <Admin /> : <ParticipantApp />;
     return <MemberPortal onStandalone={useStandalone}/>;
 }
@@ -169,9 +174,7 @@ function ParticipantApp() {
         setBusy(false);
     } }
     if (missing)
-        return <div className="participant-shell ballot-shell"><SiteHeader title={siteTitle}/><main id="main-content"><section className="panel ballot-status">
-    <h2>투표 주소가 없습니다</h2><Notice error>주소가 잘못되었거나 삭제된 투표입니다. 호스트에게 투표 주소를 다시 확인해 주세요.</Notice>
-  </section></main></div>;
+        return missingVote;
     if (!data)
         return <div className="participant-shell ballot-shell"><main>{connectionError ? <>
     <Notice error>{connectionError}</Notice><button type="button" onClick={() => { setConnectionError(''); void refresh().catch(() => { }); }}>다시 불러오기</button>
@@ -459,5 +462,5 @@ function PublicResults({ view, participantId, onRevisionChanged }: {
         }
     }, [view, participantId, onRevisionChanged]);
     useEffect(() => { const stop = pollWhileVisible(load); return () => { stop(); ++loadEpoch.current; }; }, [load]);
-    return <section className="panel results"><h2>{results?.title || '투표 결과'}</h2><Notice error>{error}</Notice>{error && <button onClick={load}>다시 불러오기</button>}{results && <RankedResultList rows={results.rows} onPhoto={setPhoto} method={results.votingMethod}/>}<PhotoDialog photo={photo} onClose={() => setPhoto(null)}/></section>;
+    return <section className="panel results"><h2 id="ranked-vote-heading" tabIndex={-1}>{results?.title || '투표 결과'}</h2><Notice error>{error}</Notice>{error && <button onClick={load}>다시 불러오기</button>}{results && <RankedResultList rows={results.rows} onPhoto={setPhoto} method={results.votingMethod}/>}<PhotoDialog photo={photo} onClose={() => setPhoto(null)}/></section>;
 }

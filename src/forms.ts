@@ -13,6 +13,10 @@ export function useServerDraft(serverValue: string) {
   }, [serverValue]);
   return [draft, setDraft] as const;
 }
+// The browser asks before leaving with unsaved settings.
+export function protectUnsaved(event: BeforeUnloadEvent) { event.preventDefault(); event.returnValue = ''; }
+// Deleting the poll, logging out or an ended session leaves on purpose, so the guard is dropped before going.
+export function leave(url: string) { window.removeEventListener('beforeunload', protectUnsaved); location.replace(url); }
 export function passwordChangeError(current: string, next: string, confirmation: string) {
   if (!current) return '현재 비밀번호를 입력해 주세요.';
   if (!next) return '새 비밀번호를 입력해 주세요.';
