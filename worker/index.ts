@@ -343,7 +343,7 @@ async function resultAccess(request: Request, env: Env, a: Activity): Promise<st
     WHERE e.participant_id=? AND a.revision=? AND a.status='closed' AND a.published=1 AND a.result_visibility='participants'
       AND ${activeParticipant} AND ${activePoll(env)}`)
     .bind(participant.participant_id, a.revision, participant.token_hash, participant.participant_id, Date.now()).first()) {
-    fail(403, '이 투표에 참여한 닉네임으로 입장해 주세요.', 'participant_required');
+    fail(403, '이 투표에 참여한 이름으로 입장해 주세요.', 'participant_required');
   }
   return participant.participant_id;
 }
@@ -419,7 +419,7 @@ function activitySettings(data: Record<string, unknown>) {
     }
     points = JSON.stringify(values);
   }
-  const title = data.title === undefined ? null : text(data.title, '투표명', 100);
+  const title = data.title === undefined ? null : text(data.title, '투표 질문', 100);
   const order = data.candidateOrder;
   if (order !== undefined && order !== 'registered' && order !== 'random') fail(400, '와인 표시 순서를 확인해 주세요.', 'invalid_candidate_order');
   return { title, votingMethod: method === 'custom' ? 'top2' : method ?? null, rankPoints: points, candidateOrder: order ?? null };
@@ -551,6 +551,7 @@ async function changeState(request: Request, env: Env, id: ActivityId, admin: Se
   if (!result.meta.changes) {
     await requireAdmin(request, env);
     sameRevision(await activity(env, id), revision);
+    if (data.action === 'open' && !await env.DB.prepare('SELECT 1 FROM candidates').first()) fail(409, '등록된 와인이 없습니다. 와인을 먼저 등록해 주세요.', 'no_candidates');
     fail(409, '현재 상태에서는 변경할 수 없습니다. 등록된 와인과 투표 방식을 확인해 주세요.', 'state_conflict');
   }
   return ok();
@@ -842,14 +843,19 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
   const bindings = [admin.token_hash, Date.now(), revision];
   const [removed, updated] = await env.DB.batch([
     env.DB.prepare(`DELETE FROM candidates WHERE ${guard} RETURNING object_key`).bind(...bindings),
-    env.DB.prepare(`UPDATE activities SET revision=revision+1 WHERE id='byob' AND ${guard} RETURNING revision`).bind(...bindings)
+    env.DB.prepare(`UPDATE activities SET revision=revision+1 WHERE id='byob' AND ${guard} RETURNING revision,result_visibility,publish_on_close`).bind(...bindings)
   ]);
-  const next = updated.results[0] as { revision: number } | undefined;
+  const next = updated.results[0] as { revision: number; result_visibility: ResultVisibility; publish_on_close: number } | undefined;
   if (!next) {
     await requireAdmin(request, env);
     sameRevision(await activity(env, 'byob'), revision);
     fail(409, '투표 시작 후 와인을 변경할 수 없습니다.', 'candidates_locked');
   }
+  // The revision trigger hides results as it does for a new round; no vote existed here, so the host's audience choice returns.
+  // RETURNING reports the values from before that trigger ran.
+  if (next.result_visibility !== 'private') await env.DB.prepare(`UPDATE activities SET result_visibility=?,publish_on_close=?
+    WHERE id='byob' AND revision=? AND status='waiting' AND published=0 AND ${activeAdmin(env)}`)
+    .bind(next.result_visibility, next.publish_on_close, next.revision, admin.token_hash, Date.now()).run();
   return json({ ok: true, deleted: removed.results.length, revision: next.revision, cleanupPending: await retryCandidatePhotoCleanup(env) });
 }
 async function photo(request: Request, env: Env, id: string) {
@@ -875,7 +881,7 @@ async function participantLogin(request: Request, env: Env) {
     SELECT 1 FROM participant_round_entries e JOIN participants p ON p.id=e.participant_id
     WHERE e.revision=a.revision AND p.name_key=?)))`;
   const canJoin = () => env.DB.prepare(`SELECT 1 WHERE ${joinable}`).bind(key).first();
-  if (!await canJoin()) fail(403, '이 투표에 참여한 닉네임으로 입장해 주세요.', 'participant_not_entered');
+  if (!await canJoin()) fail(403, '이 투표에 참여한 이름으로 입장해 주세요.', 'participant_not_entered');
   const token = randomToken(), hash = await digest(token), seconds = 30 * 24 * 3600, now = Date.now();
   await env.DB.batch([
     env.DB.prepare(`DELETE FROM sessions WHERE (token_hash=? OR expires_at<=?) AND ${activePoll(env)} AND ${joinable}`).bind(await digest(readCookie(request, cookieName(env, 'participant'))), now, key),
@@ -886,10 +892,29 @@ async function participantLogin(request: Request, env: Env) {
   ]);
   const participant = await env.DB.prepare('SELECT p.id,p.name FROM participants p JOIN sessions s ON s.participant_id=p.id WHERE s.token_hash=?').bind(hash).first<Participant>();
   if (!participant) {
-    if (!await canJoin()) fail(403, '이 투표에 참여한 닉네임으로 입장해 주세요.', 'participant_not_entered');
+    if (!await canJoin()) fail(403, '이 투표에 참여한 이름으로 입장해 주세요.', 'participant_not_entered');
     fail(409, '참여 상태가 바뀌었습니다. 이름을 다시 입력해 주세요.', 'participant_changed');
   }
   return json({ participant }, 200, { 'Set-Cookie': sessionCookie(env, 'participant', token, seconds) });
+}
+async function renameParticipant(request: Request, env: Env) {
+  await rateLimit(request, env, 'participant', 120);
+  const participant = await requireParticipant(request, env);
+  const name = normalizeName((await body(request)).name), key = nameKey(name);
+  // The row keeps its id, so its ballot, session and entry records follow the new name.
+  const renamed = await env.DB.prepare(`UPDATE participants SET name=?,name_key=? WHERE id=?
+    AND NOT EXISTS(SELECT 1 FROM participants other WHERE other.name_key=? AND other.id<>?)
+    AND EXISTS(SELECT 1 FROM activities a WHERE a.id='byob' AND (a.status<>'closed' OR EXISTS(
+      SELECT 1 FROM participant_round_entries e WHERE e.revision=a.revision AND e.participant_id=?)))
+    AND ${activeParticipant} AND ${activePoll(env)} RETURNING id,name`)
+    .bind(name, key, participant.id, key, participant.id, participant.id, participant.token_hash, participant.id, Date.now()).first<Participant>();
+  if (!renamed) {
+    await requireParticipant(request, env);
+    if (await env.DB.prepare('SELECT 1 FROM participants WHERE name_key=? AND id<>?').bind(key, participant.id).first())
+      fail(409, '이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.', 'name_taken');
+    fail(403, '이 투표에 참여한 이름으로 입장해 주세요.', 'participant_not_entered');
+  }
+  return json({ participant: renamed });
 }
 
 async function appManifest(request: Request, env: Env, path: string) {
@@ -938,6 +963,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === '/api/mode' && method === 'GET') return json({ mode: 'ranked-byob' });
   if (path === '/api/session') {
     if (method === 'POST') return participantLogin(request, env);
+    if (method === 'PATCH') return renameParticipant(request, env);
     if (method === 'DELETE') return revoke(request, env, 'participant');
   }
   if (path === '/api/admin/login' && method === 'POST') { await rateLimit(request, env, 'admin', 8); const data = await body(request); const password = typeof data.password === 'string' && data.password.length > 0 ? data.password : fail(400, '비밀번호를 확인해 주세요.'); const verified=await verifyPassword(password, env);if (!verified.valid) fail(401, '비밀번호가 일치하지 않습니다.', 'invalid_password'); return json({ ok: true }, 200, { 'Set-Cookie': await createSession(request, env, 'admin', null,verified.version) }); }
@@ -973,6 +999,15 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   return fail(404, '요청한 경로가 없습니다.', 'not_found');
 }
+// A browser opening a dead poll link gets the app shell with 404 so the app can explain it; API callers keep the JSON 404.
+async function missingPoll(request: Request, env: Env, path: string): Promise<Response> {
+  if (['GET', 'HEAD'].includes(request.method) && !/^\/v\/[^/]*\/api(?:\/|$)/.test(path)) {
+    const page = await assetResponse(request, env, path).catch(() => null);
+    if (page?.ok && page.headers.get('Content-Type')?.includes('text/html')) return new Response(page.body, { status: 404, headers: page.headers });
+    await page?.body?.cancel();
+  }
+  return fail(404, '투표 주소가 없습니다.', 'not_found');
+}
 function withPath(request: Request, path: string) {
   const url = new URL(request.url); url.pathname = path;
   return new Request(url, request);
@@ -989,8 +1024,8 @@ async function memberRoute(request: Request, env: Env, ctx?: ExecutionContext): 
   let workspace: Workspace | undefined;
   let apiRequest = request;
   if (path.startsWith('/v/')) {
-    if (!match) fail(404, '투표 주소가 없습니다.', 'not_found');
-    workspace = await getWorkspaceBySlug(env, match[1]) ?? fail(404, '투표 주소가 없습니다.', 'not_found');
+    workspace = match ? await getWorkspaceBySlug(env, match[1]) ?? undefined : undefined;
+    if (!match || !workspace) return missingPoll(request, env, path);
     if (!match[2]) return assetResponse(request, env, path);
     apiRequest = withPath(request, match[2]);
     if (match[2].startsWith('/api/members/')) fail(404, '요청한 경로가 없습니다.', 'not_found');

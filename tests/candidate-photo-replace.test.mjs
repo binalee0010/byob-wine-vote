@@ -102,7 +102,7 @@ test('opaque member poll photo replacement requires its current owner and member
     const poll=(await owner('/api/members/polls','POST',{title:'Scoped photos',requestId:'scoped-photo-poll'},{headers:{'x-member-csrf':csrf}})).body.poll,base=`/v/${poll.slug}/api`;
     const candidate=(await owner(base+'/admin/candidates','POST',photo('Scoped wine'),{headers:{'x-member-csrf':csrf}})).body.candidate;
     const url=base+path(candidate).slice(4);
-    const signed=await other('/api/members/signup','POST',{email:'other@example.test',password:'8'});await owner(`/api/members/requests/${signed.body.member.id}/approve`,'POST',{}, {headers:{'x-member-csrf':csrf}});const otherSession=await other('/api/members/session');
+    const signed=await other('/api/members/signup','POST',{email:'other@example.test',password:'Member-8'});await owner(`/api/members/requests/${signed.body.member.id}/approve`,'POST',{}, {headers:{'x-member-csrf':csrf}});const otherSession=await other('/api/members/session');
     assert.equal((await other(url,'PUT',replacement(candidate),{headers:{'x-member-csrf':otherSession.body.csrfToken}})).status,403);
     assert.equal((await owner(url,'PUT',replacement(candidate))).status,403);
     const response=await owner(url,'PUT',replacement(candidate),{headers:{'x-member-csrf':csrf}});assert.equal(response.status,200,JSON.stringify(response.body));assert.match(response.body.candidate.photoUrl,new RegExp(`^${base}/photos/.*\\?v=[a-f0-9]{32}$`));

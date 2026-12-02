@@ -49,9 +49,13 @@ export function workspaceDatabase(db: D1Database, workspace: Workspace): D1Datab
   });
 }
 
+// Nothing drops or downgrades namespace tables, and a deploy that adds a lazy migration starts fresh isolates.
+// shortcut: each cold isolate still checks a namespace once, record readiness in D1 if cold starts dominate the reads.
+const readyNamespaces = new Set<string>();
+
 export async function ensureWorkspace(env: { DB: D1Database }, workspace: Workspace) {
   checkWorkspace(workspace);
-  if (!workspace.namespace) return;
+  if (!workspace.namespace || readyNamespaces.has(workspace.namespace)) return;
   const table = `${workspace.namespace}_event`;
   const exists = await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").bind(table).first();
   const descriptionReady = async () => /\bdescription\b/i.test((await env.DB.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").bind(`${workspace.namespace}_candidates`).first<{sql:string}>())?.sql ?? '');
@@ -66,7 +70,7 @@ export async function ensureWorkspace(env: { DB: D1Database }, workspace: Worksp
   const activityColumns = exists ? await activityReady() : { audience: false, order: false };
   const audienceExists = activityColumns.audience, orderExists = activityColumns.order;
   const photoReplaceExists = exists && await photoReplaceReady();
-  if (descriptionExists && entriesExist && memoExists && audienceExists && photoReplaceExists && orderExists) return;
+  if (descriptionExists && entriesExist && memoExists && audienceExists && photoReplaceExists && orderExists) { readyNamespaces.add(workspace.namespace); return; }
   const statements = `${exists ? '' : initialSchema}\n${descriptionExists ? '' : candidateDescription}\n${entriesExist ? '' : participantEntries}\n${memoExists ? '' : eventMemo}\n${audienceExists ? '' : resultAudience}\n${photoReplaceExists ? '' : candidatePhotoReplace}\n${orderExists ? '' : candidateOrder}`.split(/;\s*(?:\r?\n|$)/).map(statement => statement.trim()).filter(statement => statement && !/^PRAGMA\b/i.test(statement));
   // D1 batches are atomic; IF NOT EXISTS and seed conflicts also allow concurrent first access.
   try {
@@ -79,6 +83,7 @@ export async function ensureWorkspace(env: { DB: D1Database }, workspace: Worksp
     const currentActivity = await activityReady();
     if (!await descriptionReady() || !await entriesReady() || !await memoReady() || !currentActivity.audience || !currentActivity.order || !await photoReplaceReady()) throw error;
   }
+  readyNamespaces.add(workspace.namespace);
 }
 
 export function workspacePhotoKey(workspace: Workspace | undefined, key: string) {

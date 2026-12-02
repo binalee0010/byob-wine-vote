@@ -16,8 +16,11 @@ async function initializePoll(env:Env,row:PollRow) {
   if(row.initialized)return;
   await ensureWorkspace(env,row);
   const db=workspaceDatabase(env.DB,row);
+  // The vote question starts as the poll's name, cut to the question's 100-character limit, instead of the schema placeholder.
+  const question=row.creation_title.slice(0,100).replace(/[\ud800-\udbff]$/,'');
   await env.DB.batch([
     db.prepare('UPDATE event SET title=? WHERE id=1 AND EXISTS(SELECT 1 FROM member_polls WHERE slug=? AND initialized=0)').bind(row.creation_title,row.slug),
+    db.prepare("UPDATE activities SET title=? WHERE id='byob' AND title='새 투표' AND EXISTS(SELECT 1 FROM member_polls WHERE slug=? AND initialized=0)").bind(question,row.slug),
     env.DB.prepare('UPDATE member_polls SET initialized=1 WHERE slug=? AND deleted_at IS NULL').bind(row.slug)
   ]);
 }

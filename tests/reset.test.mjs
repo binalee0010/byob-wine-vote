@@ -8,7 +8,7 @@ import { client, createApp, TEST_PASSWORD } from './harness.mjs';
 
 const bundle = await build({ entryPoints: ['worker/password-reset.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'] });
 const { requestPasswordReset, confirmPasswordReset } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
-const ownerEmail = 'owner@example.test', memberPassword = 'Original-member-password!', nextPassword = '24';
+const ownerEmail = 'owner@example.test', memberPassword = 'Original-member-password!', nextPassword = 'Next-24!';
 const smtp = JSON.stringify({ secure: true, host: 'smtp.example.test', port: 465, user: 'synthetic', pass: 'synthetic', from: 'BYOB <noreply@example.test>' });
 const digest = value => createHash('sha256').update(value).digest('hex');
 async function environment(local, overrides = {}) {
@@ -79,6 +79,8 @@ test('a member email link resets once, revokes own sessions and preserves approv
     assert(!JSON.stringify(stored).includes(firstToken)); assert(!JSON.stringify(stored).includes(secondToken));
     assert(stored.every(row => row.expires_at > Date.now() + 29 * 60000 && row.expires_at <= Date.now() + 30 * 60000));
     assert.equal((await confirm(member, firstToken, '')).status, 400);
+    // A too-short password is refused before the link is spent.
+    assert.deepEqual((await confirm(member, firstToken, '1234567')).body, { error: '비밀번호는 8자 이상으로 입력해 주세요.', code: 'password_too_short' });
     assert.equal((await confirm(member, 'f'.repeat(64))).body.code, 'invalid_reset_token');
     const reset = await confirm(member, firstToken);
     assert.equal(reset.status, 200); assert.deepEqual(reset.body, { ok: true });

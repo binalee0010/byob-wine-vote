@@ -31,6 +31,12 @@ function password(value:unknown) {
   if(typeof value!=='string' || !value.length)fail(400,'비밀번호를 입력해 주세요.');
   return value;
 }
+// Only new passwords are measured, so accounts created before this rule keep signing in.
+function newPassword(value:unknown) {
+  const result=password(value);
+  if(result.length<8)fail(400,'비밀번호는 8자 이상으로 입력해 주세요.','password_too_short');
+  return result;
+}
 function sameOrigin(request:Request) {
   if(request.headers.get('origin')!==new URL(request.url).origin || request.headers.get('sec-fetch-site')==='cross-site')fail(403,'같은 사이트에서 다시 요청해 주세요.','csrf');
 }
@@ -78,9 +84,10 @@ export async function getWorkspaceBySlug(env:Env,slug:string):Promise<Workspace|
     return {slug:'owner',publicSlug:slug,namespace:null,memberId:'owner'};
   }
   if(await env.DB.prepare('SELECT 1 FROM member_polls WHERE slug=? AND deleted_at IS NOT NULL').bind(slug).first())return null;
-  const poll=await env.DB.prepare("SELECT p.namespace,m.id,m.email,m.role FROM member_polls p JOIN members m ON m.id=p.member_id WHERE p.slug=? AND p.deleted_at IS NULL AND m.status='approved'").bind(slug).first<{namespace:string|null;id:string;email:string;role:string}>();
+  // 'rejected' also means suspended. Only once-approved members own a poll or a share link, and those links keep working; admin routes still require 'approved'.
+  const poll=await env.DB.prepare("SELECT p.namespace,m.id,m.email,m.role FROM member_polls p JOIN members m ON m.id=p.member_id WHERE p.slug=? AND p.deleted_at IS NULL AND m.status IN ('approved','rejected')").bind(slug).first<{namespace:string|null;id:string;email:string;role:string}>();
   if(poll)return poll.role==='owner' && poll.email!==ownerEmail(env)?null:{slug,namespace:poll.namespace,memberId:poll.id};
-  const row=await env.DB.prepare("SELECT id,workspace_slug,namespace,email,role FROM members WHERE workspace_slug=? AND status='approved'").bind(slug).first<{id:string;workspace_slug:string;namespace:string|null;email:string;role:string}>();
+  const row=await env.DB.prepare("SELECT id,workspace_slug,namespace,email,role FROM members WHERE workspace_slug=? AND (status='approved' OR (status='rejected' AND EXISTS(SELECT 1 FROM poll_public_links WHERE poll_slug=members.workspace_slug)))").bind(slug).first<{id:string;workspace_slug:string;namespace:string|null;email:string;role:string}>();
   if(!row || (row.role==='owner' && row.email!==ownerEmail(env)))return null;
   return {slug:row.workspace_slug,namespace:row.namespace,memberId:row.id};
 }
@@ -114,7 +121,7 @@ function sessionJson(member:MemberSession|null,status=200,headers?:HeadersInit) 
 }
 async function signup(request:Request,env:Env,ctx?:ExecutionContext) {
   const adminEmail=ownerEmail(env);await rateLimit(request,env,'signup-ip',8);
-  const data=await body(request),address=email(data.email),secret=password(data.password);
+  const data=await body(request),address=email(data.email),secret=newPassword(data.password);
   await rateLimit(request,env,'signup-email',5,address);
   if(address===adminEmail)fail(403,'관리자 이메일은 기존 관리자 비밀번호로 로그인해 주세요.','owner_signup_forbidden');
   const id=crypto.randomUUID().replaceAll('-',''),{hash}=await passwordOperation<{hash:string}>(env,'/hash',{password:secret}),version=crypto.randomUUID(),now=Date.now();
@@ -131,7 +138,10 @@ async function signup(request:Request,env:Env,ctx?:ExecutionContext) {
 async function login(request:Request,env:Env) {
   const adminEmail=ownerEmail(env);await rateLimit(request,env,'login-ip',12);
   const data=await body(request),address=email(data.email),secret=password(data.password);
-  await rateLimit(request,env,'login-email',8,address);
+  // Eight tries per address and network, so a stranger cannot lock a member out; forty per address caps spread-out guessing.
+  // Emails never contain a space, so the joined key is unambiguous. Blocked tries stop before the address-wide count.
+  await rateLimit(request,env,'login-email-ip',8,`${address} ${request.headers.get('cf-connecting-ip')??'local'}`);
+  await rateLimit(request,env,'login-email',40,address);
   let row:MemberRow|null,version:string;
   if(address===adminEmail) {
     const credential=await passwordOperation<{valid:boolean;version:string}>(env,'/verify',{password:secret});
@@ -149,7 +159,7 @@ async function login(request:Request,env:Env) {
 }
 async function changePassword(request:Request,env:Env,member:MemberSession) {
   await rateLimit(request,env,'password-ip',8);await rateLimit(request,env,'password-account',8,member.id);
-  const data=await body(request),current=password(data.currentPassword),next=password(data.newPassword);
+  const data=await body(request),current=password(data.currentPassword),next=newPassword(data.newPassword);
   if(member.role==='owner') {
     const stub=env.PASSWORD_VERIFIER.get(env.PASSWORD_VERIFIER.idFromName('admin-password'));
     const response=await stub.fetch('https://password.internal/member-change',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({currentPassword:current,newPassword:next,sessionHash:member.tokenHash})});
@@ -168,9 +178,12 @@ async function changePassword(request:Request,env:Env,member:MemberSession) {
   return new Response(JSON.stringify({ok:true}),{headers:new Headers([...headers,['Content-Type','application/json'],['Cache-Control','no-store']])});
 }
 async function review(request:Request,env:Env,owner:MemberSession,id:string,decision:'approved'|'rejected') {
-  await body(request);
+  // Suspending or restoring names the status the owner saw; a bare request still decides pending sign-ups only.
+  const from=(await body(request)).expectedStatus??'pending';
+  if(from!=='pending' && from!==(decision==='approved'?'rejected':'approved'))fail(400,'회원 상태를 확인해 주세요.');
   if(!/^[a-f0-9]{32}$/.test(id))fail(404,'가입 신청을 찾을 수 없습니다.','not_found');
-  const changed=await env.DB.prepare(`UPDATE members SET status=?,reviewed_at=? WHERE id=? AND role='member' AND status='pending' AND EXISTS(SELECT 1 FROM member_sessions s JOIN members o ON o.id=s.member_id JOIN admin_credentials a ON a.id=1 WHERE s.token_hash=? AND o.id='owner' AND o.role='owner' AND o.status='approved' AND o.email=? AND s.expires_at>? AND s.credential_version=a.version) RETURNING workspace_slug,namespace`).bind(decision,Date.now(),id,owner.tokenHash,ownerEmail(env),Date.now()).first<{workspace_slug:string;namespace:string}>();
+  // The member_reject_revoke trigger signs a rejected or suspended member out.
+  const changed=await env.DB.prepare(`UPDATE members SET status=?,reviewed_at=? WHERE id=? AND role='member' AND status=? AND EXISTS(SELECT 1 FROM member_sessions s JOIN members o ON o.id=s.member_id JOIN admin_credentials a ON a.id=1 WHERE s.token_hash=? AND o.id='owner' AND o.role='owner' AND o.status='approved' AND o.email=? AND s.expires_at>? AND s.credential_version=a.version) RETURNING workspace_slug,namespace`).bind(decision,Date.now(),id,from,owner.tokenHash,ownerEmail(env),Date.now()).first<{workspace_slug:string;namespace:string}>();
   if(!changed)fail(409,'이미 처리되었거나 세션이 변경되었습니다. 화면을 새로 고쳐 주세요.','request_changed');
   if(decision==='approved')await ensureWorkspace(env,{slug:changed.workspace_slug,namespace:changed.namespace});
   return json({ok:true});
@@ -191,7 +204,7 @@ export async function handleMemberRequest(request:Request,env:Env,ctx?:Execution
     }
     if(path==='/api/members/password-reset/confirm' && method==='POST') {
       ownerEmail(env);await rateLimit(request,env,'reset-confirm-ip',12);
-      const data=await body(request),next=password(data.newPassword);
+      const data=await body(request),next=newPassword(data.newPassword);
       const target=await confirmPasswordReset(env,data.token,next);
       await revokeWorkspaceAdmins(env,{slug:target.workspaceSlug,namespace:target.namespace});
       return json({ok:true});
