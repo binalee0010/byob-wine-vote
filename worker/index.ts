@@ -908,13 +908,46 @@ async function renameParticipant(request: Request, env: Env) {
       SELECT 1 FROM participant_round_entries e WHERE e.revision=a.revision AND e.participant_id=?)))
     AND ${activeParticipant} AND ${activePoll(env)} RETURNING id,name`)
     .bind(name, key, participant.id, key, participant.id, participant.id, participant.token_hash, participant.id, Date.now()).first<Participant>();
-  if (!renamed) {
+  const current = renamed ?? await continueEarlierParticipant(env, participant, name, key);
+  if (!current) {
     await requireParticipant(request, env);
     if (await env.DB.prepare('SELECT 1 FROM participants WHERE name_key=? AND id<>?').bind(key, participant.id).first())
       fail(409, '이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.', 'name_taken');
     fail(403, '이 투표에 참여한 이름으로 입장해 주세요.', 'participant_not_entered');
   }
-  return json({ participant: renamed });
+  return json({ participant: current });
+}
+// A name is the identity, so a name whose row only an earlier round left behind is the same person coming back:
+// this round's entry, ballot and sessions move to that row. Earlier rounds' records and the requester's own row stay as they are.
+async function continueEarlierParticipant(env: Env, participant: Participant & { token_hash: string }, name: string, key: string) {
+  const self = participant.id, now = Date.now(), who = [key, self];
+  const earlier = '(SELECT id FROM participants WHERE name_key=? AND id<>?)';
+  // Left behind means no roster entry, round entry or ballot now. The answer_update_open trigger lets a ballot change hands only while voting is open.
+  const guard = `EXISTS(SELECT 1 FROM participants o WHERE o.name_key=? AND o.id<>?
+      AND NOT EXISTS(SELECT 1 FROM participant_entries WHERE participant_id=o.id)
+      AND NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob' AND participant_id=o.id)
+      AND NOT EXISTS(SELECT 1 FROM participant_round_entries e JOIN activities a ON a.id='byob' AND a.revision=e.revision WHERE e.participant_id=o.id))
+    AND EXISTS(SELECT 1 FROM activities a WHERE a.id='byob'
+      AND (a.status<>'closed' OR EXISTS(SELECT 1 FROM participant_round_entries e WHERE e.revision=a.revision AND e.participant_id=?))
+      AND ((a.status='open' AND a.published=0) OR NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob' AND participant_id=?)))
+    AND ${activeParticipant} AND ${activePoll(env)}`;
+  const guardValues = [...who, self, self, participant.token_hash, self, now];
+  // Moving the sessions ends the guard above. A session on a participant without a roster entry exists only inside this batch
+  // (the participant_session_entry trigger adds the entry with every session), so it marks the rest of the same move.
+  const moving = `EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND role='participant' AND participant_id=${earlier} AND expires_at>?)
+    AND NOT EXISTS(SELECT 1 FROM participant_entries WHERE participant_id=${earlier}) AND ${activePoll(env)}`;
+  const move = [...who, self, participant.token_hash, ...who, now, ...who];
+  const result = await env.DB.batch([
+    // The host's roster gains this name, as it does when an earlier participant enters again.
+    env.DB.prepare(`UPDATE event SET roster_revision=roster_revision+1 WHERE id=1 AND ${guard}`).bind(...guardValues),
+    env.DB.prepare(`UPDATE participants SET name=? WHERE id=${earlier} AND ${guard} RETURNING id,name`).bind(name, ...who, ...guardValues),
+    env.DB.prepare(`UPDATE sessions SET participant_id=${earlier} WHERE role='participant' AND participant_id=? AND ${guard}`).bind(...who, self, ...guardValues),
+    env.DB.prepare(`UPDATE answers SET participant_id=${earlier} WHERE activity_id='byob' AND participant_id=? AND ${moving}`).bind(...move),
+    env.DB.prepare(`UPDATE participant_round_entries SET participant_id=${earlier}
+      WHERE participant_id=? AND revision=(SELECT revision FROM activities WHERE id='byob') AND ${moving}`).bind(...move),
+    env.DB.prepare(`UPDATE participant_entries SET participant_id=${earlier} WHERE participant_id=? AND ${moving}`).bind(...move)
+  ]);
+  return result[1].results[0] as Participant | undefined;
 }
 
 async function appManifest(request: Request, env: Env, path: string) {
