@@ -433,10 +433,11 @@ test('account settings stay open when a confirmation dialog inside them is dismi
 });
 
 test('an owner suspends a member only after confirming and re-approves a stopped one, each from the status the screen showed', async () => {
-  const restore = environment(); const requests = []; const status = { 'member-id': 'approved', 'other-id': 'rejected' }; let conflict = false, fail = false;
+  const restore = environment(); const requests = []; const status = { 'member-id': 'approved', 'other-id': 'rejected' }; let conflict = false, fail = false, loadFail = false;
   globalThis.window.requestAnimationFrame = () => {}; globalThis.document.getElementById = () => null;
   globalThis.fetch = async (url, init) => {
     requests.push([url, init]);
+    if (init.method !== 'POST' && loadFail) return Response.json({ error: '목록 실패' }, { status: 503 });
     if (init.method !== 'POST') return Response.json({ requests: [{ ...member(status['member-id']), createdAt: '2026-11-21T10:00:00Z' }, { ...member(status['other-id']), id: 'other-id', email: 'other@example.com', createdAt: '2026-11-20T10:00:00Z' }] });
     if (fail) return Response.json({ error: '정지 실패' }, { status: 503 });
     const [, id, decision] = url.match(/requests\/([^/]+)\/(approve|reject)$/); status[id] = decision === 'approve' ? 'approved' : 'rejected';
@@ -472,6 +473,10 @@ test('an owner suspends a member only after confirming and re-approves a stopped
     reapprove(tree, 'member@example.com').props.onClick(); await settle(); tree = app.render(); text = JSON.stringify(tree);
     assert.deepEqual(posts().at(-1), ['/api/members/requests/member-id/approve', { expectedStatus: 'rejected' }]);
     assert.ok(text.includes('member@example.com 회원을 다시 승인했습니다.')); assert.equal(named(tree, 'DestructiveAction').props.accessibleLabel, 'member@example.com 정지');
+    // A saved suspension whose reload fails is still a success: the dialog closes and the reload error shows above the lists.
+    loadFail = true; const sent = posts().length;
+    assert.equal(await confirm(named(tree, 'DestructiveAction')), true); text = JSON.stringify(app.render());
+    assert.equal(posts().length, sent + 1); assert.equal(inDialog.length, 2); assert.ok(text.includes('member@example.com 회원을 정지했습니다.')); assert.ok(text.includes('목록 실패'));
   } finally { app.close(); restore(); }
 });
 
