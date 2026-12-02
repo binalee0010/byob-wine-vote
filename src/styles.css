@@ -280,10 +280,13 @@ body{padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inse
 .candidate-editor textarea{field-sizing:content;resize:none}
 @supports not (field-sizing:content){.candidate-editor textarea{resize:vertical}}
 /* A sticky child only sticks inside a flex column, not inside a grid cell. */
-.candidate-names-form{display:flex;flex-direction:column}
+.candidate-names-form{display:flex;flex-direction:column;gap:16px}
 .candidate-save-bar{position:sticky;bottom:0;z-index:2;display:grid;gap:8px;justify-items:end;padding:12px 0 calc(12px + env(safe-area-inset-bottom,0px));border-top:1px solid var(--line);background:#fffdfb}
 .candidate-save-bar>.notice{justify-self:stretch;margin:0}
 .candidate-save-bar>button{justify-self:end}
+/* The delete confirmation opens inside a wine card, outside any panel, so it takes the sizes the other confirmations get from theirs. */
+.candidate-editor .destructive-dialog button{font-size:inherit}
+@media(max-width:650px){.candidate-editor .destructive-dialog h2{font-size:19px}}
 /* Tabbing to a control scrolls it clear of the sticky bar instead of leaving it underneath. The page itself scrolls, and a text field only reveals its caret, so the room is kept on the root rather than on each control. The other admin tabs keep the bar in a hidden panel and need no room. */
 html:has(:not([hidden])>.candidate-names-form>.candidate-save-bar){scroll-padding-bottom:calc(150px + env(safe-area-inset-bottom,0px))}
 @media(max-width:650px),(hover:none) and (pointer:coarse){html:has(.participant-shell.vote-participant .form-footer){scroll-padding-bottom:calc(150px + env(safe-area-inset-bottom,0px))}}
