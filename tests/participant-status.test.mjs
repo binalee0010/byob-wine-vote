@@ -163,3 +163,101 @@ for(const legacy of [false,true])test(`a participant renames in place and keeps 
     assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results,[]);
   }finally{await local.mf.dispose();}
 });
+
+for(const mode of ['fresh','legacy','member poll'])test(`renaming to a name an earlier round left behind continues as that participant instead of adding a second ballot (${mode})`,async()=>{
+  const member=mode==='member poll',local=await createApp(member?{bindings:{SUPERADMIN_EMAIL:'owner@example.test'}}:{legacy:mode==='legacy'});
+  try{
+    let admin=client(local.mf),base='/api',prefix='';
+    if(member){
+      const api=admin;let csrf='';
+      admin=async(path,method='GET',data,options={})=>{
+        const response=await api(path,method,data,{...options,headers:{...(csrf?{'X-Member-CSRF':csrf}:{}),...options.headers}});
+        if(response.body && 'csrfToken' in response.body)csrf=response.body.csrfToken;
+        return response;
+      };
+      assert.equal((await admin('/api/members/login','POST',{email:'owner@example.test',password:TEST_PASSWORD})).status,200);
+      const poll=(await admin('/api/members/polls','POST',{title:'Reused poll',requestId:'reused-poll-1'})).body.poll;
+      base=`/v/${poll.slug}/api`;prefix=`m_${poll.slug}_`;
+    }else await login(admin);
+    const host=(path,method,data)=>admin(base+'/admin'+path,method,data);
+    const roster=async()=>{const response=await host('/state');assert.equal(response.status,200,JSON.stringify(response.body));return response.body;};
+    const rows=async(table,where='1=1')=>(await local.db.prepare(`SELECT * FROM ${prefix}${table} WHERE ${where} ORDER BY rowid`).all()).results;
+    const enter=async name=>{const api=client(local.mf),response=await api(base+'/session','POST',{name});assert.equal(response.status,200,JSON.stringify(response.body));return {api,id:response.body.participant.id};};
+    const rename=(person,name)=>person.api(base+'/session','PATCH',{name});
+    const act=async(action,revision)=>assert.equal((await host('/activities/byob/state','POST',{action,revision})).status,200);
+    const addWine=async revision=>{const response=await host('/candidates','POST',{name:'Wine',requestId:`wine-request-${revision}`,revision});assert.equal(response.status,200,JSON.stringify(response.body));return response.body.candidate.id;};
+    const vote=(person,wine,expectedParticipantId)=>person.api(base+'/activities/byob/answer','PUT',{ranking:[wine],revision:2,...(expectedParticipantId?{expectedParticipantId}:{})});
+    const held=async id=>Object.fromEntries(await Promise.all(['sessions','participant_entries','participant_round_entries','answers'].map(async table=>[table,(await rows(table,`participant_id='${id}'`)).length])));
+
+    // Earlier rounds: the names enter, a wine reset keeps their revision 0 entries, then a round is voted, closed and its records reset.
+    await addWine(0);
+    const minsu=await enter('Minsu'),typo=await enter('Minsyu'),spare=await enter('Spare');
+    assert.equal((await host('/candidates/reset','POST',{confirm:'reset-wines',revision:0})).status,200);
+    const wine=await addWine(1);await act('open',1);
+    assert.equal((await minsu.api(base+'/activities/byob/answer','PUT',{ranking:[wine],revision:1})).status,200);
+    await act('close',1);
+    assert.equal((await host('/activities/byob/reset','POST',{confirm:'reset',expectedRevision:1})).status,200);
+    assert.deepEqual((await roster()).participants,[]);
+
+    // This round the same person enters with a typo on two devices, votes, and corrects the name.
+    const guest=await enter('Minsyu'),tablet=await enter('minsyu'),active=await enter('Active');
+    assert.equal(guest.id,typo.id);assert.equal(tablet.id,typo.id);
+    await act('open',2);
+    assert.equal((await vote(guest,wine)).status,200);assert.equal((await vote(active,wine)).status,200);
+    const earlierRecords=async()=>({entries:await rows('participant_round_entries','revision<2'),archive:await rows('vote_history')});
+    const before=await roster(),kept=await earlierRecords();
+    assert.equal(kept.entries.length,3);
+    assert.deepEqual(before.participants.map(row=>row.name),['Active','Minsyu']);assert.equal(before.submittedCount,2);
+    // A name someone uses in this round is still refused.
+    const taken=await rename(guest,'active');assert.equal(taken.status,409);assert.equal(taken.body.code,'name_taken');
+    const merged=await rename(guest,' MINSU ');
+    assert.equal(merged.status,200,JSON.stringify(merged.body));assert.deepEqual(merged.body,{participant:{id:minsu.id,name:'MINSU'}});assert.equal(merged.headers.get('set-cookie'),null);
+    const after=await roster();
+    assert.deepEqual(after.participants,[{id:active.id,name:'Active',submitted:{byob:true}},{id:minsu.id,name:'MINSU',submitted:{byob:true}}]);
+    assert.equal(after.submittedCount,2);assert.deepEqual(after.byobResults,before.byobResults);assert(after.rosterRevision>before.rosterRevision);
+    assert.deepEqual(await earlierRecords(),kept);
+    // The typo row stays with only its earlier entry; this round's entry, ballot and both devices' sessions moved.
+    assert.deepEqual(await rows('participants',`id='${typo.id}'`),[{id:typo.id,name:'Minsyu',name_key:'minsyu'}]);
+    assert.deepEqual(await held(typo.id),{sessions:0,participant_entries:0,participant_round_entries:1,answers:0});
+    assert.deepEqual(await held(minsu.id),{sessions:2,participant_entries:1,participant_round_entries:2,answers:1});
+    for(const device of [guest,tablet])assert.deepEqual((await device.api(base+'/bootstrap')).body.participant,{id:minsu.id,name:'MINSU',submitted:{byob:true}});
+    assert.deepEqual((await guest.api(base+'/activities/byob')).body.mine,{ranking:[wine]});
+    assert.equal((await vote(tablet,wine,typo.id)).body.code,'participant_changed');
+    assert.equal((await vote(tablet,wine,minsu.id)).status,200);
+    // Entering the corrected name again is the same participant, so no second ballot can appear.
+    const again=await enter('minsu');assert.equal(again.id,minsu.id);assert.equal((await vote(again,wine)).status,200);
+    const revoted=await roster();assert.equal(revoted.submittedCount,2);assert.deepEqual(revoted.byobResults,before.byobResults);assert.equal(revoted.participants.length,2);
+
+    // After closing a ballot can no longer change hands, so a voter is refused; someone without a ballot still continues.
+    const idle=await enter('Idle');await act('close',2);
+    const stored=async()=>Object.fromEntries(await Promise.all(['participants','sessions','participant_entries','participant_round_entries','answers'].map(async table=>[table,await rows(table)])));
+    const closed=await stored(),refused=await rename(active,'spare');
+    assert.equal(refused.status,409);assert.equal(refused.body.code,'rename_closed');assert.deepEqual(await stored(),closed);
+    assert.deepEqual((await rename(idle,'spare')).body,{participant:{id:spare.id,name:'spare'}});
+    const final=await roster();
+    assert.deepEqual(final.participants.map(row=>row.name),['Active','MINSU','spare']);assert.equal(final.submittedCount,2);assert.deepEqual(final.byobResults,before.byobResults);
+    assert.deepEqual(await earlierRecords(),kept);
+    assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results,[]);
+  }finally{await local.mf.dispose();}
+});
+
+test('after closing, a voter asking for a name an earlier round left behind is told it cannot be done, while a name in use is still taken',async()=>{
+  const local=await createApp();
+  try{
+    const admin=client(local.mf);await login(admin);const wine=await addWine(admin);
+    const act=async(action,revision)=>assert.equal((await admin('/api/admin/activities/byob/state','POST',{action,revision})).status,200);
+    const enter=async name=>{const api=client(local.mf);assert.equal((await api('/api/session','POST',{name})).status,200);return api;};
+    await enter('Earlier');await act('open',0);await act('close',0);
+    assert.equal((await admin('/api/admin/activities/byob/reset','POST',{confirm:'reset',expectedRevision:0})).status,200);
+    const voter=await enter('Voter');await enter('Present');await act('open',1);
+    assert.equal((await voter('/api/activities/byob/answer','PUT',{ranking:[wine],revision:1})).status,200);
+    await act('close',1);
+    const dump=async()=>Object.fromEntries(await Promise.all(['participants','sessions','participant_entries','participant_round_entries','answers'].map(async table=>[table,(await local.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results])));
+    const stored=await dump(),refused=await voter('/api/session','PATCH',{name:'earlier'});
+    assert.equal(refused.status,409);assert.deepEqual(refused.body,{error:'마감된 투표에서는 이전 회차에 쓰던 이름으로 바꿀 수 없습니다.',code:'rename_closed'});
+    const taken=await voter('/api/session','PATCH',{name:'present'});assert.equal(taken.status,409);assert.equal(taken.body.code,'name_taken');
+    assert.deepEqual(await dump(),stored);
+    // Entering under that name is refused as well, which is why this voter is not told to sign out and enter again.
+    assert.equal((await client(local.mf)('/api/session','POST',{name:'earlier'})).body.code,'participant_not_entered');
+  }finally{await local.mf.dispose();}
+});
