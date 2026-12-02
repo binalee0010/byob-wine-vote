@@ -159,7 +159,7 @@ async function login(request:Request,env:Env) {
 }
 async function changePassword(request:Request,env:Env,member:MemberSession) {
   await rateLimit(request,env,'password-ip',8);await rateLimit(request,env,'password-account',8,member.id);
-  const data=await body(request),current=password(data.currentPassword),next=password(data.newPassword);
+  const data=await body(request),current=password(data.currentPassword),next=newPassword(data.newPassword);
   if(member.role==='owner') {
     const stub=env.PASSWORD_VERIFIER.get(env.PASSWORD_VERIFIER.idFromName('admin-password'));
     const response=await stub.fetch('https://password.internal/member-change',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({currentPassword:current,newPassword:next,sessionHash:member.tokenHash})});

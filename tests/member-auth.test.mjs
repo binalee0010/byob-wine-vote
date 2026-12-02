@@ -74,14 +74,14 @@ test('approval is conditional, personal passwords revoke all own sessions, and o
     assert.equal((await member('/api/admin/state')).status,200);
     assert.equal((await memberTwo('/api/members/login','POST',{email:address,password:TEST_PASSWORD})).status,401);
     assert.equal((await memberTwo('/api/members/login','POST',{email:address,password:MEMBER_PASSWORD})).status,200);
-    assert.equal((await member('/api/members/password','POST',{currentPassword:'wrong',newPassword:'7412'})).body.code,'invalid_current_password');
-    const changed=await member('/api/members/password','POST',{currentPassword:MEMBER_PASSWORD,newPassword:'7412'});assert.equal(changed.status,200);
+    assert.equal((await member('/api/members/password','POST',{currentPassword:'wrong',newPassword:'Next-741'})).body.code,'invalid_current_password');
+    const changed=await member('/api/members/password','POST',{currentPassword:MEMBER_PASSWORD,newPassword:'Next-741'});assert.equal(changed.status,200);
     assert.equal((await member('/api/members/session')).body.authenticated,false);
     assert.equal((await memberTwo('/api/members/session')).body.authenticated,false);
     assert.equal((await memberTwo('/api/admin/state')).status,401);
     assert.equal((await owner('/api/admin/state')).status,200);
     assert.equal((await member('/api/members/login','POST',{email:address,password:MEMBER_PASSWORD})).status,401);
-    assert.equal((await member('/api/members/login','POST',{email:address,password:'7412'})).status,200);
+    assert.equal((await member('/api/members/login','POST',{email:address,password:'Next-741'})).status,200);
     const denied=await signup(rejected,'rejected@example.test');
     assert.equal((await owner(`/api/members/requests/${denied.body.member.id}/reject`,'POST',{})).status,200);
     assert.equal((await rejected('/api/members/session')).body.authenticated,false);
@@ -222,5 +222,24 @@ test('new passwords need eight characters at sign-up while an older short passwo
     await local.db.prepare('UPDATE members SET password_hash=? WHERE id=?').bind(await hashPassword('8'),signed.body.member.id).run();
     assert.equal((await api('/api/members/login','POST',{email:'short@example.test',password:'12345678'})).status,401);
     assert.equal((await api('/api/members/login','POST',{email:'short@example.test',password:'8'})).status,200);
+  } finally {await local.mf.dispose();}
+});
+
+test('a signed-in password change needs eight new characters and leaves the password and session alone when refused',async()=>{
+  const local=await createApp({bindings:{SUPERADMIN_EMAIL}});
+  try {
+    const member=memberClient(local.mf,'192.0.2.46'),owner=memberClient(local.mf,'192.0.2.47');
+    const signed=await signup(member);await ownerLogin(owner);
+    for(const [api,currentPassword] of [[member,MEMBER_PASSWORD],[owner,TEST_PASSWORD]]){
+      const short=await api('/api/members/password','POST',{currentPassword,newPassword:'1234567'});
+      assert.equal(short.status,400);assert.deepEqual(short.body,{error:'비밀번호는 8자 이상으로 입력해 주세요.',code:'password_too_short'});
+      assert.equal((await api('/api/members/session')).body.authenticated,true);
+    }
+    assert.equal((await memberClient(local.mf,'192.0.2.48')('/api/members/login','POST',{email:'member@example.test',password:MEMBER_PASSWORD})).status,200);
+    assert.equal((await memberClient(local.mf,'192.0.2.48')('/api/members/login','POST',{email:SUPERADMIN_EMAIL,password:TEST_PASSWORD})).status,200);
+    // The current password is not measured: an account from before this rule can still replace its one-character password.
+    await local.db.prepare('UPDATE members SET password_hash=? WHERE id=?').bind(await hashPassword('8'),signed.body.member.id).run();
+    assert.equal((await member('/api/members/password','POST',{currentPassword:'8',newPassword:'12345678'})).status,200);
+    assert.equal((await member('/api/members/login','POST',{email:'member@example.test',password:'12345678'})).status,200);
   } finally {await local.mf.dispose();}
 });
