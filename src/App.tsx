@@ -85,7 +85,8 @@ function ParticipantApp() {
     const [changingName, setChangingName] = useState<string | null>(null);
     const [missing, setMissing] = useState(false);
     const pollEpoch = useRef(0);
-    // A reload that lands while a rename is being saved would show the new participant id before the unsent selection has moved to it.
+    const latestBootstrap = useRef<{ data: Bootstrap; epoch: number } | null>(null);
+    // Intermediate polls must not change the identity while its name change is still in flight.
     const renamePending = useRef(false);
     const previousRankedActivity = useRef<Activity | undefined>(undefined);
     const refresh = useCallback(async () => {
@@ -94,9 +95,9 @@ function ParticipantApp() {
             const next = await api<Bootstrap>('/bootstrap');
             if (typeof next.event?.title !== 'string' || !Array.isArray(next.activities))
                 throw new Error('투표 정보를 불러오지 못했습니다. 다시 시도해 주세요.');
-            if (epoch === pollEpoch.current && !renamePending.current) {
-                setData(next);
-                setConnectionError('');
+            if (epoch === pollEpoch.current) {
+                latestBootstrap.current = { data: next, epoch };
+                if (!renamePending.current) { setData(next); setConnectionError(''); }
             }
             return next;
         }
@@ -104,7 +105,7 @@ function ParticipantApp() {
             if (epoch === pollEpoch.current) {
                 if (error instanceof ApiError && (error.status === 404 || error.status === 410)) setData(null);
                 if (error instanceof ApiError && error.status === 404 && error.code === 'not_found') setMissing(true);
-                setConnectionError((error as Error).message);
+                setConnectionError('최신 투표 정보를 불러오지 못했습니다. ' + (error as Error).message);
             }
             throw error;
         }
@@ -153,15 +154,32 @@ function ParticipantApp() {
         setBusy(true);
         setError('');
         try {
-            ++pollEpoch.current;
+            const epoch = ++pollEpoch.current;
             renamePending.current = renaming;
             // The server renames only the participant the form was opened for.
-            await api('/session', opened ? 'PATCH' : 'POST', opened ? { name, expectedParticipantId: opened } : { name });
+            const entered = await api<{ participant?: Pick<Participant, 'id' | 'name'> }>('/session', opened ? 'PATCH' : 'POST', opened ? { name, expectedParticipantId: opened } : { name });
             renamePending.current = false;
-            await refresh();
-            setChangingName(null);
-            setName('');
-            setNotice(renaming ? '이름을 변경했습니다.' : '');
+            if (renaming) {
+                const renamed = entered.participant;
+                if (renamed && typeof renamed.id === 'string' && renamed.id && typeof renamed.name === 'string') setData(current => {
+                    if (current !== data || current?.participant?.id !== opened) return current;
+                    const latest = latestBootstrap.current;
+                    const observed = latest && latest.epoch > epoch ? latest.data : current;
+                    // A confirmed identity, round or newer name wins over an older PATCH acknowledgement.
+                    if (observed.participant?.id !== opened || observed.participant.draftSessionKey !== current.participant.draftSessionKey
+                        || observed.activities.find(row => row.id === 'byob')?.revision !== current.activities.find(row => row.id === 'byob')?.revision
+                        || (observed.participant.name !== current.participant.name && observed.participant.name !== renamed.name)) return observed;
+                    const participant = { ...observed.participant, id: renamed.id, name: renamed.name };
+                    if (renamed.id !== opened) delete participant.submitted;
+                    return { ...observed, participant };
+                });
+                setChangingName(null); setName(''); setNotice('이름을 변경했습니다.');
+                // The PATCH is saved; a failed read must retry only the read, never the old name change.
+                await refresh().catch(() => { });
+            } else {
+                await refresh();
+                setChangingName(null); setName(''); setNotice('');
+            }
             window.requestAnimationFrame(() => document.getElementById('ranked-vote-heading')?.focus());
         }
         catch (e) {
@@ -214,7 +232,7 @@ function ParticipantApp() {
     return <div className={'participant-shell ballot-shell' + (entry ? '' : ' vote-participant')}>
     <SiteHeader title={eventTitle || siteTitle}/>
     <main id="main-content">
-      <Notice error>{connectionError}</Notice><Notice error>{error}</Notice><Notice>{notice}</Notice>
+      <Notice error>{connectionError}</Notice>{connectionError && <button type="button" disabled={busy} onClick={() => refresh().catch(() => { })}>다시 불러오기</button>}<Notice error>{error}</Notice><Notice>{notice}</Notice>
       {(!rankedActivity?.published || participantResults || data.participant) && identity}
       {rankedActivity && !(rankedActivity.published && connectionError) && <RankedVote key={rankedActivity.revision + ':' + rankedActivity.published + ':' + (rankedActivity.published ? rankedActivity.resultVisibility : '') + ':' + (data.participant?.id ?? '') + ':' + (data.participant?.draftSessionKey ?? '')} activity={rankedActivity} participant={data.participant} refresh={refresh} onRevisionChanged={refreshRankedView} submitting={submitting} onSubmissionStart={beginSubmission}/>}
     </main>
