@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Notice } from './App';
 
 type SuccessMessage = string | ((result: unknown) => string);
@@ -14,7 +14,7 @@ type DestructiveRequest = {
   phrase?: string;
 };
 
-export default function DestructiveAction({ label, request, action, busy, disabled, focusFallback, accessibleLabel }: {
+export default function DestructiveAction({ label, request, action, busy, disabled, focusFallback, accessibleLabel, className = 'danger', children }: {
   label: string;
   request: DestructiveRequest;
   action: Action;
@@ -22,6 +22,8 @@ export default function DestructiveAction({ label, request, action, busy, disabl
   disabled?: boolean;
   focusFallback?: string;
   accessibleLabel?: string;
+  className?: string;
+  children?: ReactNode;
 }) {
   const [confirmation, setConfirmation] = useState<DestructiveRequest | null>(null);
   const [typed, setTyped] = useState('');
@@ -67,13 +69,14 @@ export default function DestructiveAction({ label, request, action, busy, disabl
   }
 
   return <>
-    <button ref={trigger} type="button" className="danger" aria-label={accessibleLabel} disabled={busy || disabled} onClick={open}>{label}</button>
+    <button ref={trigger} type="button" className={className} aria-label={accessibleLabel} disabled={busy || disabled} onClick={open}>{label}</button>
     {confirmation && <dialog ref={dialog} className="destructive-dialog" aria-labelledby={headingId} aria-describedby={descriptionId} onCancel={event => {
       event.preventDefault();
       if (!submitting.current) setConfirmation(null);
     }}>
       <h2 id={headingId}>{confirmation.title}</h2>
       <p id={descriptionId}>{confirmation.description}</p>
+      {children}
       <form onSubmit={submit}>
         {confirmation.phrase && <label>확인 문구 ‘{confirmation.phrase}’ 입력
           <input value={typed} onChange={event => setTyped(event.target.value)} autoComplete="off" maxLength={24} disabled={pending || busy} />
@@ -81,7 +84,7 @@ export default function DestructiveAction({ label, request, action, busy, disabl
         <Notice error>{error}</Notice>
         <div className="row">
           <button ref={cancel} type="button" disabled={pending} onClick={() => setConfirmation(null)}>취소</button>
-          <button className="danger" type="submit" disabled={pending || busy || disabled || (!!confirmation.phrase && typed !== confirmation.phrase)}>{pending ? '처리 중…' : label + ' 확인'}</button>
+          <button className={className} type="submit" disabled={pending || busy || disabled || (!!confirmation.phrase && typed !== confirmation.phrase)}>{pending ? '처리 중…' : label + ' 확인'}</button>
         </div>
       </form>
     </dialog>}

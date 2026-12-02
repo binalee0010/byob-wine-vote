@@ -9,7 +9,7 @@
 
 [hidden]{display:none!important}
 
-.admin-header-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;font-size:14px}.admin-header-actions>.header-link,.admin-header-actions>button{font-size:inherit}.header-link{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:9px 12px;border:1px solid #dcd1cd;border-radius:10px;background:#fff;font-weight:600;text-decoration:none}.header-link:hover{background:#f7f0ed;border-color:#b9a39f}@media(max-width:650px){.admin-header{height:auto;min-height:82px;flex-wrap:wrap;padding:16px 0}.admin-header-actions{margin-left:auto;font-size:12px}.header-link{padding:9px 11px}}@media(max-width:380px){.admin-header-actions{width:100%}}
+.admin-header-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.header-link{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:9px 12px;border:1px solid #dcd1cd;border-radius:10px;background:#fff;font-size:14px;font-weight:600;text-decoration:none}.header-link:hover{background:#f7f0ed;border-color:#b9a39f}@media(max-width:650px){.admin-header{height:auto;min-height:82px;flex-wrap:wrap;padding:16px 0}.admin-header-actions{margin-left:auto}.header-link{font-size:12px;padding:9px 11px}}@media(max-width:380px){.admin-header-actions{width:100%}}
 h1,h2,h3,.identity-bar,.submission-list,.response-tabs button,.result-answer{overflow-wrap:anywhere}.section-heading>*,.identity-bar>*,.row>*,.candidate-choice>span,.response-tabs>button{min-width:0}
 /* The gathering uses a single quiet paper panel, matching the event invitation. */
 :root{--wine:#754353;--wine-dark:#603441;--line:#e5dce0;--muted:#83787d;--soft:#f2edef;color:#202024;background:#fff}
@@ -150,13 +150,17 @@ body{padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inse
 }
 @media(max-width:359px){.participant-shell .candidate-grid .photo-button img{height:265px}}
 @media(max-width:650px),(hover:none) and (pointer:coarse){
-  .participant-shell.ballot-shell:not(.member-shell),.admin-shell:has(>main>div:not([hidden])>.vote-results-panel){width:100%;max-width:800px;margin:0 auto;padding:20px 20px 24px;border:0;border-radius:0;overflow:visible}
-  .participant-shell.ballot-shell:not(.member-shell) .site-header{margin-bottom:12px}
-  .participant-shell.ballot-shell:not(.member-shell) main{gap:12px}
-  .participant-shell.ballot-shell:not(.member-shell) :is(.answer-panel,.results,.ballot-status),.admin-shell .vote-results-panel{margin:0;padding:0;border:0;border-radius:0;background:transparent}
-  .participant-shell.ballot-shell:not(.member-shell) .answer-panel>.row{margin-bottom:12px}
-  .participant-shell.ballot-shell:not(.member-shell) .results>h2{margin:0 0 12px}
-  .participant-shell.ballot-shell:not(.member-shell) .answer-panel>form,.admin-shell .vote-results-panel>form{gap:12px}
+  .participant-shell.vote-participant{width:100%;max-width:800px;margin:0 auto;padding:24px 20px;border:0;border-radius:0;overflow:visible}
+  .participant-shell.vote-participant .site-header{margin-bottom:12px}
+  .participant-shell.vote-participant main{gap:12px}
+  .participant-shell.vote-participant :is(.answer-panel,.results,.ballot-status),.admin-shell .vote-results-panel{margin:0;padding:0;border:0;border-radius:0;background:transparent}
+  .participant-shell.vote-participant .answer-panel>.row{margin-bottom:12px}
+  .participant-shell.vote-participant .results>h2{margin:0 0 12px}
+  .participant-shell.vote-participant .answer-panel>form,.admin-shell .vote-results-panel>form{gap:12px}
+  .participant-shell.vote-participant .answer-panel>form{display:flex;flex-direction:column}
+  .participant-shell.vote-participant .form-footer{position:sticky;bottom:0;z-index:3;margin:0 -20px;padding:12px 20px calc(12px + env(safe-area-inset-bottom,0px));background:#fffdfb}
+  .participant-shell.vote-participant .form-footer>button{margin-top:8px}
+  .participant-shell.vote-participant .form-footer>.notice{margin-bottom:8px}
   .admin-shell .vote-results-panel>.section-heading{margin:12px 0 8px}
   .admin-shell .vote-results-panel>p.muted{margin-bottom:12px}
   .rank-list{--rank-row-gap:8px;margin-top:8px}
@@ -173,7 +177,7 @@ body{padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inse
   .single-choice-row,.custom-rank-row,.ranked-result-row{--rank-photo-width:52px;column-gap:6px;padding:8px}
   .custom-rank-row{grid-template-columns:var(--rank-photo-width) minmax(0,1fr)}
   .custom-rank-row>.rank-photo{grid-row:1}
-  .custom-rank-row>select{grid-column:1/-1;grid-row:2;width:100%;min-height:48px}
+  .custom-rank-row>select{grid-column:1/-1;grid-row:2;width:100%;min-height:48px;font-size:16px}
   .ranked-result-row{grid-template-columns:40px var(--rank-photo-width) minmax(0,1fr);row-gap:8px}
   .ranked-result-rank{text-align:left}
   .ranked-result-row>.ranked-result-rank{grid-column:1;grid-row:1}
@@ -224,37 +228,8 @@ body{padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inse
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: start;
 }
-.progress-controls { min-width: 0; }
-.progress-layout > .share-panel {
-  display: block;
-}
-.share-panel > summary {
-  min-height: 44px;
-  padding: 10px 0;
-  font-size: 17px;
-  font-weight: 600;
-  cursor: pointer;
-  overflow-wrap: anywhere;
-}
-.share-panel > summary:focus-visible {
-  outline: 3px solid #b77988;
-  outline-offset: 2px;
-}
-.share-panel-content {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 148px;
-  gap: 16px;
-  align-items: center;
-  margin-top: 16px;
-}
-.share-panel-content > div { min-width: 0; }
-.progress-layout > .share-panel .qr {
-  width: 148px;
-  height: 148px;
-  max-width: none;
-}
+.progress-controls { min-width: 0; grid-column: 1 / -1; }
 .progress-settings > h2 { margin-bottom: 0; }
-.progress-settings > .primary { justify-self: start; }
 .progress-settings .progress-fields { min-width: 0; }
 .progress-layout .activity-control h2 { overflow-wrap: anywhere; }
 .progress-layout .count {
@@ -275,19 +250,35 @@ body{padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inse
 .progress-danger-zone > .destructive-panel { margin: 0; }
 .progress-danger-zone h2 { font-size: 18px; }
 .progress-danger-zone > .panel { padding: 20px; }
-@media (min-width: 901px) {
-  .progress-layout > .progress-controls { align-self: stretch; }
-  .progress-controls > .activity-control { height: 100%; }
-}
 @media (max-width: 900px) {
   .progress-layout { grid-template-columns: minmax(0, 1fr); }
 }
-@media (max-width: 650px) {
-  .admin-header-actions { font-size: 14px; }
-  .admin-tabs button { font-size: 14px; }
-  .progress-settings > .primary { width: 100%; }
+/* Copied unchanged from the blind app's stylesheet so the tabs and the share panel stay identical. */
+.blind-admin-tabs button{border-bottom:3px solid transparent}
+.blind-admin-tabs button.active{border-bottom-color:currentColor}
+@media(forced-colors:active){.blind-admin-tabs button.active{border-bottom-color:ButtonText;text-decoration:underline;text-underline-offset:4px}}
+@media(max-width:650px){
+  .blind-admin-tabs button{font-size:14px;min-height:44px}
 }
-@media (max-width: 420px) {
-  .share-panel-content { grid-template-columns: minmax(0, 1fr); }
-  .progress-layout > .share-panel .qr { justify-self: center; }
-}
+.participant-share{margin:20px 0}.participant-share>summary{min-height:44px;padding:10px 0;font-size:17px;font-weight:600;cursor:pointer}.participant-share>summary:focus-visible{outline:3px solid #b77988;outline-offset:2px}.participant-share-content{display:flex;align-items:center;justify-content:space-between;gap:24px;margin-top:16px}.participant-share-content>div{min-width:0}.participant-share .share-url{display:block;overflow-wrap:anywhere;margin-bottom:16px}.participant-share .qr{width:256px;height:auto;flex-shrink:0;background:#fff}@media(max-width:600px){.participant-share-content{flex-direction:column;align-items:flex-start}.participant-share .qr{align-self:center;max-width:100%}}
+/* Vote-only rules below. The blind app's participant headings are 700; the shared 600 rule above is kept identical to blind's file. */
+.participant-shell .answer-panel h2,.participant-shell .results h2{font-weight:700}
+@media(max-width:650px){.member-polls .site-header button{font-size:12px;padding:9px 11px}}
+.progress-settings{display:grid;gap:16px}
+.form-footer>.notice{flex:1 0 100%;margin:0}
+/* A file input drawn as a standard button: the real input covers it invisibly, so it keeps its label, focus and keyboard use. */
+.file-button{position:relative;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:9px 16px;border:1px solid #dcd1cd;border-radius:10px;background:#fff;color:#534245;font-size:16px;font-weight:500;line-height:1.45;cursor:pointer}
+.file-button:hover{background:#f7f0ed;border-color:#b9a39f}
+.file-button input{position:absolute;inset:0;width:100%;height:100%;min-height:0;margin:0;opacity:0;cursor:pointer}
+.file-button:has(input:focus-visible){outline:3px solid #b77988;outline-offset:3px}
+.file-button:has(input:disabled){opacity:.55;cursor:default;background:#fff;border-color:#dcd1cd}
+.file-button input:disabled{cursor:default}
+.file-picker>.file-button{display:flex;width:fit-content;margin-top:10px}
+.candidate-photo-upload .file-button{font-size:13px}
+.candidate-grid.admin-candidates .photo-button img{height:160px}
+/* Grows with a long wine name where the browser supports it; two rows elsewhere. */
+.candidate-editor textarea{field-sizing:content;resize:none}
+/* A sticky child only sticks inside a flex column, not inside a grid cell. */
+.candidate-names-form{display:flex;flex-direction:column}
+.candidate-save-bar{position:sticky;bottom:0;z-index:2;display:grid;gap:8px;justify-items:end;padding:12px 0 calc(12px + env(safe-area-inset-bottom,0px));border-top:1px solid var(--line);background:#fffdfb}
+.candidate-save-bar>.notice{justify-self:stretch;margin:0}

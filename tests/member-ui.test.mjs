@@ -38,7 +38,7 @@ function mount(render) {
 }
 function environment() {
   const previous = { fetch: globalThis.fetch, window: globalThis.window, document: globalThis.document, location: globalThis.location, history: globalThis.history, memberHooks: globalThis.memberHooks };
-  globalThis.window = { setTimeout, clearTimeout }; globalThis.document = { activeElement: null }; globalThis.location = { pathname: '/', search: '', hash: '', href: 'https://vote.example/', origin: 'https://vote.example', assignments: [], assign(path) { this.assignments.push(path); }, replacements: [], replace(path) { this.replacements.push(path); } };
+  globalThis.window = { setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {} }; globalThis.document = { activeElement: null, addEventListener() {}, removeEventListener() {} }; globalThis.location = { pathname: '/', search: '', hash: '', href: 'https://vote.example/', origin: 'https://vote.example', assignments: [], assign(path) { this.assignments.push(path); }, replacements: [], replace(path) { this.replacements.push(path); } };
   globalThis.history = { state: null, replacements: [], replaceState(state, title, path) { this.replacements.push(path); } };
   setMemberCsrfToken(null);
   return () => { Object.assign(globalThis, previous); setMemberCsrfToken(null); };
@@ -476,6 +476,9 @@ test('selected poll deletion confirms its title, retries failures and returns to
     const progressTree = progress.render(); const controls = nodes(progressTree).filter(node => node.type?.name === 'DestructiveAction');
     const deletion = controls.find(node => node.props.label === '투표 삭제'); assert.ok(deletion);
     assert.equal(controls.at(-1), deletion); assert.ok(deletion.props.request.title.includes('‘삭제할 와인 모임’'));
+    assert.equal(deletion.props.request.phrase, '투표 삭제'); assert.match(deletion.props.request.description, /되돌릴 수 없습니다/); assert.doesNotMatch(deletion.props.request.description, /진행 중/);
+    const openProgress = mount(() => isolated.Progress({ ...progressNode.props, state: { ...state, activities: [{ ...state.activities[0], status: 'open', started: true }] } }));
+    try { assert.match(nodes(openProgress.render()).find(node => node.type?.name === 'DestructiveAction' && node.props.label === '투표 삭제').props.request.description, /^지금 진행 중인 투표입니다\./); } finally { openProgress.close(); }
     confirmation = mount(() => isolated.DestructiveAction(deletion.props)); let dialog = confirmation.render();
     button(dialog, '투표 삭제').props.onClick(); dialog = confirmation.render();
     assert.equal(nodes(dialog).find(node => node.type === 'h2').props.children, deletion.props.request.title);
@@ -483,6 +486,8 @@ test('selected poll deletion confirms its title, retries failures and returns to
     assert.equal(nodes(dialog).find(node => node.type === 'dialog'), undefined); assert.equal(deletes, 0);
     button(dialog, '투표 삭제').props.onClick(); dialog = confirmation.render();
     const submit = () => nodes(confirmation.render()).find(node => node.type === 'form').props.onSubmit({ preventDefault });
+    await submit(); assert.equal(deletes, 0, 'deletion must wait for the typed phrase');
+    nodes(dialog).find(node => node.type === 'input').props.onChange({ target: { value: '투표 삭제' } });
     const first = submit(); await submit(); await first; dialog = confirmation.render();
     assert.equal(deletes, 1); assert.ok(JSON.stringify(dialog).includes('삭제 실패')); assert.ok(nodes(dialog).find(node => node.type === 'dialog'));
     assert.deepEqual(globalThis.location.assignments, []); assert.deepEqual(globalThis.location.replacements, []);
@@ -523,7 +528,7 @@ test('host tab changes reveal the new panel below the full menu without jumping 
   try {
     app.render(); await settle(); let tree = app.render();
     assert.deepEqual(scrolls, []);
-    const menu = nodes(tree).find(node => node.props?.className === 'admin-tabs');
+    const menu = nodes(tree).find(node => node.props?.className === 'admin-tabs blind-admin-tabs');
     menu.props.ref.current = { getBoundingClientRect: () => ({ height: 58 }) };
     panels(tree)[0].props.ref.current = { getBoundingClientRect: () => ({ top: -380 }) };
     const children = panels(tree).map(node => node.props.children.type);
@@ -616,8 +621,10 @@ test('collapsed native sharing keeps copying, QR and participant preview on the 
     assert.equal(named(app.render(), 'AdminHeader').props.participantUrl, undefined); await settle(); const tree = app.render(); const header = named(tree, 'AdminHeader');
     assert.equal(header.props.participantUrl, participantUrl);
     assert.equal(nodes(header.type(header.props)).find(node => node.type === 'a' && node.props.children === '참가자 화면 보기 ↗').props.href, participantUrl);
-    const node = named(tree, 'Progress'); progress = mount(() => node.type(node.props)); progress.render(); await settle(); const progressTree = progress.render();
-    const disclosure = nodes(progressTree).find(node => node.type === 'details' && node.props.className === 'panel share-panel');
+    const node = named(tree, 'ParticipantShare'); assert.equal(node.props.url, participantUrl);
+    assert.ok(nodes(tree).indexOf(node) < nodes(tree).findIndex(item => item.props?.className === 'admin-tabs blind-admin-tabs'), 'the share panel sits above the tabs');
+    progress = mount(() => node.type(node.props)); progress.render(); await settle(); const progressTree = progress.render();
+    const disclosure = nodes(progressTree).find(node => node.type === 'details' && node.props.className === 'panel participant-share');
     assert.ok(disclosure);
     assert.equal(disclosure.props.open, undefined);
     assert.equal(disclosure.props.onToggle, undefined);
@@ -626,7 +633,8 @@ test('collapsed native sharing keeps copying, QR and participant preview on the 
     const share = nodes(progressTree).find(node => node.type === 'a' && node.props.className === 'share-url'); assert.equal(share.props.href, participantUrl); assert.equal(share.props.children, participantUrl);
     assert.ok(nodes(disclosure).includes(share));
     await button(progressTree, '주소 복사').props.onClick(); assert.deepEqual(copied, [participantUrl]); assert.deepEqual(globalThis.memberQrCalls, [participantUrl]);
-    assert.equal(nodes(progressTree).find(node => node.type === 'img' && node.props.className === 'qr').props.src, 'data:image/png;base64,c2hvcnQ=');
+    const qr = nodes(progressTree).find(node => node.type === 'img' && node.props.className === 'qr').props;
+    assert.equal(qr.src, 'data:image/png;base64,c2hvcnQ='); assert.equal(qr.width, 256); assert.equal(qr.height, 256);
   } finally { await settle(); progress?.close(); app.close(); globalThis.memberQrCalls = previousQr; if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard); else delete navigator.clipboard; restore(); }
 });
 

@@ -185,9 +185,25 @@ test('photo controls exist for every candidate while waiting, open, or closed wi
       try {
         const tree = app.render(); const editors = nodes(tree).filter(node => node.type?.name === 'CandidatePhotoEditor'); assert.equal(editors.length, 2);
         assert.equal(named(tree, 'ServerTextInput').props.disabled, status === 'open');
+        const saveBar = nodes(tree).find(node => node.props?.className === 'candidate-save-bar');
+        assert.equal(!!saveBar, status !== 'open'); if (saveBar) assert.ok(nodes(saveBar).find(node => node.type === 'button' && node.props.children === '와인 정보 저장'));
         for (const editor of editors) {
-          const child = mount(() => editor.type(editor.props)); try { const input = nodes(child.render()).find(node => node.type === 'input'); assert.equal(input.props.disabled, false); assert.equal(input.props.multiple, undefined); assert.match(input.props['aria-label'], editor.props.candidate.photoUrl ? /사진 변경$/ : /사진 추가$/); } finally { child.close(); }
+          const child = mount(() => editor.type(editor.props)); try {
+            const controls = nodes(child.render()); const input = controls.find(node => node.type === 'input'); assert.equal(input.props.disabled, false); assert.equal(input.props.multiple, undefined); assert.match(input.props['aria-label'], editor.props.candidate.photoUrl ? /사진 변경$/ : /사진 추가$/);
+            assert.equal(input.props.accept, 'image/jpeg,image/png,image/webp', 'HEIC is left out so phones convert it before upload');
+            assert.equal(controls.find(node => node.type === 'label' && nodes(node).includes(input)).props.className, 'file-button');
+          } finally { child.close(); }
         }
+        // A long name wraps in the candidates tab but stays one line of text, and Enter still saves.
+        const nameNode = named(tree, 'ServerTextInput'); assert.equal(nameNode.props.wrap, true);
+        const nameField = mount(() => nameNode.type(nameNode.props));
+        try {
+          let area = nameField.render(); assert.equal(area.type, 'textarea'); assert.equal(area.props.name, candidate.id); assert.equal(area.props['aria-label'], '와인 7 표시 이름');
+          area.props.onChange({ target: { value: '긴 이름\n둘째 줄' } }); area = nameField.render(); assert.equal(area.props.value, '긴 이름 둘째 줄');
+          let submitted = 0, prevented = 0;
+          const enter = isComposing => area.props.onKeyDown({ key: 'Enter', nativeEvent: { isComposing }, preventDefault() { prevented++; }, currentTarget: { form: { requestSubmit() { submitted++; } } } });
+          enter(true); assert.equal(submitted, 0); enter(false); assert.equal(submitted, 1); assert.equal(prevented, 1);
+        } finally { nameField.close(); }
       } finally { app.close(); }
     }
   } finally { env.restore(); }

@@ -30,7 +30,7 @@ function environment(method = 'winner', saved = null) {
   globalThis.sessionStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
   globalThis.window = { setTimeout(fn, delay) { const id = ++nextTimer; if (delay === 3000) { polls.push(id); timers.set(id, fn); } return id; }, clearTimeout(id) { timers.delete(id); }, requestAnimationFrame() {} };
   globalThis.clearTimeout = window.clearTimeout;
-  globalThis.document = { getElementById: () => null };
+  globalThis.document = { getElementById: () => null, addEventListener() {}, removeEventListener() {} };
   globalThis.location = { pathname: '/v/poll' };
   const state = {
     activity: { id: 'byob', title: '질문', revision: 2, status: 'open', started: true, published: false, resultVisibility: 'private', votingMethod: method, rankPoints: [5, 2] },
@@ -88,7 +88,9 @@ for (const method of ['winner', 'full', 'custom']) for (const submitted of [fals
   const saved = submitted ? method === 'winner' ? ['a'] : method === 'full' ? ['a', 'b', 'c'] : ['a', 'b'] : null;
   const env = environment(method, saved); let app;
   try {
-    app = await open(); const key = app.render().key, expected = choose(app, method);
+    app = await open(); assert.equal(hasText(app, '제출 완료'), submitted);
+    const key = app.render().key, expected = choose(app, method);
+    assert.equal(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'), submitted); assert.equal(hasText(app, '제출 완료'), false);
     for (const resultVisibility of ['private', 'participants', 'public', 'private']) {
       env.state.activity = { ...env.state.activity, resultVisibility };
       await env.poll(); assert.equal(app.render().key, key); assert.deepEqual(ranking(app, method), expected);
@@ -292,7 +294,7 @@ test('a successful poll cannot hide a new draft save failure after an earlier co
     env.state.saveFailure = true; await submit(app); app.render();
     env.state.bootstrapFailure = false; await env.poll(); app.render();
     assert.equal(hasText(app, '실제 저장 실패'), true); assert.deepEqual(ranking(app, 'winner'), ['c']);
-    assert.equal(hasText(app, '투표를 저장했어요.'), false); assert.deepEqual(env.state.saved, ['b']);
+    assert.equal(hasText(app, '투표를 저장했습니다.'), false); assert.deepEqual(env.state.saved, ['b']);
     app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']);
   } finally { app?.close(); env.restore(); }
 });
@@ -306,7 +308,8 @@ test('confirmation recovery preserves a newer unsaved draft and never presents i
     await env.poll(); app.render(); assert.equal(hasText(app, '투표는 저장됐지만'), true);
     env.state.participant = { ...env.state.participant, submitted: { byob: true } };
     await env.poll(); app.render(); assert.equal(hasText(app, '투표는 저장됐지만'), false);
-    assert.equal(hasText(app, '투표를 저장했어요.'), false); assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.equal(hasText(app, '투표를 저장했습니다.'), false); assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.equal(hasText(app, '제출 완료'), false); assert.equal(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'), true);
     app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']); assert.deepEqual(env.state.saved, ['b']);
   } finally { app?.close(); env.restore(); }
 });

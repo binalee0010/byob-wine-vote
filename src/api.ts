@@ -54,3 +54,19 @@ export async function api<T>(path: string, method = 'GET', data?: unknown): Prom
   } finally { window.clearTimeout(timer); }
 }
 export const statusText = { waiting: '대기 중', open: '진행 중', closed: '마감' };
+// Polls only while the page is visible; coming back to the page refreshes once right away.
+export function pollWhileVisible(load: () => Promise<unknown>, delay = 3000) {
+  let stopped = false, running = false, timer = 0;
+  const run = async (first = false) => {
+    window.clearTimeout(timer);
+    if (stopped || running || (document.hidden && !first)) return;
+    running = true;
+    try { await load(); } catch { /* Each caller reports its own load error. */ }
+    running = false;
+    if (!stopped && !document.hidden) timer = window.setTimeout(run, delay);
+  };
+  const resume = () => { void run(); };
+  document.addEventListener('visibilitychange', resume);
+  void run(true);
+  return () => { stopped = true; window.clearTimeout(timer); document.removeEventListener('visibilitychange', resume); };
+}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type SetStateAction } from 'react';
-import { api, apiPath, ApiError, isParticipantChanged, participantChangedMessage, saveActivityAnswer, statusText, type Activity, type Bootstrap, type ByobResult, type Candidate, type Detail, type Id, type Participant, type Results, type VotingMethod } from './api';
+import { api, apiPath, ApiError, isParticipantChanged, participantChangedMessage, pollWhileVisible, saveActivityAnswer, statusText, type Activity, type Bootstrap, type ByobResult, type Candidate, type Detail, type Id, type Participant, type Results, type VotingMethod } from './api';
 import MemberPortal from './MemberPortal';
 import Admin from './Admin';
 import { rankLabel, submissionStatusText } from './format';
@@ -11,7 +11,7 @@ import { Notice, SiteHeader } from './SiteChrome';
 export { Notice };
 export function Status({ activity }: {
     activity: Activity;
-}) { return <span className={'badge ' + activity.status}>{activity.status === 'waiting' ? '대기' : statusText[activity.status]}</span>; }
+}) { return <span className={'badge ' + activity.status}>{statusText[activity.status]}</span>; }
 export function PhotoDialog({ photo, onClose }: {
     photo: Candidate | null;
     onClose: () => void;
@@ -98,8 +98,7 @@ function ParticipantApp() {
             throw error;
         }
     }, []);
-    useEffect(() => { let stopped = false; let timer: number; const poll = async () => { await refresh().catch(() => { }); if (!stopped)
-        timer = window.setTimeout(poll, 3000); }; void poll(); return () => { stopped = true; ++pollEpoch.current; clearTimeout(timer); }; }, [refresh]);
+    useEffect(() => { const stop = pollWhileVisible(refresh); return () => { stop(); ++pollEpoch.current; }; }, [refresh]);
     const rankedActivity = data?.activities.find(activity => activity.id === 'byob');
     const previousDraft = useRef<string | null>(null);
     const draftKey = rankedActivity && data?.participant ? ballotDraftKey(rankedActivity, data.participant.id) : null;
@@ -180,7 +179,9 @@ function ParticipantApp() {
       {changingName && <button type="button" className="text-button" onClick={() => setChangingName(false)}>취소</button>}
     </form></section>
         : <section className="identity-bar"><div><strong>{data.participant.name}</strong> 님</div><div className="row"><button className="text-button" disabled={busy || submitting} onClick={() => { if (busy || submitting) return; setChangingName(true); setNotice(''); }}>이름 변경</button><button className="text-button" disabled={busy || submitting} onClick={logout}>로그아웃</button></div></section>;
-    return <div className="participant-shell ballot-shell">
+    // Like the blind app: the name entry stays a bordered card and the shell goes flat on small screens after entry.
+    const entry = !data.participant && (!rankedActivity?.published || participantResults);
+    return <div className={'participant-shell ballot-shell' + (entry ? '' : ' vote-participant')}>
     <SiteHeader title={eventTitle || siteTitle}/>
     <main id="main-content">
       <Notice error>{connectionError}</Notice><Notice error>{error}</Notice><Notice>{notice}</Notice>
@@ -286,6 +287,7 @@ function AnswerForm({ activity, view, participant, onSaved, onRevisionChanged, s
     const selectionCount = detail?.selectionCount ?? (method === 'custom' ? rankPoints.length : method === 'winner' ? 1 : candidates.length);
     const ready = isCompleteRanking(ranking, candidates, selectionCount);
     const submitted = !!participant.submitted?.byob || !!detail?.mine?.ranking;
+    const edited = !!detail?.mine?.ranking && JSON.stringify(ranking) !== JSON.stringify(detail.mine.ranking);
     useEffect(() => {
         if (pendingConfirmation && participant !== pendingConfirmation && participant.submitted?.byob)
             setPendingConfirmation(null);
@@ -345,10 +347,10 @@ function AnswerForm({ activity, view, participant, onSaved, onRevisionChanged, s
     {method === 'full' && <RankedBallot candidates={candidates} ranking={ranking} submitted={submitted} disabled={disabled} onMove={moveRank} onPhoto={setPhoto}/>}
     {method === 'custom' && <CustomRankBallot candidates={candidates} ranking={ranking} rankPoints={rankPoints} disabled={disabled} onSelect={(id, place) => changeRanking(current => selectCustomRank(current, id, place, selectionCount))} onMove={moveRank} onDragMove={(id, place) => changeRanking(current => moveSelectedCandidateRank(current, id, place))} onPhoto={setPhoto}/>}
     {method === 'winner' && <SingleWineBallot candidates={candidates} selectedId={ranking[0]} disabled={disabled} onSelect={id => changeRanking([id])} onPhoto={setPhoto}/>}
-    <Notice error>{error}</Notice>
+    <div className="form-footer"><Notice error>{error}</Notice>
     <Notice error>{pendingConfirmation ? '투표는 저장됐지만 제출 상태를 확인하지 못했습니다. 연결을 확인해 주세요.' : ''}</Notice>
-    {saved && <Notice>투표를 저장했어요.</Notice>}
-    <div className="form-footer">{submitted && !saved && !pendingConfirmation && <p className="submission done">제출 완료</p>}<button className="primary" disabled={disabled || !ready}>{busy ? '제출 확인 중…' : (submitted ? '수정 내용 제출' : method === 'winner' ? '투표 제출' : '순위 제출')}</button></div></form>}<PhotoDialog photo={photo} onClose={() => setPhoto(null)}/></section>;
+    {saved && <Notice>투표를 저장했습니다.</Notice>}
+    {submitted && !saved && !pendingConfirmation && <p className={'submission' + (edited ? '' : ' done')}>{edited ? '수정 중 · 아직 제출되지 않았습니다.' : '제출 완료'}</p>}<button className="primary" disabled={disabled || !ready}>{busy ? '제출 확인 중…' : (submitted ? '수정 내용 제출' : method === 'winner' ? '투표 제출' : '순위 제출')}</button></div></form>}<PhotoDialog photo={photo} onClose={() => setPhoto(null)}/></section>;
 }
 export function SingleWineBallot({ candidates, selectedId, disabled, onSelect, onPhoto }: {
     candidates: Candidate[];
@@ -386,7 +388,6 @@ export function CustomRankBallot({ candidates, ranking, rankPoints, disabled, on
     return <fieldset className="custom-rank-ballot">
     <legend>{`상위 ${rankPoints.length}개 순위`}</legend>
     <p className="rank-draft" role="status">{ranking.filter(Boolean).length} / {rankPoints.length}개 선택</p>
-    {ranking.some(Boolean) && <RankedBallot candidates={candidates} ranking={ranking} rankPoints={rankPoints} compact submitted={false} disabled={disabled} onMove={onMove} onDragMove={onDragMove} onPhoto={onPhoto}/>}
     <ul className="ranked-result-list" role="list">
       {candidates.map(candidate => <li className={'custom-rank-row' + candidatePhotoClass(candidate, hasPhotos)} key={candidate.id}>
         <CandidatePhoto candidate={candidate} onPhoto={onPhoto} compact/>
@@ -397,6 +398,8 @@ export function CustomRankBallot({ candidates, ranking, rankPoints, disabled, on
         </select>
       </li>)}
     </ul>
+    {/* Below the list, so picking a rank does not push the wines down. */}
+    {ranking.some(Boolean) && <RankedBallot candidates={candidates} ranking={ranking} rankPoints={rankPoints} compact submitted={false} disabled={disabled} onMove={onMove} onDragMove={onDragMove} onPhoto={onPhoto}/>}
   </fieldset>;
 }
 export function RankedResultList({ rows, onPhoto, method = 'full', nameEditor }: {
@@ -445,6 +448,6 @@ function PublicResults({ view, participantId, onRevisionChanged }: {
             if (e instanceof ApiError && (e.status === 401 || e.status === 403)) onRevisionChanged(view);
         }
     }, [view, participantId, onRevisionChanged]);
-    useEffect(() => { let stopped = false; let timer: number; const poll = async () => { await load(); if (!stopped) timer = window.setTimeout(poll, 3000); }; void poll(); return () => { stopped = true; ++loadEpoch.current; clearTimeout(timer); }; }, [load]);
+    useEffect(() => { const stop = pollWhileVisible(load); return () => { stop(); ++loadEpoch.current; }; }, [load]);
     return <section className="panel results"><h2>{results?.title || '투표 결과'}</h2><Notice error>{error}</Notice>{error && <button onClick={load}>다시 불러오기</button>}{results && <RankedResultList rows={results.rows} onPhoto={setPhoto} method={results.votingMethod}/>}<PhotoDialog photo={photo} onClose={() => setPhoto(null)}/></section>;
 }

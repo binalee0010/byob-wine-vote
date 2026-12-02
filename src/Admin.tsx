@@ -1,24 +1,30 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type InputHTMLAttributes, type MouseEvent } from 'react';
-import QRCode from 'qrcode';
-import { api, apiPath, ApiError, getMemberCsrfToken, statusText, type Activity, type AdminActivity, type AdminState, type Candidate, type Member } from './api';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type MouseEvent } from 'react';
+import { api, apiPath, ApiError, getMemberCsrfToken, pollWhileVisible, statusText, type Activity, type AdminActivity, type AdminState, type Candidate, type Member, type ResultVisibility } from './api';
 import { Notice, PhotoDialog, RankedResultList, Status } from './App';
 import CandidatePhoto from './CandidatePhoto';
 import { preparePhoto } from './image';
 import { submissionStatusText, votingMethodInfo } from './format';
 import { candidateNameChanges, customRankCount, keepProgressEdits, maxRankCount, progressDraftChanges, passwordChangeError, progressFieldKey, progressServerFields, progressSettingsUpdate, useServerDraft } from './forms';
 import DestructiveAction, { type Action } from './DestructiveAction';
+import ParticipantShare from './ParticipantShare';
 import { AdminHeader } from './SiteChrome';
 const voteTabs = ['투표 진행', '후보 등록', '투표 결과'];
+const visibilityReach = { private: 0, participants: 1, public: 2 };
 type ChangePassword = (currentPassword: string, newPassword: string) => Promise<void>;
 type SettingField = (key: string, fallback?: string) => {
     form: string;
     value: string;
     onChange: (event: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => void;
 };
-function ServerTextInput({ serverValue, ...props }: {
-    serverValue: string;
-} & Omit<InputHTMLAttributes<HTMLInputElement>, 'value' | 'defaultValue' | 'onChange'>) {
+function ServerTextInput({ serverValue, wrap, ...props }: {
+    serverValue: string; wrap?: boolean; name: string; 'aria-label': string; required?: boolean; maxLength?: number; disabled?: boolean;
+}) {
     const [value, setValue] = useServerDraft(serverValue);
+    // A long wine name wraps instead of being cut off; it stays one line of text and Enter still saves.
+    if (wrap) return <textarea {...props} rows={2} value={value} onChange={e => setValue(e.target.value.replace(/[\r\n]+/g, ' '))} onKeyDown={e => {
+        if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+        e.preventDefault(); e.currentTarget.form?.requestSubmit();
+    }}/>;
     return <input {...props} value={value} onChange={e => setValue(e.target.value)}/>;
 }
 export default function Admin({ member, pollSlug, onSettings, onLogout, loggingOut, sessionError, onSessionEnded }: { member?: Member; pollSlug?: string; onSettings?: () => void; onLogout?: () => void; loggingOut?: boolean; sessionError?: string; onSessionEnded?: () => void } = {}) {
@@ -88,8 +94,7 @@ export default function Admin({ member, pollSlug, onSettings, onLogout, loggingO
         }
     }, [onSessionEnded]);
     useEffect(() => { if (!member && !legacyChecking && !state) loginInput.current?.focus(); }, [member, legacyChecking, state]);
-    useEffect(() => { let stopped = false; let timer: number; const poll = async () => { await refresh(); if (!stopped)
-        timer = window.setTimeout(poll, 3000); }; void poll(); return () => { stopped = true; ++epoch.current; clearTimeout(timer); }; }, [refresh]);
+    useEffect(() => { const stop = pollWhileVisible(refresh); return () => { stop(); ++epoch.current; }; }, [refresh]);
     const action: Action = async (path, method, body, feedback) => {
         if (actionPending.current || passwordChanging.current)
             return false;
@@ -173,7 +178,7 @@ export default function Admin({ member, pollSlug, onSettings, onLogout, loggingO
             ? <section className="panel login-panel"><h2>관리자 로그인</h2><form onSubmit={legacyLogin}><label>비밀번호<input ref={loginInput} type="password" autoComplete="current-password" required value={password} onChange={event => setPassword(event.target.value)}/></label><button className="primary" disabled={busy || !password}>{busy ? '확인 중…' : '로그인'}</button></form></section>
             : !state
             ? connectionError ? <button type="button" onClick={() => { setConnectionError(''); void refresh(); }}>다시 불러오기</button> : <p role="status">내 투표를 불러오고 있습니다…</p>
-            : <><nav ref={tabs} className="admin-tabs" aria-label="관리 메뉴">{voteTabs.map((title, index) => <button key={title} aria-current={tab === index ? 'page' : undefined} className={tab === index ? 'active' : ''} onClick={() => changeTab(index)}>{title}</button>)}</nav>
+            : <><ParticipantShare url={state.participantUrl ?? new URL('/', location.origin).href}/><nav ref={tabs} className="admin-tabs blind-admin-tabs" aria-label="관리 메뉴">{voteTabs.map((title, index) => <button key={title} aria-current={tab === index ? 'page' : undefined} className={tab === index ? 'active' : ''} onClick={() => changeTab(index)}>{title}</button>)}</nav>
     <div ref={tab === 0 ? tabContent : undefined} hidden={tab !== 0}><Progress state={state} action={action} busy={busy || uploadBusy || !!loggingOut} changePassword={member ? undefined : legacyChangePassword} onResetAll={() => setRegistrationDraftVersion(value => value + 1)} pollSlug={member ? pollSlug : undefined} removePoll={member && pollSlug ? removePoll : undefined}/></div>
     <div ref={tab === 1 ? tabContent : undefined} hidden={tab !== 1}><Candidates key={registrationDraftVersion} state={state} action={action} busy={busy} refresh={refresh} onUploadBusy={setUploadBusy}/></div>
     <div ref={tab === 2 ? tabContent : undefined} hidden={tab !== 2}><RankedResponses key={state.activities[0].revision} state={state} action={action} busy={busy || uploadBusy}/></div>
@@ -190,12 +195,17 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
 }) {
     const [edits, setEdits] = useState<Record<string, string>>({});
     const [saveError, setSaveError] = useState('');
-    const [qr, setQr] = useState('');
-    const [copied, setCopied] = useState('');
     const serverFields = useMemo(() => progressServerFields(state), [state]);
     useEffect(() => { setEdits(current => keepProgressEdits(current, serverFields)); }, [serverFields]);
     const changes = progressDraftChanges(state, serverFields, edits);
     const dirty = Object.keys(changes).length > 0;
+    // Same guard as the blind app: the browser asks before leaving with unsaved settings.
+    useEffect(() => {
+        if (!dirty) return;
+        const protect = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
+        window.addEventListener('beforeunload', protect);
+        return () => window.removeEventListener('beforeunload', protect);
+    }, [dirty]);
     const field: SettingField = (key, fallback = '') => ({
         form: 'progress-settings',
         value: serverFields[key] === undefined ? fallback : edits[key] ?? serverFields[key],
@@ -208,9 +218,12 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
             });
         },
     });
-    async function saveSettings(event: FormEvent<HTMLFormElement>) {
-        event.preventDefault();
-        if (busy || !dirty)
+    // On a closed vote a wider result visibility publishes the results as soon as it is saved, so that save is confirmed first.
+    const publishing = state.activities.find(activity => activity.status === 'closed'
+        && visibilityReach[changes[progressFieldKey(activity, 'resultVisibility')] as ResultVisibility] > visibilityReach[activity.resultVisibility]);
+    async function saveSettings(event?: FormEvent<HTMLFormElement>) {
+        event?.preventDefault();
+        if (busy || !dirty || (event && publishing))
             return;
         setSaveError('');
         try {
@@ -227,15 +240,6 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
             setSaveError((error as Error).message);
         }
     }
-    const participantUrl = state.participantUrl ?? new URL('/', location.origin).href;
-    useEffect(() => { QRCode.toDataURL(participantUrl, { width: 256, margin: 4, color: { dark: '#682339', light: '#ffffff' } }).then(setQr).catch(() => setCopied('QR 코드를 만들지 못했습니다. 주소를 복사해 주세요.')); }, [participantUrl]);
-    async function copy() { try {
-        await navigator.clipboard.writeText(participantUrl);
-        setCopied('참가자 주소를 복사했습니다.');
-    }
-    catch {
-        setCopied('주소를 길게 누르거나 선택해 복사해 주세요.');
-    } }
     const responseCount = state.submittedCount;
     const expectedRevisions = Object.fromEntries(state.activities.map(activity => [activity.id, activity.revision]));
     const resetAll: Action = async (path, method, body, feedback) => {
@@ -247,24 +251,30 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
         return true;
     };
     return <div className="admin-grid progress-layout">
-    <div className="progress-controls">{state.activities.map(activity => <ActivityControl key={activity.id + ':' + activity.revision} activity={activity} count={state.submittedCount} total={state.participants.length} action={action} busy={busy} field={field} startBlocked={dirty}/>)}</div>
-    <details className="panel share-panel">
-      <summary>참가자 입장 주소·QR</summary>
-      <div className="share-panel-content"><div>
-        <a className="share-url" href={participantUrl} target="_blank" rel="noreferrer">{participantUrl}</a>
-        <button className="secondary" type="button" onClick={copy}>주소 복사</button><Notice>{copied}</Notice>
-      </div>{qr && <img className="qr" src={qr} alt="참가자 입장 주소 QR 코드"/>}</div>
-    </details>
-    <form id="progress-settings" className="panel progress-settings" onSubmit={saveSettings}>
-      <h2>투표 정보</h2>
-      <div className="progress-fields">
+    <div className="progress-controls">{state.activities.map(activity => <ActivityControl key={activity.id + ':' + activity.revision} activity={activity} count={state.submittedCount} total={state.participants.length} action={action} busy={busy} field={field} startBlocked={dirty} candidateCount={state.candidates.length}/>)}</div>
+    <section className="panel progress-settings">
+      <h2 id="progress-settings-heading" tabIndex={-1}>투표 정보</h2>
+      <form id="progress-settings" onSubmit={saveSettings}><div className="progress-fields">
         <label>투표 제목<input {...field('event:title')} maxLength={120} required disabled={busy}/></label>
         <label>메모<textarea {...field('event:memo')} maxLength={2000} rows={4} disabled={busy}/></label>
         {state.activities.map(activity => <ActivitySettings key={activity.id + ':' + activity.revision} activity={activity} busy={busy} field={field} candidateCount={state.candidates.length}/>)}
-      </div>
+      </div></form>
       <Notice error>{saveError}</Notice>
-      <button className="primary" disabled={busy || !dirty}>설정 모두 저장</button>
-    </form>
+      {/* The buttons sit outside the form because the confirmation dialog brings its own form. */}
+      <div className="row">
+        {/* The dialog only confirms: saveSettings sends the real PATCH and reports errors above these buttons, so the dialog closes either way. */}
+        {publishing ? <DestructiveAction label="설정 모두 저장" busy={busy} focusFallback="progress-settings-heading" action={async () => { await saveSettings(); return true; }} request={{
+          title: '결과 공개 범위를 넓혀 저장할까요?',
+          description: (changes[progressFieldKey(publishing, 'resultVisibility')] === 'public' ? '저장하면 바로 링크가 있는 누구나 결과를 볼 수 있습니다.' : '저장하면 바로 이 투표에 참여했던 이름으로 로그인한 참가자가 결과를 볼 수 있습니다.')
+            + (publishing.resultsLocked || publishing.published ? ' 이 투표는 이미 결과가 공개된 적이 있어 다시 시작할 수 없습니다.' : ' 결과를 한 번 공개하면 나중에 ‘호스트만 보기’로 되돌려도 다시 시작할 수 없고, 투표 기록을 초기화해야 새로 시작할 수 있습니다.'),
+          path: '/admin/settings', method: 'POST', body: undefined, success: '설정을 저장했습니다.',
+        }}/> : <button form="progress-settings" disabled={busy || !dirty}>설정 모두 저장</button>}
+        {dirty && <button type="button" disabled={busy} onClick={() => {
+          setEdits({}); setSaveError('');
+          window.requestAnimationFrame(() => document.getElementById('progress-settings-heading')?.focus());
+        }}>설정 변경 취소</button>}
+      </div>
+    </section>
     <Participants state={state}/>
     {changePassword && <PasswordChange busy={busy} onChangePassword={changePassword}/>}
     <div className="full-width progress-danger-zone">
@@ -295,8 +305,9 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
       <p className="muted">삭제하면 이 투표의 참가 링크가 닫히고 응답과 결과를 다시 볼 수 없습니다.</p>
       <DestructiveAction label="투표 삭제" accessibleLabel={state.event.title + ' 투표 삭제'} action={removePoll} busy={busy} request={{
         title: '‘' + state.event.title + '’ 투표를 삭제할까요?',
-        description: '삭제하면 이 투표의 참가 링크가 닫히고 응답과 결과를 다시 볼 수 없습니다.',
-        path: '/members/polls/' + encodeURIComponent(pollSlug), method: 'DELETE', body: { confirm: 'delete-poll' }, success: '투표를 삭제했습니다.',
+        description: (state.activities.some(activity => activity.status === 'open') ? '지금 진행 중인 투표입니다. 삭제하면 참가자가 더 이상 투표할 수 없습니다. ' : '')
+          + '삭제하면 이 투표의 참가 링크가 닫히고 응답과 결과를 다시 볼 수 없습니다. 이 작업은 되돌릴 수 없습니다.',
+        path: '/members/polls/' + encodeURIComponent(pollSlug), method: 'DELETE', body: { confirm: 'delete-poll' }, phrase: '투표 삭제', success: '투표를 삭제했습니다.',
       }}/>
     </section>}</div></div>;
 }
@@ -374,7 +385,7 @@ export function ActivitySettings({ activity, busy, field, candidateCount }: { ac
     const visibilityChanged = visibility.value !== activity.resultVisibility;
     const resultsLocked = activity.resultsLocked || activity.published;
     return <><div className="progress-fields">
-      <label>투표 질문<input {...field(progressFieldKey(activity, 'title'))} maxLength={120} required disabled={busy}/></label>
+      <label>투표 질문<input {...field(progressFieldKey(activity, 'title'))} maxLength={100} required disabled={busy}/></label>
       <VotingMethodSetting activity={activity} busy={busy} field={field} candidateCount={candidateCount}/>
       {<div>
         <label>결과 공개<select className="activity-reveal-select" {...visibility} disabled={busy} aria-describedby={visibilityHelp}>
@@ -398,7 +409,7 @@ export function ActivitySettings({ activity, busy, field, candidateCount }: { ac
       </div>}
     </div></>;
 }
-function ActivityControl({ activity, count, total, action, busy, field, startBlocked }: {
+function ActivityControl({ activity, count, total, action, busy, field, startBlocked, candidateCount }: {
     activity: AdminActivity;
     count: number;
     total: number;
@@ -406,46 +417,45 @@ function ActivityControl({ activity, count, total, action, busy, field, startBlo
     busy: boolean;
     field: SettingField;
     startBlocked: boolean;
+    candidateCount: number;
 }) {
-    const [confirm, setConfirm] = useState<'open' | 'close' | null>(null);
-    const startButton = useRef<HTMLButtonElement>(null);
-    const closeButton = useRef<HTMLButtonElement>(null);
-    function cancelConfirmation() {
-        const trigger = confirm === 'open' ? startButton.current : closeButton.current;
-        setConfirm(null);
-        if (trigger?.isConnected && !trigger.disabled) trigger.focus();
-        else document.getElementById('activity-progress-heading')?.focus();
-    }
+    const [failure, setFailure] = useState<{ status: string; message: string } | null>(null);
     const visibility = field(progressFieldKey(activity, 'resultVisibility'));
     const visibilityChanged = visibility.value !== activity.resultVisibility;
-    const willPublishOnClose = activity.resultVisibility !== 'private';
     const resultsLocked = activity.resultsLocked || activity.published;
-    const startDisabled = busy || startBlocked || resultsLocked || activity.status === 'open';
-    const closeDisabled = busy || activity.status !== 'open' || visibilityChanged;
-    const confirmDisabled = confirm === 'open' ? startDisabled : closeDisabled;
+    // The server refuses to open a vote with no wine, or with fewer wines than ranks to pick.
+    const winesNeeded = activity.votingMethod === 'custom' ? Math.max(1, activity.rankPoints?.length ?? 1) : 1;
+    const reason = activity.status === 'open'
+        ? visibilityChanged ? '결과 공개 설정을 저장한 뒤 마감할 수 있습니다.' : ''
+        : resultsLocked ? '결과를 공개한 투표는 다시 시작할 수 없습니다. 투표 기록을 초기화하면 새로 시작할 수 있습니다.'
+        : startBlocked ? '설정을 모두 저장한 뒤 시작할 수 있습니다.'
+        : !candidateCount ? '와인을 등록해야 시작할 수 있습니다. ‘후보 등록’에서 와인을 추가해 주세요.'
+        : candidateCount < winesNeeded ? `와인을 ${winesNeeded}개 이상 등록해야 시작할 수 있습니다. 지금은 ${candidateCount}개입니다.` : '';
+    // A failed start or close also dismisses the dialog; the error shows next to the buttons until the status changes.
+    const changeState: Action = async (path, method, body, feedback) => {
+        setFailure(null);
+        await action(path, method, body, { success: feedback!.success, error: message => setFailure({ status: activity.status, message }) });
+        return true;
+    };
     return <article className="panel activity-control">
     <div className="row spread"><h2 id="activity-progress-heading" tabIndex={-1}>진행 상태</h2><Status activity={activity}/></div>
-    {startBlocked && <p className="muted">설정을 모두 저장한 뒤 시작할 수 있습니다.</p>}
     <a className="count" href="#submission-status-heading" aria-label={`제출 현황 보기: ${total}명 중 ${count}명 제출`}><strong>{count}</strong> / {total}<span>명 제출</span></a>
-    <div className="control-actions">
-      <button ref={startButton} type="button" className={activity.status !== 'open' && !resultsLocked ? 'primary' : undefined} disabled={startDisabled} onClick={() => setConfirm('open')}>{activity.started ? '다시 시작' : '시작'}</button>
-      <button ref={closeButton} type="button" className={activity.status === 'open' ? 'primary' : undefined} disabled={closeDisabled} onClick={() => setConfirm('close')}>마감</button>
+    {reason && <p className="muted">{reason}</p>}
+    <Notice error>{failure?.status === activity.status && failure.message}</Notice>
+    <div className="row">
+      <DestructiveAction label={activity.started ? '다시 시작' : '시작'} className={activity.status !== 'open' && !resultsLocked ? 'primary' : ''} action={changeState} busy={busy} disabled={startBlocked || resultsLocked || activity.status === 'open' || candidateCount < winesNeeded} focusFallback="activity-progress-heading" request={{
+        title: `${votingMethodInfo[activity.votingMethod ?? 'full'].label} 방식으로 투표를 열까요?`,
+        description: '시작하면 투표 방식과 후보 목록·표시 순서가 확정됩니다.',
+        path: '/admin/activities/' + activity.id + '/state', method: 'POST', body: { action: 'open', revision: activity.revision }, success: '투표를 시작했습니다.',
+      }}/>
+      <DestructiveAction label="마감" action={changeState} busy={busy} disabled={activity.status !== 'open' || visibilityChanged} focusFallback="activity-progress-heading" request={{
+        title: '지금 참여를 마감할까요?',
+        description: activity.resultVisibility === 'participants' ? '마감하면 참여했던 이름으로 로그인한 참가자만 결과를 볼 수 있습니다. 공개 후에는 다시 시작할 수 없습니다.'
+          : activity.resultVisibility === 'public' ? '마감하면 링크가 있는 누구나 결과를 볼 수 있습니다. 공개 후에는 다시 시작할 수 없습니다.'
+          : '마감하면 참가자가 투표를 제출하거나 수정할 수 없습니다. 결과는 호스트만 볼 수 있고, 결과를 공개하기 전에는 다시 시작할 수 있습니다.',
+        path: '/admin/activities/' + activity.id + '/state', method: 'POST', body: { action: 'close', revision: activity.revision }, success: '투표를 마감했습니다.',
+      }}/>
     </div>
-    {confirm && <div className="confirm-box">
-      <p>{confirm === 'close' ? <>
-        지금 참여를 마감할까요?
-        {willPublishOnClose && (activity.resultVisibility === 'participants' ? ' 마감하면 참여했던 이름으로 로그인한 참가자만 결과를 볼 수 있습니다. 공개 후에는 다시 시작할 수 없습니다.' : ' 마감하면 링크가 있는 누구나 결과를 볼 수 있습니다. 공개 후에는 다시 시작할 수 없습니다.')}
-      </> : `${votingMethodInfo[activity.votingMethod ?? 'full'].label} 방식으로 투표를 열까요? 시작하면 투표 방식과 후보 목록·표시 순서가 확정됩니다.`}</p>
-      <div className="row">
-        <button type="button" className="primary" disabled={confirmDisabled} onClick={async () => {
-                if (confirmDisabled)
-                    return;
-                if (await action('/admin/activities/' + activity.id + '/state', 'POST', { action: confirm, revision: activity.revision }))
-                    setConfirm(null);
-            }}>확인</button>
-        <button type="button" disabled={busy} onClick={cancelConfirmation}>취소</button>
-      </div>
-    </div>}
   </article>;
 }
 export function Participants({ state }: { state: AdminState }) {
@@ -506,7 +516,7 @@ export function CandidatePhotoEditor({ candidate, revision, busy, onStart, onFin
         }
     }
     return <><CandidatePhoto candidate={display} onPhoto={onPhoto}/><div className="candidate-photo-upload">
-      <label>{display.photoUrl ? '사진 변경' : '사진 추가'}<input type="file" accept="image/jpeg,image/png,image/webp,.heic,.heif" aria-label={candidate.name + (display.photoUrl ? ' 사진 변경' : ' 사진 추가')} disabled={busy} onChange={event => {
+      <label className="file-button">{display.photoUrl ? '사진 변경' : '사진 추가'}<input type="file" accept="image/jpeg,image/png,image/webp" aria-label={candidate.name + (display.photoUrl ? ' 사진 변경' : ' 사진 추가')} disabled={busy} onChange={event => {
         const file = event.target.files?.[0]; event.target.value = '';
         if (file) void submit({ id: crypto.randomUUID(), name: candidate.name, revision, expectedPhotoUrl: display.photoUrl ?? '', file, state: 'ready', progress: 0 });
       }}/></label>
@@ -693,7 +703,7 @@ export function Candidates({ state, action, busy, refresh, onUploadBusy }: {
             return;
         await saveCandidateNames(event, state, action, setNameError, setNameFeedback);
     }
-    return <>{(!locked || metadataLocked || uploads.length > 0) && <section className="panel">{locked ? metadataLocked && <Notice>진행 중에는 사진만 변경할 수 있습니다.</Notice> : <><label className={'file-picker' + (draggingPhotos && !uploading && !busy ? ' is-dragging' : '')} onDragOverCapture={dragPhotos} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDraggingPhotos(false); }} onDropCapture={dropPhotos}>와인 사진 등록<input type="file" accept="image/jpeg,image/png,image/webp,.heic,.heif" multiple aria-label="와인 사진 등록" aria-describedby="candidate-photo-drop-help" disabled={uploading || busy} onChange={selectPhotos}/><small id="candidate-photo-drop-help">사진을 여기에 끌어다 놓거나 파일을 선택하면 바로 등록됩니다.</small></label><small>JPEG·PNG·WebP · HEIC는 JPEG·PNG로 변환해 주세요.</small>
+    return <>{(!locked || metadataLocked || uploads.length > 0) && <section className="panel">{locked ? metadataLocked && <Notice>진행 중에는 사진만 변경할 수 있습니다.</Notice> : <><label className={'file-picker' + (draggingPhotos && !uploading && !busy ? ' is-dragging' : '')} onDragOverCapture={dragPhotos} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDraggingPhotos(false); }} onDropCapture={dropPhotos}>와인 사진 등록<span className="file-button">사진 선택<input type="file" accept="image/jpeg,image/png,image/webp" multiple aria-label="와인 사진 등록" aria-describedby="candidate-photo-drop-help" disabled={uploading || busy} onChange={selectPhotos}/></span><small id="candidate-photo-drop-help">사진을 여기에 끌어다 놓거나 파일을 선택하면 바로 등록됩니다.</small></label><small>JPEG·PNG·WebP · HEIC는 JPEG·PNG로 변환해 주세요.</small>
     <form className="wine-name-form" onSubmit={registerNames}>
       <label>사진 없이 등록
         <textarea value={namesDraft?.text ?? ''} disabled={uploading || busy || staleNames} rows={3} placeholder="와인 이름을 한 줄에 하나씩 입력" onChange={event => {
@@ -705,8 +715,8 @@ export function Candidates({ state, action, busy, refresh, onUploadBusy }: {
       {staleNames
                 ? <><Notice>투표가 초기화되어 이전에 입력한 이름은 등록할 수 없습니다.</Notice><button type="button" disabled={uploading || busy} onClick={() => { setNamesDraft(null); setRegistrationError(''); }}>이전 입력 지우기</button></>
                 : <button type="submit" className="secondary" disabled={uploading || busy || !namesDraft?.text.trim()}>이름만 등록</button>}
-    </form></>}{uploads.length > 0 && <div className="upload-list">{uploads.map(upload => <div className={'upload-row ' + upload.state} key={upload.id}><div><small className="filename">{upload.fileName ?? upload.file?.name ?? "사진 없이 등록"}</small>{upload.name && <span>{upload.name}</span>}</div><div className="upload-status"><strong>{upload.state === 'done' ? '✓ 등록 완료' : upload.state === 'compressing' ? '사진 처리 중…' : upload.state === 'uploading' ? (upload.file ? `업로드 ${upload.progress}%` : '등록 중…') : upload.state === 'error' ? '등록 실패' : '등록 대기'}</strong>{upload.state === 'uploading' && upload.file && <progress max={100} value={upload.progress} aria-label={upload.file.name + ' 업로드 진행률'}/>}{upload.revision !== byob.revision && upload.state !== 'done' ? <p>{upload.file ? "투표가 초기화되었습니다. 이 사진은 다시 선택해 주세요." : "투표가 초기화되었습니다. 이 이름은 다시 입력해 주세요."}</p> : upload.error && <p role="alert">{upload.error}</p>}{upload.state === 'error' && upload.revision === byob.revision && !locked && <button type="button" disabled={uploading || busy} aria-label={(upload.file?.name ?? upload.name) + ' 다시 시도'} onClick={() => void uploadAll([upload])}>다시 시도</button>}</div></div>)}</div>}{!locked && failedUploads.length > 1 && <button type="button" className="secondary" disabled={uploading || busy} onClick={() => void uploadAll(failedUploads)}>실패한 와인 다시 시도</button>}</section>}<div className="section-heading"><h2 id="registered-wines-heading" tabIndex={-1}>등록된 와인 {state.candidates.length}개</h2></div><form className="candidate-names-form" onSubmit={saveNames} onChange={() => { setNameError(''); setNameFeedback(''); }}><div className="candidate-grid admin-candidates">{state.candidates.map((candidate, index) => <section className="candidate-card" key={candidate.id + ":" + byob.revision}><CandidatePhotoEditor candidate={candidate} revision={byob.revision} busy={busy || uploading} onStart={beginPhotoUpload} onFinish={finishPhotoUpload} refresh={refresh} onPhoto={setPhoto}/><div className="candidate-editor"><p className="eyebrow">와인 {String(candidate.number).padStart(2, '0')}</p><label>표시 이름<ServerTextInput name={candidate.id} aria-label={'와인 ' + candidate.number + ' 표시 이름'} serverValue={candidate.name} required maxLength={maxWineNameLength} disabled={metadataLocked || uploading || busy}/></label>{!locked && <><div className="row"><button type="button" aria-label={candidate.name + ' 위로 이동'} disabled={busy || uploading || index === 0} onClick={() => move(index, -1)}>↑ 위로</button><button type="button" aria-label={candidate.name + ' 아래로 이동'} disabled={busy || uploading || index === state.candidates.length - 1} onClick={() => move(index, 1)}>↓ 아래로</button><button type="button" className="danger" disabled={busy || uploading} onClick={() => setDeleting({ id: candidate.id, revision: byob.revision })}>삭제</button></div>{deleting?.id === candidate.id && deleting.revision === byob.revision && <div className="confirm-box"><p>이 와인을 삭제할까요?</p><div className="row"><button type="button" className="danger" disabled={busy || uploading} onClick={async () => { if (await action('/admin/candidates/' + candidate.id, 'DELETE', { revision: deleting.revision }))
-        setDeleting(null); }}>삭제 확인</button><button type="button" onClick={() => setDeleting(null)}>취소</button></div></div>}</>}</div></section>)}</div><Notice error>{nameError}</Notice><Notice>{nameFeedback}</Notice>{!metadataLocked && !!state.candidates.length && <button className="primary" disabled={busy || uploading}>와인 정보 저장</button>}</form>
+    </form></>}{uploads.length > 0 && <div className="upload-list">{uploads.map(upload => <div className={'upload-row ' + upload.state} key={upload.id}><div><small className="filename">{upload.fileName ?? upload.file?.name ?? "사진 없이 등록"}</small>{upload.name && <span>{upload.name}</span>}</div><div className="upload-status"><strong>{upload.state === 'done' ? '✓ 등록 완료' : upload.state === 'compressing' ? '사진 처리 중…' : upload.state === 'uploading' ? (upload.file ? `업로드 ${upload.progress}%` : '등록 중…') : upload.state === 'error' ? '등록 실패' : '등록 대기'}</strong>{upload.state === 'uploading' && upload.file && <progress max={100} value={upload.progress} aria-label={upload.file.name + ' 업로드 진행률'}/>}{upload.revision !== byob.revision && upload.state !== 'done' ? <p>{upload.file ? "투표가 초기화되었습니다. 이 사진은 다시 선택해 주세요." : "투표가 초기화되었습니다. 이 이름은 다시 입력해 주세요."}</p> : upload.error && <p role="alert">{upload.error}</p>}{upload.state === 'error' && upload.revision === byob.revision && !locked && <button type="button" disabled={uploading || busy} aria-label={(upload.file?.name ?? upload.name) + ' 다시 시도'} onClick={() => void uploadAll([upload])}>다시 시도</button>}</div></div>)}</div>}{!locked && failedUploads.length > 1 && <button type="button" className="secondary" disabled={uploading || busy} onClick={() => void uploadAll(failedUploads)}>실패한 와인 다시 시도</button>}</section>}<div className="section-heading"><h2 id="registered-wines-heading" tabIndex={-1}>등록된 와인 {state.candidates.length}개</h2></div><form className="candidate-names-form" onSubmit={saveNames} onChange={() => { setNameError(''); setNameFeedback(''); }}><div className="candidate-grid admin-candidates">{state.candidates.map((candidate, index) => <section className="candidate-card" key={candidate.id + ":" + byob.revision}><CandidatePhotoEditor candidate={candidate} revision={byob.revision} busy={busy || uploading} onStart={beginPhotoUpload} onFinish={finishPhotoUpload} refresh={refresh} onPhoto={setPhoto}/><div className="candidate-editor"><p className="eyebrow">와인 {String(candidate.number).padStart(2, '0')}</p><label>표시 이름<ServerTextInput wrap name={candidate.id} aria-label={'와인 ' + candidate.number + ' 표시 이름'} serverValue={candidate.name} required maxLength={maxWineNameLength} disabled={metadataLocked || uploading || busy}/></label>{!locked && <><div className="row"><button type="button" aria-label={candidate.name + ' 위로 이동'} disabled={busy || uploading || index === 0} onClick={() => move(index, -1)}>↑ 위로</button><button type="button" aria-label={candidate.name + ' 아래로 이동'} disabled={busy || uploading || index === state.candidates.length - 1} onClick={() => move(index, 1)}>↓ 아래로</button><button type="button" className="danger" disabled={busy || uploading} onClick={() => setDeleting({ id: candidate.id, revision: byob.revision })}>삭제</button></div>{deleting?.id === candidate.id && deleting.revision === byob.revision && <div className="confirm-box"><p>이 와인을 삭제할까요?</p><div className="row"><button type="button" className="danger" disabled={busy || uploading} onClick={async () => { if (await action('/admin/candidates/' + candidate.id, 'DELETE', { revision: deleting.revision }))
+        setDeleting(null); }}>삭제 확인</button><button type="button" onClick={() => setDeleting(null)}>취소</button></div></div>}</>}</div></section>)}</div>{!metadataLocked && !!state.candidates.length && <div className="candidate-save-bar"><Notice error>{nameError}</Notice><Notice>{nameFeedback}</Notice><button className="primary" disabled={busy || uploading}>와인 정보 저장</button></div>}</form>
     <section className="panel destructive-panel">
       <h2>와인 등록 초기화</h2>
       <p className="muted">{locked
@@ -757,7 +767,7 @@ export function RankedResponses({ state, action, busy }: {
         } finally { saving.current = false; }
     }
     return <section className="panel vote-results-panel">
-    <div className="section-heading"><h2 id="vote-results-heading" tabIndex={-1}>{activity.title}</h2><span>{statusText[activity.status]} · {activity.published ? '결과 공개됨' : '결과 비공개 (관리자만)'}</span></div>
+    <div className="section-heading"><h2 id="vote-results-heading" tabIndex={-1}>{activity.title}</h2><span>{statusText[activity.status]} · {activity.published ? '결과 공개됨' : '결과 비공개 (호스트만 보기)'}</span></div>
     <p className="muted">투표 {state.submittedCount}건</p>
     {rows.length ? <form ref={form} onSubmit={saveNames} onChange={() => { setNameError(''); setNameFeedback(''); }}>
       <RankedResultList rows={rows} onPhoto={setPhoto} method={activity.votingMethod} nameEditor={editing ? row => <ServerTextInput name={row.candidateId} aria-label={'와인 ' + row.number + ' 표시 이름'} serverValue={row.name} required maxLength={maxWineNameLength} disabled={busy || metadataLocked}/> : undefined}/>
