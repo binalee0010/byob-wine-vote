@@ -432,6 +432,97 @@ test('account settings stay open when a confirmation dialog inside them is dismi
   } finally { settings.close(); restore(); }
 });
 
+test('exact-email member search ignores older lists and errors, preserves failed searches and returns to the bounded default', async () => {
+  const restore = environment(); const reads = []; let ended = 0;
+  globalThis.fetch = (url, init) => { assert.equal(init.method, 'GET'); return new Promise(resolve => reads.push({ url, resolve })); };
+  const app = mount(() => MembershipRequests({ onSessionEnded() { ended++; } }));
+  const row = email => ({ id: email, email, status: 'approved', createdAt: '2026-11-21T10:00:00Z', reviewedAt: null });
+  const find = async (email) => {
+    let tree = app.render(); nodes(tree).find(node => node.type === 'input').props.onChange({ target: { value: email } });
+    tree = app.render(); nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault });
+    return app.render();
+  };
+  try {
+    let tree = app.render(); assert.ok(JSON.stringify(tree).includes('최대 500명')); assert.ok(JSON.stringify(tree).includes('전체 회원'));
+    await find('old@example.com'); await find('  NEW+tag@Example.com  ');
+    assert.deepEqual(reads.map(read => read.url), ['/api/members/requests', '/api/members/requests?email=old%40example.com', '/api/members/requests?email=new%2Btag%40example.com']);
+    reads[2].resolve(Response.json({ requests: [row('new+tag@example.com')] })); await settle(); tree = app.render();
+    assert.ok(JSON.stringify(tree).includes('new+tag@example.com 정지'));
+    reads[0].resolve(Response.json({ requests: [row('late-default@example.com')] }));
+    reads[1].resolve(Response.json({ error: '오래된 세션 오류' }, { status: 401 })); await settle(); tree = app.render();
+    assert.equal(ended, 0); assert.ok(!JSON.stringify(tree).includes('late-default@example.com')); assert.ok(!JSON.stringify(tree).includes('오래된 세션 오류'));
+    await find('failed@example.com'); reads[3].resolve(Response.json({ error: '검색 실패' }, { status: 503 })); await settle(); tree = app.render();
+    assert.ok(JSON.stringify(tree).includes('검색 실패')); assert.equal(nodes(tree).find(node => node.type === 'input').props.value, 'failed@example.com');
+    assert.ok(JSON.stringify(tree).includes('new+tag@example.com 정지'), 'a failed query leaves the previously loaded result intact');
+    button(tree, '새로고침').props.onClick(); assert.equal(reads[4].url, '/api/members/requests?email=new%2Btag%40example.com');
+    reads[4].resolve(Response.json({ requests: [row('new+tag@example.com')] })); await settle();
+    await find('absent@example.com'); reads[5].resolve(Response.json({ requests: [] })); await settle(); tree = app.render();
+    assert.ok(JSON.stringify(tree).includes('일치하는 회원이 없습니다.'));
+    button(tree, '기본 목록').props.onClick(); assert.equal(reads[6].url, '/api/members/requests');
+    reads[6].resolve(Response.json({ requests: [row('default@example.com')] })); await settle(); tree = app.render();
+    assert.equal(nodes(tree).find(node => node.type === 'input').props.value, ''); assert.ok(JSON.stringify(tree).includes('default@example.com 정지'));
+    assert.ok(!JSON.stringify(tree).includes('absent@example.com'));
+  } finally { app.close(); restore(); }
+});
+
+test('a searched member stays visible after a saved approval whose filtered reload fails, with searches blocked during saving', async () => {
+  const restore = environment(); const calls = []; let saved = false, finishSave;
+  const email = 'found+501@example.com';
+  const current = { id: 'found-id', email, status: 'pending', createdAt: '2026-11-21T10:00:00Z', reviewedAt: null };
+  globalThis.fetch = (url, init) => {
+    calls.push([url, init.method]);
+    if (init.method === 'POST') return new Promise(resolve => { finishSave = () => { saved = true; resolve(Response.json({ ok: true })); }; });
+    if (saved) return Promise.resolve(Response.json({ error: '검색 결과 재조회 실패' }, { status: 503 }));
+    return Promise.resolve(Response.json({ requests: url.includes('?email=') ? [current] : [] }));
+  };
+  const app = mount(() => MembershipRequests({ onSessionEnded() {} }));
+  try {
+    app.render(); await settle(); let tree = app.render();
+    nodes(tree).find(node => node.type === 'input').props.onChange({ target: { value: email } }); tree = app.render();
+    nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault }); await settle(); tree = app.render();
+    button(tree, '승인').props.onClick(); tree = app.render();
+    assert.equal(button(tree, '이메일 찾기').props.disabled, true); assert.equal(button(tree, '기본 목록').props.disabled, true);
+    nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault }); button(tree, '기본 목록').props.onClick();
+    assert.equal(calls.length, 3, 'search handlers cannot race a pending decision');
+    finishSave(); await settle(); tree = app.render();
+    assert.deepEqual(calls.at(-1), ['/api/members/requests?email=found%2B501%40example.com', 'GET']);
+    assert.ok(JSON.stringify(tree).includes(email + ' 가입을 승인했습니다.')); assert.ok(JSON.stringify(tree).includes('검색 결과 재조회 실패'));
+    assert.equal(named(tree, 'DestructiveAction').props.accessibleLabel, email + ' 정지');
+    assert.equal(nodes(tree).find(node => node.type === 'input').props.value, email);
+  } finally { app.close(); restore(); }
+});
+
+for (const status of ['pending', 'approved', 'rejected']) test(`a saved ${status} decision survives an older read and a failed confirmation reload`, async () => {
+  const restore = environment(); let readCount = 0, stale; const posts = [], dialogErrors = [];
+  const current = { id: 'saved-id', email: 'saved@example.com', status, createdAt: '2026-11-21T10:00:00Z', reviewedAt: null };
+  globalThis.window.requestAnimationFrame = fn => fn(); globalThis.document.getElementById = () => null;
+  globalThis.fetch = (url, init) => {
+    if (init.method === 'POST') { posts.push([url, JSON.parse(init.body)]); return Promise.resolve(Response.json({ ok: true })); }
+    readCount++;
+    if (readCount === 1) return Promise.resolve(Response.json({ requests: [current] }));
+    if (readCount === 2) return new Promise(resolve => { stale = resolve; });
+    return Promise.resolve(Response.json({ error: '저장 후 재조회 실패' }, { status: 503 }));
+  };
+  const app = mount(() => MembershipRequests({ onSessionEnded() { assert.fail('a reload failure does not end the session'); } }));
+  try {
+    app.render(); await settle(); let tree = app.render();
+    button(tree, '새로고침').props.onClick();
+    if (status === 'approved') {
+      const node = named(tree, 'DestructiveAction');
+      assert.equal(await node.props.action(node.props.request.path, 'POST', node.props.request.body, { error: value => dialogErrors.push(value) }), true);
+    } else {
+      button(tree, status === 'pending' ? '승인' : '다시 승인').props.onClick(); await settle();
+    }
+    tree = app.render(); assert.ok(JSON.stringify(tree).includes('저장 후 재조회 실패'));
+    stale(Response.json({ requests: [current] })); await settle(); tree = app.render();
+    assert.equal(posts.length, 1); assert.deepEqual(posts[0][1], status === 'pending' ? {} : { expectedStatus: status });
+    assert.deepEqual(dialogErrors, []);
+    assert.ok(JSON.stringify(tree).includes(status === 'approved' ? 'saved@example.com 회원을 정지했습니다.' : status === 'pending' ? 'saved@example.com 가입을 승인했습니다.' : 'saved@example.com 회원을 다시 승인했습니다.'));
+    if (status === 'approved') { assert.ok(button(tree, '다시 승인')); assert.equal(named(tree, 'DestructiveAction'), undefined); }
+    else { assert.ok(named(tree, 'DestructiveAction')); assert.equal(button(tree, '승인'), undefined); assert.equal(button(tree, '다시 승인'), undefined); }
+  } finally { app.close(); restore(); }
+});
+
 test('an owner suspends a member only after confirming and re-approves a stopped one, each from the status the screen showed', async () => {
   const restore = environment(); const requests = []; const status = { 'member-id': 'approved', 'other-id': 'rejected' }; let conflict = false, fail = false, loadFail = false;
   globalThis.window.requestAnimationFrame = () => {}; globalThis.document.getElementById = () => null;

@@ -149,7 +149,8 @@ for(const legacy of [false,true])test(`a participant renames in place and keeps 
     assert.deepEqual(after.participants.map(row=>row.name).sort(),['New name','Taken name']);
     assert.deepEqual(after.participants.find(row=>row.id===id),{id,name:'New name',submitted:{byob:true}});
     assert.deepEqual(await dump(),{...stored,participants:stored.participants.map(row=>row.id===id?{...row,name:'New name',name_key:'new name'}:row)});
-    assert.deepEqual((await person('/api/bootstrap')).body.participant,{id,name:'New name',submitted:{byob:true}});
+    const {draftSessionKey,...bootstrapped}=(await person('/api/bootstrap')).body.participant;
+    assert.match(draftSessionKey,/^[a-f0-9]{64}$/);assert.deepEqual(bootstrapped,{id,name:'New name',submitted:{byob:true}});
     assert.deepEqual((await person('/api/activities/byob')).body.mine,{ranking:[wine]});
     // The same normalized name only updates how it is written.
     const recased=await person('/api/session','PATCH',{name:'NEW name'});assert.equal(recased.status,200);assert.deepEqual(recased.body,{participant:{id,name:'NEW name'}});
@@ -211,6 +212,8 @@ for(const mode of ['fresh','legacy','member poll'])test(`renaming to a name an e
     assert.equal((await vote(guest,wine)).status,200);assert.equal((await vote(active,wine)).status,200);
     const earlierRecords=async()=>({entries:await rows('participant_round_entries','revision<2'),archive:await rows('vote_history')});
     const before=await roster(),kept=await earlierRecords();
+    const draftKeys=await Promise.all([guest,tablet].map(async device=>(await device.api(base+'/bootstrap')).body.participant.draftSessionKey));
+    assert.notEqual(draftKeys[0],draftKeys[1]);
     assert.equal(kept.entries.length,3);
     assert.deepEqual(before.participants.map(row=>row.name),['Active','Minsyu']);assert.equal(before.submittedCount,2);
     // A name someone uses in this round is still refused.
@@ -225,7 +228,11 @@ for(const mode of ['fresh','legacy','member poll'])test(`renaming to a name an e
     assert.deepEqual(await rows('participants',`id='${typo.id}'`),[{id:typo.id,name:'Minsyu',name_key:'minsyu'}]);
     assert.deepEqual(await held(typo.id),{sessions:0,participant_entries:0,participant_round_entries:1,answers:0});
     assert.deepEqual(await held(minsu.id),{sessions:2,participant_entries:1,participant_round_entries:2,answers:1});
-    for(const device of [guest,tablet])assert.deepEqual((await device.api(base+'/bootstrap')).body.participant,{id:minsu.id,name:'MINSU',submitted:{byob:true}});
+    for(const [index,device] of [guest,tablet].entries()){
+      const {draftSessionKey,...bootstrapped}=(await device.api(base+'/bootstrap')).body.participant;
+      assert.match(draftSessionKey,/^[a-f0-9]{64}$/);assert.equal(draftSessionKey,draftKeys[index]);
+      assert.deepEqual(bootstrapped,{id:minsu.id,name:'MINSU',submitted:{byob:true}});
+    }
     assert.deepEqual((await guest.api(base+'/activities/byob')).body.mine,{ranking:[wine]});
     assert.equal((await vote(tablet,wine,typo.id)).body.code,'participant_changed');
     assert.equal((await vote(tablet,wine,minsu.id)).status,200);

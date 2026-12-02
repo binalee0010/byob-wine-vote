@@ -270,14 +270,16 @@ async function bootstrap(request: Request, env: Env) {
   if (participantSession?.participant_id) await env.DB.prepare(`INSERT OR IGNORE INTO participant_round_entries(participant_id,revision)
     SELECT ?,revision FROM activities WHERE id='byob' AND status IN ('waiting','open') AND ${activeParticipant} AND ${activePoll(env)}`)
     .bind(participantSession.participant_id, participantSession.token_hash, participantSession.participant_id, Date.now()).run();
-  let participant: (Participant & { submitted: { byob: boolean } }) | null = null;
+  let participant: (Participant & { submitted: { byob: boolean }; draftSessionKey: string }) | null = null;
   if (participantSession?.participant_id) {
     const person = await env.DB.prepare('SELECT id,name FROM participants WHERE id=?')
       .bind(participantSession.participant_id).first<Participant>();
     if (person) {
       const submitted = await env.DB.prepare("SELECT 1 FROM answers WHERE activity_id='byob' AND participant_id=?")
         .bind(person.id).first();
-      participant = { ...person, submitted: { byob: Boolean(submitted) } };
+      // This domain-separated one-way value only binds local drafts; no endpoint accepts it as a credential.
+      const draftSessionKey = await digest(JSON.stringify(['byob-local-draft:v1', new URL(request.url).origin, env.WORKSPACE?.namespace ?? env.WORKSPACE?.slug ?? 'standalone', 'byob', all.results.find(row => row.id === 'byob')?.revision, participantSession.token_hash]));
+      participant = { ...person, submitted: { byob: Boolean(submitted) }, draftSessionKey };
     }
   }
   return json({ event, activities: all.results.map(activityPublic), participant, admin: false, mode: 'ranked-byob' });

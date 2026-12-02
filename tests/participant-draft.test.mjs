@@ -34,7 +34,7 @@ function environment(method = 'winner', saved = null) {
   globalThis.location = { pathname: '/v/poll' };
   const state = {
     activity: { id: 'byob', title: '질문', revision: 2, status: 'open', started: true, published: false, resultVisibility: 'private', votingMethod: method, rankPoints: [5, 2] },
-    participant: { id: 'joined', name: '참가자', submitted: { byob: !!saved } },
+    participant: { id: 'joined', name: '참가자', submitted: { byob: !!saved }, draftSessionKey: 'a'.repeat(64) },
     saved, bootstrapFailure: false, saveFailure: false,
   };
   const candidates = ['a', 'b', 'c'].map((id, index) => ({ id, name: id, number: index + 1, photoUrl: null }));
@@ -42,7 +42,12 @@ function environment(method = 'winner', saved = null) {
     requests.push([path, init.method, init.body && JSON.parse(init.body)]);
     if (path.endsWith('/bootstrap')) return state.missing ? Response.json({ error: '투표 주소가 없습니다.', code: 'not_found' }, { status: 404 }) : state.bootstrapFailure ? Response.json({ error: '연결 오류' }, { status: 503 }) : Response.json({ event: { title: '모임' }, activities: [state.activity], participant: state.participant, admin: false });
     if (path.endsWith('/session') && init.method === 'DELETE') { state.participant = null; return Response.json({ ok: true }); }
+    if (path.endsWith('/session') && init.method === 'POST') {
+      state.participant = { id: 'new-entry', name: JSON.parse(init.body).name, submitted: { byob: false }, draftSessionKey: 'b'.repeat(64) };
+      return Response.json({ participant: state.participant });
+    }
     if (path.endsWith('/session') && init.method === 'PATCH') {
+      if (!state.participant) return Response.json({ error: '이름을 먼저 확인해 주세요.', code: 'unauthorized' }, { status: 401 });
       if (state.nameTaken) return Response.json({ error: '이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.', code: 'name_taken' }, { status: 409 });
       if (JSON.parse(init.body).expectedParticipantId !== state.participant.id) return Response.json({ error: '참가자 이름이 바뀌었습니다. 현재 이름을 확인한 뒤 다시 시도해 주세요.', code: 'participant_changed' }, { status: 409 });
       state.participant = { ...state.participant, id: state.continueAs ?? state.participant.id, name: JSON.parse(init.body).name };
@@ -145,7 +150,7 @@ test('drafts are isolated by poll, revision and participant; identity change and
     location.pathname = '/v/another'; app = await open(); assert.deepEqual(ranking(app, 'winner'), []); app.close();
     location.pathname = '/v/poll'; env.state.activity = { ...env.state.activity, revision: 3 }; app = await open(); assert.deepEqual(ranking(app, 'winner'), []); app.close();
     env.state.activity = { ...env.state.activity, revision: 2 }; env.state.participant = { id: 'another', name: '다른 참가자' }; app = await open(); assert.deepEqual(ranking(app, 'winner'), []); app.close();
-    env.state.participant = { id: 'joined', name: '참가자' }; app = await open(); assert.deepEqual(ranking(app, 'winner'), ['b']);
+    env.state.participant = { id: 'joined', name: '참가자', draftSessionKey: 'a'.repeat(64) }; app = await open(); assert.deepEqual(ranking(app, 'winner'), ['b']);
     env.state.participant = { id: 'another', name: '다른 참가자' }; await env.poll(); app.render(); await settle(); app.render();
     assert.equal(env.storage.has(key), false); assert.deepEqual(ranking(app, 'winner'), []);
     choose(app, 'winner'); assert.equal(env.storage.size, 1);
@@ -238,7 +243,7 @@ for (const submitted of [false, true]) test(`renaming to a name an earlier round
   const env = environment('winner', submitted ? ['a'] : null); let app;
   const draftIds = () => [...env.storage.keys()].map(key => JSON.parse(key.slice(key.indexOf(':') + 1))[2]);
   try {
-    app = await open(); choose(app, 'winner'); const key = app.render().key; assert.deepEqual(draftIds(), ['joined']);
+    app = await open(); choose(app, 'winner'); const key = app.render().key; assert.deepEqual(draftIds(), ['session:' + 'a'.repeat(64)]);
     nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경').props.onClick();
     nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.onChange({ target: { value: '예전 이름' } });
     env.state.continueAs = 'earlier';
@@ -247,12 +252,152 @@ for (const submitted of [false, true]) test(`renaming to a name an earlier round
     assert.ok(JSON.stringify(app.render().appTree).includes('이름을 변경했습니다.'));
     assert.notEqual(app.render().key, key, 'the ballot reloads under the new participant id');
     assert.deepEqual(ranking(app, 'winner'), ['b'], 'the selection on screen follows');
-    assert.deepEqual(draftIds(), ['earlier'], 'the draft moves to the new id and the old one is cleared');
+    assert.deepEqual(draftIds(), ['session:' + 'a'.repeat(64)], 'the same session draft survives the participant ID move');
     assert.equal(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'), submitted, 'the submitted state stays as the server has it');
     await env.poll(); app.render(); assert.deepEqual(ranking(app, 'winner'), ['b'], 'a later refresh keeps it');
     await submit(app);
     assert.deepEqual(env.requests.filter(([, verb]) => verb === 'PUT').map(([, , body]) => [body.expectedParticipantId, body.ranking]), [['earlier', ['b']]], 'the vote is sent for the new id');
     assert.ok(hasText(app, '투표를 저장했습니다.')); assert.deepEqual(draftIds(), []);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const method of ['winner', 'full', 'custom']) for (const submitted of [false, true]) for (const recovery of ['poll', 'reload']) test(`${method}: a name restored on another device keeps this session's ${submitted ? 'unsent edit' : 'unsent draft'} on ${recovery}`, async () => {
+  const saved = submitted ? method === 'winner' ? ['a'] : method === 'full' ? ['a', 'b', 'c'] : ['a', 'b'] : null;
+  const env = environment(method, saved); let app;
+  env.state.participant.draftSessionKey = 'a'.repeat(64);
+  try {
+    app = await open(); const expected = choose(app, method);
+    env.state.participant = { ...env.state.participant, id: 'earlier', name: '예전 이름' };
+    if (recovery === 'reload') { app.close(); app = await open(); }
+    else { await env.poll(); app.render(); await settle(); app.render(); }
+    assert.deepEqual(ranking(app, method), expected);
+    app.close(); app = await open(); assert.deepEqual(ranking(app, method), expected);
+    await submit(app);
+    assert.deepEqual(env.requests.filter(([, verb]) => verb === 'PUT').at(-1)[2], { ranking: expected, revision: 2, expectedParticipantId: 'earlier' });
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const nextSession of ['b'.repeat(64), undefined, 'invalid']) test(`an ID change without the same valid session binding never adopts another participant's draft (${nextSession ? nextSession.slice(0, 7) : 'missing'})`, async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner');
+    env.state.participant = { ...env.state.participant, id: 'another', draftSessionKey: nextSession };
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.deepEqual(ranking(app, 'winner'), []); assert.equal(env.storage.size, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a new login session for the same participant cannot retain the previous session draft in memory or after reload', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner'); const key = app.render().key;
+    env.state.participant = { ...env.state.participant, draftSessionKey: 'b'.repeat(64) };
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.notEqual(app.render().key, key); assert.deepEqual(ranking(app, 'winner'), []); assert.equal(env.storage.size, 0);
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), []);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a simultaneous round change never moves an old draft even if its session binding is unchanged', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner');
+    env.state.activity = { ...env.state.activity, revision: 3 };
+    env.state.participant = { ...env.state.participant, id: 'earlier' };
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.deepEqual(ranking(app, 'winner'), []); assert.equal(env.storage.size, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a legacy same-ID draft keeps its payload and validation when binding to the current session', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner'); const [[key, serialized]] = [...env.storage]; app.close();
+    const parts = JSON.parse(key.slice(key.indexOf(':') + 1));
+    const legacy = 'byob-vote-draft:' + JSON.stringify([parts[0], parts[1], 'joined']);
+    env.storage.delete(key); env.storage.set(legacy, serialized);
+    app = await open(); assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.equal(env.storage.get(key), serialized); assert.equal(env.storage.has(legacy), false);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('another device restoring a name never overrides a newer server ballot with an old unsent edit', async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    app = await open(); choose(app, 'winner');
+    env.state.participant = { ...env.state.participant, id: 'earlier' }; env.state.saved = ['c'];
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.deepEqual(ranking(app, 'winner'), ['c']); assert.equal(env.storage.size, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('editing after a successful rename reply but before its bootstrap reply preserves the newest selection', async () => {
+  const env = environment(); let app, release;
+  const originalFetch = fetch; let holdBootstrap = false;
+  globalThis.fetch = async (path, init) => {
+    const response = await originalFetch(path, init);
+    if (path.endsWith('/session') && init.method === 'PATCH') holdBootstrap = true;
+    if (path.endsWith('/bootstrap') && holdBootstrap) { holdBootstrap = false; return new Promise(resolve => { release = () => resolve(response); }); }
+    return response;
+  };
+  try {
+    app = await open(); choose(app, 'winner');
+    nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경').props.onClick();
+    nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.onChange({ target: { value: '예전 이름' } });
+    env.state.continueAs = 'earlier';
+    const saving = nodes(app.render().appTree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }); await settle();
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    release(); await saving; app.render(); await settle(); app.render();
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a rename form stays bound to its original ID after another device restores the name', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner');
+    nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경').props.onClick();
+    nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.onChange({ target: { value: 'must not rename' } });
+    env.state.participant = { ...env.state.participant, id: 'earlier', name: '예전 이름' };
+    await env.poll(); app.render(); await settle(); app.render();
+    await nodes(app.render().appTree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }); app.render(); await settle(); app.render();
+    assert.equal(env.state.participant.name, '예전 이름'); assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.deepEqual(env.requests.filter(([, verb]) => verb === 'PATCH').at(-1)[2], { name: 'must not rename', expectedParticipantId: 'joined' });
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a rename form never turns its typed name into a new join after another tab logs out', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open();
+    nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경').props.onClick();
+    nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.onChange({ target: { value: 'rename only' } });
+    env.state.participant = null; await env.poll(); app.render();
+    await nodes(app.render().appTree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }); app.render();
+    assert.equal(env.requests.filter(([, verb]) => verb === 'POST').length, 0);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PATCH').length, 0, 'an observed logout ends renaming without another request');
+    assert.equal(env.state.participant, null);
+    assert.equal(nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.value, '');
+    assert.ok(JSON.stringify(app.render().appTree).includes('참여 세션이 종료되었습니다.'));
+    const join = nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '참여하기');
+    assert.ok(join); assert.equal(join.props.disabled, true);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a rename rejected with 401 clears the form and returns to normal entry without posting the typed name', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open();
+    nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경').props.onClick();
+    nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.onChange({ target: { value: 'rename only' } });
+    env.state.participant = null;
+    await nodes(app.render().appTree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }); app.render(); await settle(); app.render();
+    assert.deepEqual(env.requests.filter(([, verb]) => verb === 'PATCH').at(-1)[2], { name: 'rename only', expectedParticipantId: 'joined' });
+    assert.equal(env.requests.filter(([, verb]) => verb === 'POST').length, 0);
+    assert.equal(nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.value, '');
+    assert.ok(JSON.stringify(app.render().appTree).includes('참여 세션이 종료되었습니다.'));
+    assert.ok(nodes(app.render().appTree).some(node => node.type === 'button' && node.props.children === '참여하기'));
   } finally { app?.close(); env.restore(); }
 });
 
@@ -275,9 +420,9 @@ test('a reload that overtakes the rename reply does not drop the unsent selectio
     app = await open(); choose(app, 'winner'); const key = app.render().key;
     env.state.continueAs = 'earlier'; env.state.renameReply = new Promise(resolve => { release = resolve; });
     const saving = rename('예전 이름'); await settle();
-    await env.poll(); assert.equal(app.render().key, key, 'the reload waits for the rename'); assert.deepEqual(draftIds(), ['joined']);
+    await env.poll(); assert.equal(app.render().key, key, 'the reload waits for the rename'); assert.deepEqual(draftIds(), ['session:' + 'a'.repeat(64)]);
     release(); await saving; app.render(); await settle(); app.render(); await settle();
-    assert.notEqual(app.render().key, key); assert.deepEqual(ranking(app, 'winner'), ['b']); assert.deepEqual(draftIds(), ['earlier']);
+    assert.notEqual(app.render().key, key); assert.deepEqual(ranking(app, 'winner'), ['b']); assert.deepEqual(draftIds(), ['session:' + 'a'.repeat(64)]);
     // Another tab entered as someone else: the server refuses the stale form, which closes onto the name bar of who this browser is now.
     env.state.continueAs = undefined; env.state.participant = { id: 'other', name: '다른 사람', submitted: { byob: false } };
     await rename('잘못 바뀔 이름'); app.render(); await settle(); closedOn('다른 사람');
@@ -344,7 +489,7 @@ for (const commitBeforeResponse of [true, false]) test(`closing and reopening th
   } finally { app?.close(); env.restore(); }
 });
 
-for (const changedScope of ['round', 'participant']) test(`an old ${changedScope} submission cannot unlock or overwrite a newer scope submission`, async () => {
+for (const changedScope of ['round', 'participant', 'session']) test(`an old ${changedScope} submission cannot unlock or overwrite a newer scope submission`, async () => {
   const env = environment(); let app;
   const originalFetch = fetch, releases = [];
   globalThis.fetch = async (path, init) => {
@@ -354,7 +499,7 @@ for (const changedScope of ['round', 'participant']) test(`an old ${changedScope
   try {
     app = await open(); choose(app, 'winner'); const first = submit(app); await settle(); app.render();
     env.state.activity = { ...env.state.activity, revision: changedScope === 'round' ? 3 : 2 };
-    env.state.participant = { id: changedScope === 'participant' ? 'another' : 'joined', name: '현재 참가자', submitted: { byob: false } };
+    env.state.participant = { id: changedScope === 'participant' ? 'another' : 'joined', name: '현재 참가자', submitted: { byob: false }, draftSessionKey: (changedScope === 'round' ? 'a' : 'b').repeat(64) };
     env.state.saved = null;
     await env.poll(); app.render(); await settle(); app.render();
     assert.equal(named(app.render().tree, 'SingleWineBallot').props.disabled, false, 'an old scope cannot lock the new scope');

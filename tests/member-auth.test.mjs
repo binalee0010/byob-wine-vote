@@ -22,6 +22,52 @@ async function signup(api,email='member@example.test',password=MEMBER_PASSWORD) 
   const response=await api('/api/members/signup','POST',{email,password});assert.equal(response.status,201);return response;
 }
 
+test('exact-email lookup reaches members beyond the unchanged 500-row default and keeps owner-only decisions', async () => {
+  const local = await createApp({ bindings: { SUPERADMIN_EMAIL } });
+  try {
+    const owner = memberClient(local.mf, '192.0.2.60'); await ownerLogin(owner);
+    const seed = async (count, start, status, prefix) => local.db.prepare(`WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i+1 FROM n WHERE i<?) INSERT INTO members(id,email,role,status,workspace_slug,namespace,password_hash,credential_version,created_at) SELECT printf('%032x',i),?||printf('%d',i)||'@example.test','member',?,printf('%032x',i),'m_'||printf('%032x',i),'synthetic-hash','synthetic-version',i FROM n`).bind(start, start + count - 1, prefix, status).run();
+    await seed(501, 1, 'approved', 'approved-');
+    const initial = await owner('/api/members/requests');
+    assert.equal(initial.body.requests.length, 500);
+    assert.equal(initial.body.requests[0].email, 'approved-501@example.test');
+    assert.equal(initial.body.requests.at(-1).email, 'approved-2@example.test');
+    assert.deepEqual(Object.keys(initial.body), ['requests']);
+    const search = address => owner('/api/members/requests?email=' + encodeURIComponent(address));
+    const oldest = await search('  APPROVED-1@Example.Test ');
+    assert.equal(oldest.status, 200); assert.equal(oldest.body.requests.length, 1);
+    assert.equal(oldest.body.requests[0].email, 'approved-1@example.test');
+    assert.deepEqual(Object.keys(oldest.body.requests[0]).sort(), ['createdAt', 'email', 'id', 'reviewedAt', 'status']);
+    await seed(500, 1001, 'pending', 'pending-');
+    const bounded = await owner('/api/members/requests');
+    assert.equal(bounded.body.requests.length, 500); assert.ok(bounded.body.requests.every(row => row.status === 'pending'));
+    assert.equal(bounded.body.requests[0].email, 'pending-1500@example.test'); assert.equal(bounded.body.requests.at(-1).email, 'pending-1001@example.test');
+    assert.equal((await search('approved-1@example.test')).body.requests[0].status, 'approved');
+    assert.deepEqual((await search('approved-1')).body, { error: '이메일을 확인해 주세요.', code: 'invalid_request' });
+    assert.deepEqual((await search('missing@example.test')).body, { requests: [] });
+    assert.deepEqual((await search("' OR 1=1 --@example.test")).body, { error: '이메일을 확인해 주세요.', code: 'invalid_request' });
+    assert.deepEqual((await search("a'OR'1'='1@example.test")).body, { requests: [] });
+    assert.deepEqual((await search('owner@example.test')).body, { requests: [] });
+    assert.deepEqual((await search(SUPERADMIN_EMAIL)).body, { requests: [] });
+    const unchanged = await local.db.prepare("SELECT * FROM members WHERE id NOT IN (?,?) ORDER BY id").bind((1).toString(16).padStart(32, '0'), (1001).toString(16).padStart(32, '0')).all();
+    const approvedId = oldest.body.requests[0].id;
+    assert.equal((await owner(`/api/members/requests/${approvedId}/reject`, 'POST', { expectedStatus: 'approved' })).status, 200);
+    assert.equal((await search('approved-1@example.test')).body.requests[0].status, 'rejected');
+    assert.equal((await owner(`/api/members/requests/${approvedId}/approve`, 'POST', { expectedStatus: 'rejected' })).status, 200);
+    assert.equal((await search('approved-1@example.test')).body.requests[0].status, 'approved');
+    const pendingId = (await search('pending-1001@example.test')).body.requests[0].id;
+    assert.equal((await owner(`/api/members/requests/${pendingId}/approve`, 'POST', {})).status, 200);
+    assert.equal((await search('pending-1001@example.test')).body.requests[0].status, 'approved');
+    assert.deepEqual((await local.db.prepare("SELECT * FROM members WHERE id NOT IN (?,?) ORDER BY id").bind(approvedId, pendingId).all()).results, unchanged.results);
+    const guest = memberClient(local.mf, '192.0.2.61');
+    assert.equal((await guest('/api/members/requests?email=approved-1%40example.test')).status, 401);
+    await signup(guest, 'ordinary@example.test');
+    assert.equal((await guest('/api/members/requests?email=approved-1%40example.test')).status, 403);
+    assert.equal((await guest(`/api/members/requests/${approvedId}/reject`, 'POST', { expectedStatus: 'approved' })).status, 403);
+    assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results, []);
+  } finally { await local.mf.dispose(); }
+});
+
 test('configured owner requires the existing password; signup remains pending and queues a durable notice',async()=>{
   const local=await createApp({bindings:{SUPERADMIN_EMAIL}});
   try {

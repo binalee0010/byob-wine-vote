@@ -54,8 +54,9 @@ export function viewChangeReason(activity: Activity | undefined, view: EventView
     return null;
 }
 export function isCurrentView(activity: Activity | undefined, view: EventView) { return viewChangeReason(activity, view) === null; }
-function ballotDraftKey(activity: Pick<Activity, 'id' | 'revision'>, participantId: string) {
-    return 'byob-vote-draft:' + JSON.stringify([apiPath('/activities/' + activity.id), activity.revision, participantId]);
+function ballotDraftKey(activity: Pick<Activity, 'id' | 'revision'>, participantId: string, draftSessionKey?: string) {
+    const identity = /^[a-f0-9]{64}$/.test(draftSessionKey ?? '') ? 'session:' + draftSessionKey : participantId;
+    return 'byob-vote-draft:' + JSON.stringify([apiPath('/activities/' + activity.id), activity.revision, identity]);
 }
 function clearBallotDraft(key: string) {
     try { sessionStorage.removeItem(key); } catch { /* Voting remains available when browser storage is blocked. */ }
@@ -112,7 +113,7 @@ function ParticipantApp() {
     useEffect(() => { if (missing) return; const stop = pollWhileVisible(refresh); return () => { stop(); ++pollEpoch.current; }; }, [refresh, missing]);
     const rankedActivity = data?.activities.find(activity => activity.id === 'byob');
     const previousDraft = useRef<string | null>(null);
-    const draftKey = rankedActivity && data?.participant ? ballotDraftKey(rankedActivity, data.participant.id) : null;
+    const draftKey = rankedActivity && data?.participant ? ballotDraftKey(rankedActivity, data.participant.id, data.participant.draftSessionKey) : null;
     const submitting = !!(draftKey && pendingSubmissions[draftKey]);
     useEffect(() => {
         if (previousDraft.current && previousDraft.current !== draftKey)
@@ -140,26 +141,22 @@ function ParticipantApp() {
             setNotice(participantChangedMessage);
         void refresh().catch(() => { });
     }, [refresh]);
+    function endRenameSession() {
+        setChangingName(null); setName(''); setError('');
+        setData(current => current && ({ ...current, participant: null }));
+        setNotice('참여 세션이 종료되었습니다. 이름을 확인한 뒤 다시 참여해 주세요.');
+    }
     async function verify(event: React.FormEvent) {
         event.preventDefault();
+        const opened = changingName, renaming = !!opened;
+        if (renaming && !data?.participant) { endRenameSession(); return; }
         setBusy(true);
         setError('');
-        // Renaming keeps the same participant, so the ballot, its draft and the submitted vote stay as they are.
-        const opened = data?.participant ? changingName : null, renaming = !!opened;
         try {
             ++pollEpoch.current;
             renamePending.current = renaming;
             // The server renames only the participant the form was opened for.
-            const entered = await api<{ participant?: Participant }>('/session', opened ? 'PATCH' : 'POST', opened ? { name, expectedParticipantId: opened } : { name });
-            // A name only an earlier round left behind continues as that participant, with a new id. The server moves the submitted
-            // vote; the unsent selection is keyed by id in this tab, so it moves here before the ballot reloads under the new id.
-            // shortcut: with browser storage blocked there is no draft to move and the unsent selection resets, lift it into state if that matters.
-            // Only the selection of the participant the form was opened for moves; one a reload put on screen meanwhile stays where it is.
-            const nextId = renaming && data?.participant?.id === opened ? entered.participant?.id : undefined;
-            if (draftKey && rankedActivity && nextId && ballotDraftKey(rankedActivity, nextId) !== draftKey) try {
-                const draft = sessionStorage.getItem(draftKey);
-                if (draft !== null) sessionStorage.setItem(ballotDraftKey(rankedActivity, nextId), draft);
-            } catch { /* Voting remains available when browser storage is blocked. */ }
+            await api('/session', opened ? 'PATCH' : 'POST', opened ? { name, expectedParticipantId: opened } : { name });
             renamePending.current = false;
             await refresh();
             setChangingName(null);
@@ -171,6 +168,7 @@ function ParticipantApp() {
             renamePending.current = false;
             // The form was showing someone this browser no longer is, so it closes and the name bar shows the current participant.
             if (isParticipantChanged(e)) { setChangingName(null); setName(''); setNotice(participantChangedMessage); void refresh().catch(() => { }); }
+            else if (renaming && e instanceof ApiError && e.status === 401) { endRenameSession(); void refresh().catch(() => { }); }
             else setError((e as Error).message);
         }
         finally {
@@ -181,6 +179,7 @@ function ParticipantApp() {
         ++pollEpoch.current;
         await api('/session', 'DELETE');
         if (draftKey) clearBallotDraft(draftKey);
+        if (rankedActivity && data?.participant) clearBallotDraft(ballotDraftKey(rankedActivity, data.participant.id));
         setData(old => old && ({ ...old, participant: null }));
         setNotice('');
         await refresh();
@@ -198,7 +197,7 @@ function ParticipantApp() {
     <Notice error>{connectionError}</Notice><button type="button" onClick={() => { setConnectionError(''); void refresh().catch(() => { }); }}>다시 불러오기</button>
   </> : <p className="loading" role="status">투표를 불러오고 있어요…</p>}</main></div>;
     const participantResults = rankedActivity?.status === 'closed' && rankedActivity.resultVisibility === 'participants';
-    const renaming = !!changingName && !!data.participant;
+    const renaming = !!changingName;
     const identity = !data.participant || changingName
         ? <section className="panel identity"><form onSubmit={verify}>
       <label htmlFor="participant-name">{renaming ? '새 이름' : participantResults ? '이 투표에 참여했던 이름' : '참여할 이름'}</label>
@@ -217,7 +216,7 @@ function ParticipantApp() {
     <main id="main-content">
       <Notice error>{connectionError}</Notice><Notice error>{error}</Notice><Notice>{notice}</Notice>
       {(!rankedActivity?.published || participantResults || data.participant) && identity}
-      {rankedActivity && !(rankedActivity.published && connectionError) && <RankedVote key={rankedActivity.revision + ':' + rankedActivity.published + ':' + (rankedActivity.published ? rankedActivity.resultVisibility : '') + ':' + (data.participant?.id ?? '')} activity={rankedActivity} participant={data.participant} refresh={refresh} onRevisionChanged={refreshRankedView} submitting={submitting} onSubmissionStart={beginSubmission}/>}
+      {rankedActivity && !(rankedActivity.published && connectionError) && <RankedVote key={rankedActivity.revision + ':' + rankedActivity.published + ':' + (rankedActivity.published ? rankedActivity.resultVisibility : '') + ':' + (data.participant?.id ?? '') + ':' + (data.participant?.draftSessionKey ?? '')} activity={rankedActivity} participant={data.participant} refresh={refresh} onRevisionChanged={refreshRankedView} submitting={submitting} onSubmissionStart={beginSubmission}/>}
     </main>
   </div>;
 }
@@ -270,7 +269,7 @@ function AnswerForm({ activity, view, participant, onSaved, onRevisionChanged, s
     const [pendingConfirmation, setPendingConfirmation] = useState<Participant | null>(null);
     const currentParticipant = useRef(participant);
     currentParticipant.current = participant;
-    const draftKey = ballotDraftKey(view, participant.id);
+    const draftKey = ballotDraftKey(view, participant.id, participant.draftSessionKey);
     const waitsForSubmission = useRef(submitting);
     const canLoad = !waitsForSubmission.current || !submitting;
     const loadEpoch = useRef(0);
@@ -293,15 +292,22 @@ function AnswerForm({ activity, view, participant, onSaved, onRevisionChanged, s
             const initial = method === 'full' ? candidates.map(candidate => candidate.id) : [];
             let restored: string[] | undefined;
             try {
-                const draft = JSON.parse(sessionStorage.getItem(draftKey) ?? 'null');
+                const legacyKey = ballotDraftKey(view, participant.id);
+                const current = sessionStorage.getItem(draftKey);
+                const sourceKey = current !== null ? draftKey : legacyKey;
+                const serialized = current ?? sessionStorage.getItem(legacyKey);
+                const draft = JSON.parse(serialized ?? 'null');
                 if (draft && draft.method === method && draft.count === count && JSON.stringify(draft.submittedRanking) === JSON.stringify(saved ?? null)
                     && Array.isArray(draft.ranking) && draft.ranking.length <= count
                     && draft.ranking.every((id: unknown) => typeof id === 'string' && ((id === '' && method === 'custom') || candidates.some(candidate => candidate.id === id)))
                     && new Set(draft.ranking.filter(Boolean)).size === draft.ranking.filter(Boolean).length
                     && (method !== 'full' || isCompleteRanking(draft.ranking, candidates, count)))
+                {
                     restored = draft.ranking;
+                    if (sourceKey !== draftKey && serialized !== null) { sessionStorage.setItem(draftKey, serialized); clearBallotDraft(sourceKey); }
+                }
                 else if (draft)
-                    clearBallotDraft(draftKey);
+                    clearBallotDraft(sourceKey);
             } catch { clearBallotDraft(draftKey); }
             currentRanking.current = restored ?? (saved && isCompleteRanking(saved, candidates, count) ? saved : initial);
             setRanking(currentRanking.current);

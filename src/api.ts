@@ -10,7 +10,7 @@ export type AdminSettingsPatch = {
   event?: Partial<AdminEventInfo>;
   activities?: (Pick<Activity, 'id' | 'revision'> & { title?: string; votingMethod?: VotingMethod; candidateOrder?: CandidateOrder; rankPoints?: number[]; resultVisibility?: ResultVisibility })[];
 };
-export type Participant = { id: string; name: string; submitted?: Record<Id, boolean> };
+export type Participant = { id: string; name: string; submitted?: Record<Id, boolean>; draftSessionKey?: string };
 export type Bootstrap = { mode?: 'ranked-byob'; event: EventInfo; activities: Activity[]; participant: Participant | null; admin: boolean };
 export type Candidate = { id: string; number: number; name: string; description?: string; photoUrl: string | null };
 export type ByobResult = Candidate & { candidateId: string; rank: number } & ({ votes: number } | { points: number });

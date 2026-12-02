@@ -227,7 +227,10 @@ export async function handleMemberRequest(request:Request,env:Env,ctx?:Execution
     if(path==='/api/members/password' && method==='POST')return await changePassword(request,env,member);
     if(member.role!=='owner' || member.status!=='approved')fail(403,'가입 승인에는 관리자 권한이 필요합니다.','forbidden');
     if(path==='/api/members/requests' && method==='GET') {
-      const result=await env.DB.prepare("SELECT id,email,status,created_at,reviewed_at FROM members WHERE role='member' ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,created_at DESC LIMIT 500").all<Pick<MemberRow,'id'|'email'|'status'|'created_at'|'reviewed_at'>>();
+      const query=new URL(request.url).searchParams.get('email');
+      const address=query===null?null:email(query);
+      const statement=env.DB.prepare("SELECT id,email,status,created_at,reviewed_at FROM members WHERE role='member'"+(address===null?'':' AND email=?')+" ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,created_at DESC LIMIT 500");
+      const result=await (address===null?statement:statement.bind(address)).all<Pick<MemberRow,'id'|'email'|'status'|'created_at'|'reviewed_at'>>();
       return json({requests:result.results.map(row=>({id:row.id,email:row.email,status:row.status,createdAt:new Date(row.created_at).toISOString(),reviewedAt:row.reviewed_at===null?null:new Date(row.reviewed_at).toISOString()}))});
     }
     const match=/^\/api\/members\/requests\/([^/]+)\/(approve|reject)$/.exec(path);
