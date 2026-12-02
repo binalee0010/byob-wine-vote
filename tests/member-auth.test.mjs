@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { client, createApp, TEST_PASSWORD } from './harness.mjs';
+import { hashPassword } from '../scripts/password.mjs';
 
-const SUPERADMIN_EMAIL='superadmin@example.test', MEMBER_PASSWORD='8';
+const SUPERADMIN_EMAIL='superadmin@example.test', MEMBER_PASSWORD='Member-8';
 function memberClient(mf,ip) {
   const request=client(mf);let csrf;
   return async (path,method='GET',data,options={})=>{
@@ -133,4 +134,93 @@ test('both additive membership migrations preserve legacy rows and enforce owner
     assert.throws(()=>db.exec("INSERT INTO members(id,email,role,status,workspace_slug,created_at) VALUES('pretend','evil@example.test','owner','approved','owner',0)"),/CHECK/);
     assert.throws(()=>db.exec("INSERT INTO member_sessions(token_hash,member_id,credential_version,csrf_token,expires_at) VALUES('fake','owner','fake','fake',1)"),/member_credential_changed/);
   } finally {db.close();}
+});
+
+test('the owner suspends and restores members without breaking their polls, ballots or share links',async()=>{
+  const local=await createApp({bindings:{SUPERADMIN_EMAIL}});
+  try {
+    const owner=memberClient(local.mf,'192.0.2.30'),member=memberClient(local.mf,'192.0.2.31'),denied=memberClient(local.mf,'192.0.2.32');
+    const guest=client(local.mf),late=client(local.mf);
+    await ownerLogin(owner);
+    const id=(await signup(member,'host@example.test')).body.member.id,deniedId=(await signup(denied,'denied@example.test')).body.member.id;
+    const decide=(target,action,expectedStatus,api=owner)=>api(`/api/members/requests/${target}/${action}`,'POST',expectedStatus===undefined?{}:{expectedStatus});
+    const statuses=async()=>Object.fromEntries((await owner('/api/members/requests')).body.requests.map(row=>[row.id,row.status]));
+    assert.equal((await decide(id,'approve')).status,200);assert.equal((await decide(deniedId,'reject')).status,200);
+    assert.equal((await member('/api/members/session')).body.member.status,'approved');
+    const poll=(await member('/api/members/polls','POST',{title:'Kept poll',requestId:'kept-poll-request'})).body.poll,base=`/v/${poll.slug}/api`;
+    const wine=(await member(base+'/admin/candidates','POST',{name:'Kept wine',requestId:'kept-wine-request',revision:0})).body.candidate;
+    assert.equal((await member(base+'/admin/activities/byob/state','POST',{action:'open',revision:0})).status,200);
+    const share=new URL((await member(base+'/admin/state')).body.participantUrl).pathname+'/api';
+    const defaultShare=new URL((await member('/api/admin/state')).body.participantUrl).pathname+'/api';
+    assert.equal((await guest(share+'/session','POST',{name:'Guest'})).status,200);
+    // A bare decision still only settles pending sign-ups; other moves must name the status the owner saw.
+    assert.equal((await decide(id,'reject')).body.code,'request_changed');
+    assert.equal((await decide(id,'approve','rejected')).body.code,'request_changed');
+    for(const [action,expectedStatus] of [['reject','rejected'],['approve','approved'],['reject','suspended'],['reject',1]])assert.equal((await decide(id,action,expectedStatus)).status,400);
+    assert.equal((await decide('owner','reject','approved')).status,404);
+    assert.equal((await decide(deniedId,'approve','rejected',member)).status,403);
+    assert.deepEqual(await statuses(),{[id]:'approved',[deniedId]:'rejected'});
+    assert.equal((await member('/api/members/session')).body.member.status,'approved');
+    assert.equal((await decide(id,'reject','approved')).status,200);
+    assert.equal((await local.db.prepare('SELECT count(*) AS n FROM member_sessions WHERE member_id=?').bind(id).first()).n,0);
+    assert.equal((await member('/api/members/session')).body.authenticated,false);
+    assert.equal((await member(base+'/admin/state')).status,401);
+    assert.equal((await member('/api/members/login','POST',{email:'host@example.test',password:MEMBER_PASSWORD})).body.member.status,'rejected');
+    assert.equal((await member(base+'/admin/state')).status,401);
+    assert.equal((await member('/api/members/polls','POST',{title:'Blocked',requestId:'blocked-poll-request'})).status,403);
+    assert.equal((await owner(base+'/admin/state')).status,403);
+    // Guests keep using the suspended host's poll through every address they were given.
+    assert.equal((await guest(share+'/bootstrap')).body.participant.name,'Guest');
+    assert.equal((await guest(share+'/activities/byob/answer','PUT',{ranking:[wine.id],revision:0})).status,200);
+    assert.equal((await late(base+'/session','POST',{name:'Late guest'})).status,200);
+    assert.equal((await late(defaultShare+'/bootstrap')).status,200);
+    assert.equal((await late(`/v/${id}/api/bootstrap`)).status,200);
+    // A sign-up that was never approved has no workspace to open.
+    assert.equal((await late(`/v/${deniedId}/api/bootstrap`)).status,404);
+    assert.equal(await local.db.prepare('SELECT name FROM sqlite_master WHERE name=?').bind(`m_${deniedId}_event`).first(),null);
+    assert.equal((await decide(id,'approve','rejected')).status,200);
+    assert.equal((await member('/api/members/session')).body.member.status,'approved');
+    const restored=(await member(base+'/admin/state')).body;
+    assert.equal(restored.submittedCount,1);assert.deepEqual(restored.participants.map(person=>person.name),['Guest','Late guest']);
+    assert.equal((await decide(deniedId,'approve','rejected')).status,200);
+    assert.equal((await denied('/api/members/login','POST',{email:'denied@example.test',password:MEMBER_PASSWORD})).body.member.status,'approved');
+    assert.equal((await denied('/api/admin/state')).status,200);
+    assert.deepEqual(await statuses(),{[id]:'approved',[deniedId]:'approved'});
+    assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results,[]);
+  } finally {await local.mf.dispose();}
+});
+
+test('wrong passwords from one network cannot lock a member out, while guesses spread across networks are capped',async()=>{
+  const local=await createApp({bindings:{SUPERADMIN_EMAIL}});
+  try {
+    const victim=memberClient(local.mf,'192.0.2.40'),attacker=memberClient(local.mf,'192.0.2.41');
+    await signup(victim,'victim@example.test');
+    const wrong=(api,email)=>api('/api/members/login','POST',{email,password:'Incorrect-password!'});
+    for(let i=0;i<8;i++)assert.equal((await wrong(attacker,'victim@example.test')).status,401);
+    for(let i=0;i<3;i++)assert.equal((await wrong(attacker,' VICTIM@example.test ')).status,429);
+    assert.equal((await victim('/api/members/login','POST',{email:'victim@example.test',password:MEMBER_PASSWORD})).status,200);
+    for(let network=0;network<5;network++){
+      const api=memberClient(local.mf,`198.51.100.${network}`);
+      for(let i=0;i<8;i++)assert.equal((await wrong(api,'spread@example.test')).status,401,`network ${network} attempt ${i}`);
+    }
+    assert.equal((await wrong(memberClient(local.mf,'198.51.100.9'),'spread@example.test')).status,429);
+    assert.equal((await wrong(memberClient(local.mf,'198.51.100.9'),'unrelated@example.test')).status,401);
+  } finally {await local.mf.dispose();}
+});
+
+test('new passwords need eight characters at sign-up while an older short password still signs in',async()=>{
+  const local=await createApp({bindings:{SUPERADMIN_EMAIL}});
+  try {
+    const api=memberClient(local.mf,'192.0.2.45');
+    for(const password of ['1234567','seven77']){
+      const short=await api('/api/members/signup','POST',{email:'short@example.test',password});
+      assert.equal(short.status,400);assert.deepEqual(short.body,{error:'비밀번호는 8자 이상으로 입력해 주세요.',code:'password_too_short'});
+    }
+    assert.equal((await local.db.prepare('SELECT count(*) AS n FROM members').first()).n,0);
+    const signed=await signup(api,'short@example.test','12345678');
+    // An account from before this rule keeps its one-character password.
+    await local.db.prepare('UPDATE members SET password_hash=? WHERE id=?').bind(await hashPassword('8'),signed.body.member.id).run();
+    assert.equal((await api('/api/members/login','POST',{email:'short@example.test',password:'12345678'})).status,401);
+    assert.equal((await api('/api/members/login','POST',{email:'short@example.test',password:'8'})).status,200);
+  } finally {await local.mf.dispose();}
 });

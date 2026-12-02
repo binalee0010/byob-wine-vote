@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {client,createApp,photo,PNG,TEST_PASSWORD} from './harness.mjs';
 
-const bindings={SUPERADMIN_EMAIL:'owner@example.test'},password='8';
+const bindings={SUPERADMIN_EMAIL:'owner@example.test'},password='Member-8';
 function memberClient(mf){const api=client(mf);let csrf='';return async(path,method='GET',data,options={})=>{const response=await api(path,method,data,{...options,headers:{'x-member-csrf':csrf,...options.headers}});if(response.body?.csrfToken)csrf=response.body.csrfToken;return response;};}
 async function login(owner){const response=await owner('/api/members/login','POST',{email:bindings.SUPERADMIN_EMAIL,password:TEST_PASSWORD});assert.equal(response.status,200,JSON.stringify(response.body));return response;}
 async function approve(owner,api,email){const response=await api('/api/members/signup','POST',{email,password});assert.equal(response.status,201);assert.equal((await owner(`/api/members/requests/${response.body.member.id}/approve`,'POST',{})).status,200);await api('/api/members/session');return response.body.member;}

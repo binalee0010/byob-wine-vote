@@ -143,3 +143,42 @@ test('audience migrations retain proven non-voters and exclude old roster rows',
     } finally { db.close(); }
   }
 });
+
+for (const legacy of [false, true]) test(`resetting wine registration keeps the chosen result audience and names the missing wines on start (${legacy ? 'legacy' : 'fresh'})`, async () => {
+  const local = await createApp({ legacy });
+  try {
+    const admin = client(local.mf), guest = client(local.mf);
+    assert.equal((await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD })).status, 200);
+    const addWine = revision => admin('/api/admin/candidates', 'POST', { name: 'Draft wine', requestId: `draft-wine-${revision}`, revision });
+    const resetWines = revision => admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision });
+    const stored = () => local.db.prepare("SELECT result_visibility,publish_on_close,published,results_locked,status FROM activities WHERE id='byob'").first();
+    for (const [revision, visibility] of [[0, 'participants'], [1, 'public'], [2, 'private']]) {
+      assert.equal((await addWine(revision)).status, 200);
+      assert.equal((await scope(admin, visibility, revision)).status, 200);
+      const before = (await state(admin)).activities[0], row = await stored();
+      assert.equal(before.resultVisibility, visibility); assert.equal(row.publish_on_close, Number(visibility !== 'private'));
+      const reset = await resetWines(revision);
+      assert.equal(reset.status, 200, JSON.stringify(reset.body)); assert.equal(reset.body.deleted, 1); assert.equal(reset.body.revision, revision + 1);
+      const after = await state(admin);
+      assert.deepEqual(after.activities[0], { ...before, revision: revision + 1 }); assert.deepEqual(after.candidates, []);
+      assert.deepEqual(await stored(), row);
+      assert.equal((await resetWines(revision)).body.code, 'revision_changed');
+      assert.deepEqual(await stored(), row);
+    }
+    assert.equal((await scope(admin, 'participants', 3)).status, 200);
+    const empty = await change(admin, 'open', 3);
+    assert.equal(empty.status, 409); assert.deepEqual(empty.body, { error: '등록된 와인이 없습니다. 와인을 먼저 등록해 주세요.', code: 'no_candidates' });
+    assert.equal((await resetWines(3)).status, 200);
+    // The kept audience still applies at close, and a record reset still returns to host-only.
+    assert.equal((await addWine(4)).status, 200);
+    assert.equal((await guest('/api/session', 'POST', { name: 'Entrant' })).status, 200);
+    assert.equal((await change(admin, 'open', 4)).status, 200);
+    assert.equal((await change(admin, 'open', 4)).body.code, 'state_conflict');
+    assert.equal((await change(admin, 'close', 4)).status, 200);
+    assert.deepEqual({ ...(await stored()) }, { result_visibility: 'participants', publish_on_close: 1, published: 1, results_locked: 1, status: 'closed' });
+    assert.equal((await guest('/api/results/byob')).status, 200);
+    assert.equal((await client(local.mf)('/api/results/byob')).body.code, 'participant_required');
+    assert.equal((await admin('/api/admin/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: 4 })).status, 200);
+    assert.equal((await state(admin)).activities[0].resultVisibility, 'private');
+  } finally { await local.mf.dispose(); }
+});

@@ -118,3 +118,48 @@ test('additive migration identifies surviving legacy join evidence without rewri
     assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results,[]);
   }finally{await local.mf.dispose();}
 });
+
+for(const legacy of [false,true])test(`a participant renames in place and keeps the same ballot, session and roster entry (${legacy?'legacy':'fresh'})`,async()=>{
+  const local=await createApp({legacy});
+  try{
+    const admin=client(local.mf),person=client(local.mf),other=client(local.mf),anon=client(local.mf);
+    await login(admin);const wine=await addWine(admin);
+    const joined=await person('/api/session','POST',{name:'Old name'});assert.equal(joined.status,200);const id=joined.body.participant.id;
+    assert.equal((await other('/api/session','POST',{name:'Taken name'})).status,200);
+    assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'open',revision:0})).status,200);
+    assert.equal((await person('/api/activities/byob/answer','PUT',{ranking:[wine],revision:0})).status,200);
+    const tables=['participants','sessions','participant_entries','participant_round_entries','answers'];
+    const dump=async()=>Object.fromEntries(await Promise.all(tables.map(async table=>[table,(await local.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results])));
+    const before=await state(admin),stored=await dump();
+    const unauthenticated=await anon('/api/session','PATCH',{name:'No session'});assert.equal(unauthenticated.status,401);assert.equal(unauthenticated.body.code,'unauthorized');
+    assert.equal((await person('/api/session','PATCH',{name:'Cross site'},{headers:{Origin:'https://evil.test'}})).status,403);
+    for(const name of ['','   ','x'.repeat(81),5,undefined])assert.equal((await person('/api/session','PATCH',{name})).status,400);
+    const taken=await person('/api/session','PATCH',{name:'  taken   NAME '});
+    assert.equal(taken.status,409);assert.deepEqual(taken.body,{error:'이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.',code:'name_taken'});
+    assert.deepEqual(await state(admin),before);assert.deepEqual(await dump(),stored);
+    const renamed=await person('/api/session','PATCH',{name:'  New   name '});
+    assert.equal(renamed.status,200);assert.deepEqual(renamed.body,{participant:{id,name:'New name'}});assert.equal(renamed.headers.get('set-cookie'),null);
+    const after=await state(admin);
+    assert.equal(after.submittedCount,1);assert.deepEqual(after.byobResults,before.byobResults);assert.deepEqual(after.answers,before.answers);
+    assert.deepEqual(after.participants.map(row=>row.name).sort(),['New name','Taken name']);
+    assert.deepEqual(after.participants.find(row=>row.id===id),{id,name:'New name',submitted:{byob:true}});
+    assert.deepEqual(await dump(),{...stored,participants:stored.participants.map(row=>row.id===id?{...row,name:'New name',name_key:'new name'}:row)});
+    assert.deepEqual((await person('/api/bootstrap')).body.participant,{id,name:'New name',submitted:{byob:true}});
+    assert.deepEqual((await person('/api/activities/byob')).body.mine,{ranking:[wine]});
+    // The same normalized name only updates how it is written.
+    const recased=await person('/api/session','PATCH',{name:'NEW name'});assert.equal(recased.status,200);assert.deepEqual(recased.body,{participant:{id,name:'NEW name'}});
+    assert.equal((await state(admin)).participants.length,2);
+    // Another device still shares the participant by entering the current name.
+    assert.equal((await client(local.mf)('/api/session','POST',{name:'new name'})).body.participant.id,id);
+    assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0})).status,200);
+    assert.equal((await person('/api/session','PATCH',{name:'After close'})).status,200);
+    const closed=await state(admin);assert.equal(closed.submittedCount,1);assert.deepEqual(closed.byobResults,before.byobResults);
+    // After closing, only people who entered this round may act, exactly as when entering a name.
+    await local.db.prepare('DELETE FROM participant_round_entries WHERE participant_id=?').bind(id).run();
+    const outsider=await person('/api/session','PATCH',{name:'Not entered'});
+    assert.equal(outsider.status,403);assert.deepEqual(outsider.body,{error:'이 투표에 참여한 이름으로 입장해 주세요.',code:'participant_not_entered'});
+    assert.equal((await local.db.prepare('SELECT name FROM participants WHERE id=?').bind(id).first()).name,'After close');
+    assert.equal((await local.db.prepare('SELECT count(*) AS n FROM participants').first()).n,2);
+    assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results,[]);
+  }finally{await local.mf.dispose();}
+});

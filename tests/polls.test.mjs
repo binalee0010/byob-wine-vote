@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
 import { client, createApp, TEST_PASSWORD, photo, PNG } from './harness.mjs';
 
-const bindings={SUPERADMIN_EMAIL:'owner@example.test'},password='8';
+const bindings={SUPERADMIN_EMAIL:'owner@example.test'},password='Member-8';
 function memberClient(mf) {
   const api=client(mf);let csrf='';
   return async (path,method='GET',data,options={})=>{
@@ -305,4 +305,43 @@ for(const legacy of [false,true])test(`poll-list re-entry retains each poll's li
     assert.equal((await owner(`${base(poll.slug)}/admin/candidates/names`,'PUT',{revision:0,names:[{id:wine.id,name:'Blocked while open'}]})).status,409);
     assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results,[]);
   }finally{await local.mf.dispose()}
+});
+
+test('a new poll starts with its name as the vote question; retries, edits and older workspaces keep their stored question',async()=>{
+  const local=await createApp({bindings});
+  try{
+    const owner=memberClient(local.mf),member=memberClient(local.mf),anon=client(local.mf);await ownerLogin(owner);
+    const account=await approved(owner,member,'question@example.test');
+    const question=async slug=>(await state(member,slug)).activities[0].title;
+    assert.equal(await question(account.workspaceSlug),'새 투표');
+    const create={title:'Holiday tasting',requestId:'question-request'};
+    const created=await member('/api/members/polls','POST',create);assert.equal(created.status,201);const poll=created.body.poll;
+    assert.equal(await question(poll.slug),'Holiday tasting');
+    assert.equal((await anon(`${base(poll.slug)}/bootstrap`)).body.activities[0].title,'Holiday tasting');
+    const tooLong=await member(`${base(poll.slug)}/admin/settings`,'PATCH',{activities:[{id:'byob',revision:0,title:'q'.repeat(101)}]});
+    assert.equal(tooLong.status,400);assert.equal(tooLong.body.error,'투표 질문 내용을 확인해 주세요.');
+    assert.equal((await member(`${base(poll.slug)}/admin/settings`,'PATCH',{activities:[{id:'byob',revision:0,title:'Which wine won?'}]})).status,200);
+    assert.equal((await member('/api/members/polls','POST',create)).status,200);
+    assert.equal((await member('/api/members/polls')).body.polls.length,1);
+    assert.equal(await question(poll.slug),'Which wine won?');assert.equal((await state(member,poll.slug)).event.title,'Holiday tasting');
+    assert.equal(await question(account.workspaceSlug),'새 투표');
+    // A 120-character poll name is cut to the question's 100-character limit without splitting a character.
+    const title='가'.repeat(99)+'😀'+'나'.repeat(19);assert.equal(title.length,120);
+    const long=(await member('/api/members/polls','POST',{title,requestId:'long-question-request'})).body.poll;
+    assert.equal(await question(long.slug),'가'.repeat(99));assert.equal((await state(member,long.slug)).event.title,title);
+    assert.equal((await member(`${base(long.slug)}/admin/settings`,'PATCH',{activities:[{id:'byob',revision:0,title:await question(long.slug),resultVisibility:'public'}]})).status,200);
+    // A member poll keeps its result audience through a wine registration reset.
+    assert.equal((await member(`${base(long.slug)}/admin/candidates`,'POST',{name:'Draft wine',requestId:'draft-wine-request',revision:0})).status,200);
+    assert.equal((await member(`${base(long.slug)}/admin/candidates/reset`,'POST',{confirm:'reset-wines',revision:0})).body.revision,1);
+    const kept=(await state(member,long.slug)).activities[0];assert.equal(kept.resultVisibility,'public');assert.equal(kept.revision,1);
+    // In-place renaming runs against the poll's own namespaced tables.
+    const first=client(local.mf),second=client(local.mf);
+    const joined=await first(`${base(poll.slug)}/session`,'POST',{name:'First guest'});assert.equal(joined.status,200);
+    assert.equal((await second(`${base(poll.slug)}/session`,'POST',{name:'Second guest'})).status,200);
+    assert.equal((await first(`${base(long.slug)}/session`,'PATCH',{name:'Other poll'})).status,401);
+    assert.equal((await first(`${base(poll.slug)}/session`,'PATCH',{name:'second GUEST'})).body.code,'name_taken');
+    assert.deepEqual((await first(`${base(poll.slug)}/session`,'PATCH',{name:'Renamed guest'})).body,{participant:{id:joined.body.participant.id,name:'Renamed guest'}});
+    assert.deepEqual((await state(member,poll.slug)).participants.map(person=>person.name),['Renamed guest','Second guest']);
+    assert.deepEqual((await state(member,long.slug)).participants,[]);
+  }finally{await local.mf.dispose();}
 });

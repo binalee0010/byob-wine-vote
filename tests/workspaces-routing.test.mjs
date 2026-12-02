@@ -242,3 +242,36 @@ test('membership revocation between route authentication and SQL write is reject
     assert.deepEqual(await local.db.prepare(`SELECT title FROM m_${account.id}_event`).first(), before);
   } finally { await local.mf.dispose(); }
 });
+
+test('a warm isolate verifies each member poll schema once and then stops reading sqlite_master', async () => {
+  const local = await createApp({ bindings });
+  try {
+    const owner = memberClient(local.mf), member = memberClient(local.mf);
+    await loginOwner(owner); const account = await signup(member, 'warm-isolate@example.test'); await approve(owner, member, account);
+    const polls = [];
+    for (const title of ['Warm poll', 'Second warm poll']) {
+      const created = await member('/api/members/polls', 'POST', { title, requestId: `warm-request-${polls.length}` });
+      assert.equal(created.status, 201, JSON.stringify(created.body)); polls.push(created.body.poll.slug);
+    }
+    const auth = await member('/api/members/login', 'POST', { email: 'warm-isolate@example.test', password: memberPassword });
+    const cookie = auth.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
+    const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
+    const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
+    let lookups = 0;
+    const DB = { prepare(sql) { if (sql.includes('sqlite_master')) lookups++; return local.db.prepare(sql); }, batch: statements => local.db.batch(statements) };
+    const env = { ...bindings, DB, PHOTOS: await local.mf.getR2Bucket('PHOTOS') };
+    const get = async path => {
+      const response = await worker.fetch(new Request('https://vote.test' + path, { headers: { Cookie: cookie } }), env);
+      assert.equal(response.status, 200, path); await response.arrayBuffer();
+    };
+    // This imported worker is a cold isolate: the polls were created through the other one.
+    await get(`/v/${polls[0]}/api/bootstrap`);
+    const cold = lookups; assert(cold > 0, 'the first request verifies the schema');
+    for (const path of ['/bootstrap', '/admin/state', '/bootstrap']) await get(`/v/${polls[0]}/api${path}`);
+    assert.equal(lookups, cold);
+    await get(`/v/${polls[1]}/api/admin/state`);
+    assert.equal(lookups, cold * 2, 'another poll is verified on its own first request');
+    await get(`/v/${polls[1]}/api/bootstrap`);
+    assert.equal(lookups, cold * 2);
+  } finally { await local.mf.dispose(); }
+});

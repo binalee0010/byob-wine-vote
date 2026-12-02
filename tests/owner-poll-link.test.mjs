@@ -99,7 +99,7 @@ test('opaque owner address is stable for sessions, poll lists, photos, ballots a
     assert.equal((await person(shortBase+'/bootstrap')).body.participant.submitted.byob,true);
     assert.equal((await anon(shortBase+'/results/byob')).status,200);assert.equal((await anon(shortBase+'/photos/'+wine.id)).status,200);
     assert.equal((await owner('/api/admin/state')).body.participantUrl,adminState.participantUrl);
-    await other('/api/members/signup','POST',{email:'other@example.test',password:'8'});
+    await other('/api/members/signup','POST',{email:'other@example.test',password:'Member-8'});
     const otherId=(await other('/api/members/session')).body.member.id;await owner(`/api/members/requests/${otherId}/approve`,'POST',{});await other('/api/members/session');
     assert.equal((await other(base+'/admin/state')).status,403);assert.equal((await anon(base+'/admin/state')).status,401);
     assert.equal((await other(shortBase+'/admin/state')).status,403);assert.equal((await anon(shortBase+'/admin/state')).status,401);
@@ -131,5 +131,36 @@ test('short opaque HTML routes work and old admin bookmarks return only to the a
     for(const path of [`/v/${slug}`,`/v/${slug}/`,`/admin/p/${slug}`,shortPath,shortPath+'/']){const response=await worker.fetch(new Request('https://vote.test'+path),env);assert.equal(response.status,200,path);assert.match(await response.text(),/<title>Vote/);}
     for(const path of ['/admin/p/owner','/admin/p/owner/']){const response=await worker.fetch(new Request('https://vote.test'+path),env);assert.equal(response.status,302);assert.equal(response.headers.get('location'),'https://vote.test/admin');assert(!(await response.text()).includes(slug));}
     for(const path of ['/v/owner','/v/owner/api/bootstrap'])assert.equal((await worker.fetch(new Request('https://vote.test'+path),env)).status,404);
+  }finally{await local.mf.dispose();}
+});
+
+test('missing and deleted poll addresses open the app shell with 404 while API calls keep the JSON error',async()=>{
+  const local=await createApp({bindings});
+  try{
+    const worker=await workerModule(),owner=memberClient(local.mf);await login(owner);
+    const poll=(await owner('/api/members/polls','POST',{title:'Soon deleted',requestId:'soon-deleted-poll'})).body.poll;
+    const alias=new URL((await owner(`/v/${poll.slug}/api/admin/state`)).body.participantUrl).pathname;
+    const shell={fetch:async()=>new Response('<!doctype html><title>Vote</title>',{headers:{'Content-Type':'text/html',ETag:'shell'}})};
+    const env={...bindings,DB:local.db,PHOTOS:await local.mf.getR2Bucket('PHOTOS'),ASSETS:shell};
+    const open=(path,init,assets=shell)=>worker.fetch(new Request('https://vote.test'+path,init),{...env,ASSETS:assets});
+    const live=await open(alias);assert.equal(live.status,200);assert.match(await live.text(),/<title>Vote/);
+    assert.equal((await owner('/api/members/polls/'+poll.slug,'DELETE',{confirm:'delete-poll'})).status,200);
+    const missing={error:'투표 주소가 없습니다.',code:'not_found'};
+    for(const path of [alias,alias+'/',`/v/${poll.slug}`,'/v/'+'a'.repeat(32),'/v/2345abcd','/v/owner','/v/Not-A-Poll','/v/2345abcd/extra']){
+      const response=await open(path);assert.equal(response.status,404,path);
+      assert.match(response.headers.get('Content-Type'),/^text\/html/,path);assert.match(await response.text(),/<title>Vote/,path);
+      for(const header of ['Content-Security-Policy','X-Frame-Options','X-Content-Type-Options','Referrer-Policy','Permissions-Policy','Strict-Transport-Security','Cache-Control','Pragma','ETag'])
+        assert.equal(response.headers.get(header),live.headers.get(header),`${path} ${header}`);
+      assert.equal(response.headers.get('Cache-Control'),'no-store');
+    }
+    assert.equal((await open(alias,{method:'HEAD'})).status,404);
+    for(const path of [alias+'/api/bootstrap',`/v/${poll.slug}/api/bootstrap`,'/v/2345abcd/api/bootstrap','/v/Not-A-Poll/api/bootstrap','/v/2345abcd/api']){
+      const response=await open(path);assert.equal(response.status,404,path);assert.deepEqual(await response.json(),missing,path);
+    }
+    const posted=await open(alias,{method:'POST',headers:{Origin:'https://vote.test'}});assert.equal(posted.status,404);assert.deepEqual(await posted.json(),missing);
+    // Without a usable shell the previous JSON answer remains.
+    for(const assets of [{fetch:async()=>new Response('missing',{status:404,headers:{'Content-Type':'text/html'}})},{fetch:async()=>{throw new Error('assets unavailable');}},null]){
+      const response=await open('/v/2345abcd',undefined,assets);assert.equal(response.status,404);assert.deepEqual(await response.json(),missing);
+    }
   }finally{await local.mf.dispose();}
 });

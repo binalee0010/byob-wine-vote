@@ -210,7 +210,11 @@ test('old namespaces upgrade concurrently without rewriting data or adding stead
     assert.deepEqual(await dump(''), rootBefore); assert.deepEqual(await dump(other.namespace + '_'), otherBefore);
     const queriedTables = [];
     const observed = { prepare(sql) { const statement = local.db.prepare(sql); return { bind(...values) { queriedTables.push(values[0]); return statement.bind(...values); } }; }, batch() { assert.fail('ready workspace must not write'); } };
+    // The module that upgraded the namespace remembers it; a cold isolate verifies it once with reads only.
     await ensureWorkspace({ DB: observed }, workspace);
+    assert.equal(queriedTables.length, 0);
+    const cold = await import(`data:text/javascript;base64,${Buffer.from(workspaceBundle.outputFiles[0].text + '\n// cold isolate').toString('base64')}`);
+    for (let attempt = 0; attempt < 2; attempt++) await cold.ensureWorkspace({ DB: observed }, workspace);
     assert.equal(queriedTables.length, 6); assert.equal(queriedTables.filter(name => name === prefix + 'activities').length, 1);
     await assert.rejects(local.db.prepare(`UPDATE ${prefix}activities SET candidate_order='random'`).run(), /candidate_order_locked/);
     assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results, []);
