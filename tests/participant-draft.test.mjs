@@ -40,8 +40,12 @@ function environment(method = 'winner', saved = null) {
   const candidates = ['a', 'b', 'c'].map((id, index) => ({ id, name: id, number: index + 1, photoUrl: null }));
   globalThis.fetch = async (path, init) => {
     requests.push([path, init.method, init.body && JSON.parse(init.body)]);
-    if (path.endsWith('/bootstrap')) return state.bootstrapFailure ? Response.json({ error: '연결 오류' }, { status: 503 }) : Response.json({ event: { title: '모임' }, activities: [state.activity], participant: state.participant, admin: false });
+    if (path.endsWith('/bootstrap')) return state.missing ? Response.json({ error: '투표 주소가 없습니다.', code: 'not_found' }, { status: 404 }) : state.bootstrapFailure ? Response.json({ error: '연결 오류' }, { status: 503 }) : Response.json({ event: { title: '모임' }, activities: [state.activity], participant: state.participant, admin: false });
     if (path.endsWith('/session') && init.method === 'DELETE') { state.participant = null; return Response.json({ ok: true }); }
+    if (path.endsWith('/session') && init.method === 'PATCH') {
+      if (state.nameTaken) return Response.json({ error: '이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.', code: 'name_taken' }, { status: 409 });
+      state.participant = { ...state.participant, name: JSON.parse(init.body).name }; return Response.json({ participant: { id: state.participant.id, name: state.participant.name } });
+    }
     if (init.method === 'GET') return Response.json({ activity: state.activity, candidates, selectionCount: method === 'full' ? 3 : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
     if (state.saveFailure) return Response.json({ error: '실제 저장 실패' }, { status: 503 });
     state.saved = JSON.parse(init.body).ranking;
@@ -201,6 +205,40 @@ test('a delayed submission blocks identity remounts, then a newer draft survives
     assert.equal(nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경').props.disabled, false);
     named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
     app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']); assert.deepEqual(env.state.saved, ['b']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('renaming sends PATCH and keeps the same ballot, unsaved choice and draft; a taken name shows the server message', async () => {
+  const env = environment(); let app;
+  const find = label => nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === label);
+  const rename = async name => {
+    nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.onChange({ target: { value: name } });
+    await nodes(app.render().appTree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }); return JSON.stringify(app.render().appTree);
+  };
+  try {
+    app = await open(); choose(app, 'winner'); const key = app.render().key, drafts = JSON.stringify([...env.storage]);
+    find('이름 변경').props.onClick(); let text = JSON.stringify(app.render().appTree);
+    assert.ok(text.includes('제출한 표와 선택은 새 이름으로 그대로 옮겨집니다.')); assert.ok(!text.includes('동명이인'));
+    assert.equal(app.render().key, key, 'the ballot stays mounted while the name form is open'); assert.deepEqual(ranking(app, 'winner'), ['b']);
+    env.state.nameTaken = true; text = await rename('쓰는 이름');
+    assert.ok(text.includes('이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.')); assert.ok(find('취소'), 'the form stays open after a refused name');
+    env.state.nameTaken = false; text = await rename('새 이름');
+    assert.deepEqual(env.requests.filter(([path]) => path.endsWith('/session')), [['/v/poll/api/session', 'PATCH', { name: '쓰는 이름' }], ['/v/poll/api/session', 'PATCH', { name: '새 이름' }]], 'renaming never enters again with POST');
+    assert.ok(text.includes('이름을 변경했습니다.')); assert.ok(find('이름 변경')); assert.equal(env.state.participant.id, 'joined');
+    assert.ok(nodes(app.render().appTree).some(node => node.type === 'strong' && node.props.children === '새 이름'));
+    assert.equal(app.render().key, key); assert.deepEqual(ranking(app, 'winner'), ['b']); assert.equal(JSON.stringify([...env.storage]), drafts);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('an address with no vote explains it once and stops polling and retrying', async () => {
+  const env = environment(); env.state.missing = true; let app;
+  try {
+    app = await open(); const text = JSON.stringify(app.render().appTree);
+    assert.ok(text.includes('투표 주소가 없습니다')); assert.ok(text.includes('호스트에게 투표 주소를 다시 확인해 주세요.'));
+    assert.equal(nodes(app.render().appTree).filter(node => node.type === 'button').length, 0, 'there is nothing to retry');
+    await assert.rejects(env.poll(), /an active poll is scheduled/); await settle(); app.render();
+    assert.equal(env.requests.length, 1);
   } finally { app?.close(); env.restore(); }
 });
 

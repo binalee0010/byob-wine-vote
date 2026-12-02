@@ -311,9 +311,11 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
       }}/>
     </section>}</div></div>;
 }
-export function PasswordChange({ busy, onChangePassword }: {
+// Member accounts need 8 characters; the single-install admin password has no length rule on the server.
+export function PasswordChange({ busy, onChangePassword, minLength }: {
     busy: boolean;
     onChangePassword: ChangePassword;
+    minLength?: number;
 }) {
     const [current, setCurrent] = useState('');
     const [next, setNext] = useState('');
@@ -345,7 +347,7 @@ export function PasswordChange({ busy, onChangePassword }: {
             setPending(false);
         }
     }
-    return <details className="panel full-width password-settings"><summary>비밀번호 변경</summary><p className="muted">변경하면 내 계정의 모든 세션이 종료됩니다. 새 비밀번호로 다시 로그인해 주세요.</p><form onSubmit={submit}><fieldset className="password-fields" disabled={busy || pending}><label>현재 비밀번호<input name="currentPassword" type="password" autoComplete="current-password" required value={current} onChange={e => setCurrent(e.target.value)}/></label><label>새 비밀번호<input name="newPassword" type="password" autoComplete="new-password" required value={next} onChange={e => setNext(e.target.value)}/></label><label>새 비밀번호 확인<input name="confirmPassword" type="password" autoComplete="new-password" required value={confirmation} onChange={e => setConfirmation(e.target.value)}/></label><button className="primary">{pending ? '변경 중…' : '비밀번호 변경'}</button></fieldset><Notice error>{error}</Notice></form></details>;
+    return <details className="panel full-width password-settings"><summary>비밀번호 변경</summary><p className="muted">변경하면 내 계정의 모든 세션이 종료됩니다. 새 비밀번호로 다시 로그인해 주세요.</p><form onSubmit={submit}><fieldset className="password-fields" disabled={busy || pending}><label>현재 비밀번호<input name="currentPassword" type="password" autoComplete="current-password" required value={current} onChange={e => setCurrent(e.target.value)}/></label><label>새 비밀번호<input name="newPassword" type="password" autoComplete="new-password" required minLength={minLength} value={next} onChange={e => setNext(e.target.value)}/>{minLength && <small>{minLength}자 이상으로 입력해 주세요.</small>}</label><label>새 비밀번호 확인<input name="confirmPassword" type="password" autoComplete="new-password" required value={confirmation} onChange={e => setConfirmation(e.target.value)}/></label><button className="primary">{pending ? '변경 중…' : '비밀번호 변경'}</button></fieldset><Notice error>{error}</Notice></form></details>;
 }
 export function VotingMethodSetting({ activity, busy, field, candidateCount }: {
     activity: Activity;

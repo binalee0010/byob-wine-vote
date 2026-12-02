@@ -76,6 +76,7 @@ function ParticipantApp() {
     }, []);
     const [notice, setNotice] = useState('');
     const [changingName, setChangingName] = useState(false);
+    const [missing, setMissing] = useState(false);
     const pollEpoch = useRef(0);
     const previousRankedActivity = useRef<Activity | undefined>(undefined);
     const refresh = useCallback(async () => {
@@ -93,12 +94,14 @@ function ParticipantApp() {
         catch (error) {
             if (epoch === pollEpoch.current) {
                 if (error instanceof ApiError && (error.status === 404 || error.status === 410)) setData(null);
+                if (error instanceof ApiError && error.status === 404 && error.code === 'not_found') setMissing(true);
                 setConnectionError((error as Error).message);
             }
             throw error;
         }
     }, []);
-    useEffect(() => { const stop = pollWhileVisible(refresh); return () => { stop(); ++pollEpoch.current; }; }, [refresh]);
+    // A vote address that does not exist will not start existing, so polling stops there.
+    useEffect(() => { if (missing) return; const stop = pollWhileVisible(refresh); return () => { stop(); ++pollEpoch.current; }; }, [refresh, missing]);
     const rankedActivity = data?.activities.find(activity => activity.id === 'byob');
     const previousDraft = useRef<string | null>(null);
     const draftKey = rankedActivity && data?.participant ? ballotDraftKey(rankedActivity, data.participant.id) : null;
@@ -133,13 +136,15 @@ function ParticipantApp() {
         event.preventDefault();
         setBusy(true);
         setError('');
+        // Renaming keeps the same participant, so the ballot, its draft and the submitted vote stay as they are.
+        const renaming = changingName && !!data?.participant;
         try {
             ++pollEpoch.current;
-            await api('/session', 'POST', { name });
+            await api('/session', renaming ? 'PATCH' : 'POST', { name });
             await refresh();
             setChangingName(false);
             setName('');
-            setNotice('');
+            setNotice(renaming ? '이름을 변경했습니다.' : '');
             window.requestAnimationFrame(() => document.getElementById('ranked-vote-heading')?.focus());
         }
         catch (e) {
@@ -163,20 +168,25 @@ function ParticipantApp() {
     finally {
         setBusy(false);
     } }
+    if (missing)
+        return <div className="participant-shell ballot-shell"><SiteHeader title={siteTitle}/><main id="main-content"><section className="panel ballot-status">
+    <h2>투표 주소가 없습니다</h2><Notice error>주소가 잘못되었거나 삭제된 투표입니다. 호스트에게 투표 주소를 다시 확인해 주세요.</Notice>
+  </section></main></div>;
     if (!data)
         return <div className="participant-shell ballot-shell"><main>{connectionError ? <>
     <Notice error>{connectionError}</Notice><button type="button" onClick={() => { setConnectionError(''); void refresh().catch(() => { }); }}>다시 불러오기</button>
   </> : <p className="loading" role="status">투표를 불러오고 있어요…</p>}</main></div>;
     const participantResults = rankedActivity?.status === 'closed' && rankedActivity.resultVisibility === 'participants';
+    const renaming = changingName && !!data.participant;
     const identity = !data.participant || changingName
         ? <section className="panel identity"><form onSubmit={verify}>
-      <label htmlFor="participant-name">{participantResults ? '이 투표에 참여했던 이름' : '참여할 이름'}</label>
+      <label htmlFor="participant-name">{renaming ? '새 이름' : participantResults ? '이 투표에 참여했던 이름' : '참여할 이름'}</label>
       <div className="input-action">
-        <input id="participant-name" autoComplete="name" maxLength={80} required value={name} onChange={e => setName(e.target.value)} placeholder="이름"/>
-        <button className="primary" disabled={busy || !name.trim()}>{busy ? '확인 중…' : participantResults ? '결과 보기' : '참여하기'}</button>
+        <input id="participant-name" autoComplete="name" maxLength={80} required autoFocus={renaming} value={name} onChange={e => setName(e.target.value)} placeholder="이름"/>
+        <button className="primary" disabled={busy || !name.trim()}>{busy ? '확인 중…' : renaming ? '이름 변경' : participantResults ? '결과 보기' : '참여하기'}</button>
       </div>
-      {!participantResults && <small>동명이인은 서로 다른 이름을 입력해 주세요.</small>}
-      {changingName && <button type="button" className="text-button" onClick={() => setChangingName(false)}>취소</button>}
+      {renaming ? <small>제출한 표와 선택은 새 이름으로 그대로 옮겨집니다.</small> : !participantResults && <small>동명이인은 서로 다른 이름을 입력해 주세요.</small>}
+      {changingName && <button type="button" className="text-button" disabled={busy} onClick={() => { setChangingName(false); setName(''); setError(''); window.requestAnimationFrame(() => document.getElementById('ranked-vote-heading')?.focus()); }}>취소</button>}
     </form></section>
         : <section className="identity-bar"><div><strong>{data.participant.name}</strong> 님</div><div className="row"><button className="text-button" disabled={busy || submitting} onClick={() => { if (busy || submitting) return; setChangingName(true); setNotice(''); }}>이름 변경</button><button className="text-button" disabled={busy || submitting} onClick={logout}>로그아웃</button></div></section>;
     // Like the blind app: the name entry stays a bordered card and the shell goes flat on small screens after entry.
@@ -186,7 +196,7 @@ function ParticipantApp() {
     <main id="main-content">
       <Notice error>{connectionError}</Notice><Notice error>{error}</Notice><Notice>{notice}</Notice>
       {(!rankedActivity?.published || participantResults || data.participant) && identity}
-      {rankedActivity && !(rankedActivity.published && connectionError) && <RankedVote key={rankedActivity.revision + ':' + rankedActivity.published + ':' + (rankedActivity.published ? rankedActivity.resultVisibility : '') + ':' + (changingName ? '' : data.participant?.id ?? '')} activity={rankedActivity} participant={changingName ? null : data.participant} refresh={refresh} onRevisionChanged={refreshRankedView} submitting={submitting} onSubmissionStart={beginSubmission}/>}
+      {rankedActivity && !(rankedActivity.published && connectionError) && <RankedVote key={rankedActivity.revision + ':' + rankedActivity.published + ':' + (rankedActivity.published ? rankedActivity.resultVisibility : '') + ':' + (data.participant?.id ?? '')} activity={rankedActivity} participant={data.participant} refresh={refresh} onRevisionChanged={refreshRankedView} submitting={submitting} onSubmissionStart={beginSubmission}/>}
     </main>
   </div>;
 }

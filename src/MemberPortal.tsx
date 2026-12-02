@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import Admin, { PasswordChange } from './Admin';
 import { api, ApiError, setMemberCsrfToken, setMemberWorkspaceSlug, type Member, type MemberSession } from './api';
 import { siteTitle } from './branding';
+import DestructiveAction from './DestructiveAction';
 import { Notice, SiteHeader } from './SiteChrome';
 import MemberPolls from './MemberPolls';
 
@@ -115,7 +116,7 @@ export default function MemberPortal({ onStandalone }: { onStandalone?: () => vo
       : member ? <section className="panel member-status"><h2>{member.status === 'pending' ? '가입 승인 대기 중' : '가입 신청이 승인되지 않았습니다'}</h2><p className="member-email">{member.email}</p><p className="muted">{member.status === 'pending' ? '관리자가 가입을 승인하면 내 투표를 만들고 관리할 수 있습니다.' : '가입 신청에 관해 관리자에게 문의해 주세요.'}</p><div className="row"><button type="button" disabled={busy} onClick={() => { setError(''); void refreshSession().catch(e => setError((e as Error).message)); }}>승인 상태 확인</button><button type="button" disabled={busy} onClick={() => { void logout().catch(() => {}); }}>로그아웃</button></div></section>
       : <section className="panel member-login"><h2>{signup ? '가입 신청' : '로그인'}</h2><form onSubmit={authenticate}><fieldset disabled={busy}>
         <label>이메일<input type="email" name="email" autoFocus autoComplete="username" maxLength={254} required value={email} onChange={e => setEmail(e.target.value)}/></label>
-        <label>비밀번호<input type="password" name="password" autoComplete={signup ? 'new-password' : 'current-password'} required value={password} onChange={e => setPassword(e.target.value)}/></label>
+        <label>비밀번호<input type="password" name="password" autoComplete={signup ? 'new-password' : 'current-password'} required minLength={signup ? 8 : undefined} value={password} onChange={e => setPassword(e.target.value)}/>{signup && <small>8자 이상으로 입력해 주세요.</small>}</label>
         <button className="primary" disabled={busy || !email.trim() || !password}>{busy ? '확인 중…' : signup ? '가입 신청' : '로그인'}</button>
       </fieldset></form><div className="member-login-links"><button type="button" className="text-button" disabled={busy} onClick={() => { setSignup(!signup); setPassword(''); setError(''); setMessage(''); }}>{signup ? '로그인으로 돌아가기' : '가입 신청'}</button><button type="button" className="text-button" disabled={busy} onClick={() => { setResetting(true); setPassword(''); setError(''); setMessage(''); }}>비밀번호 재설정</button></div></section>}
   </main></div>;
@@ -147,7 +148,7 @@ export function PasswordReset({ token, onBack, onRequestAgain, onComplete }: { t
     {invalid ? <div ref={result} tabIndex={-1} className="member-reset-result"><Notice error>재설정 링크가 만료되었거나 이미 사용되었습니다. 새 메일을 요청해 주세요.</Notice><button type="button" className="primary" onClick={onRequestAgain}>새 재설정 메일 받기</button></div>
       : sent ? <div ref={result} tabIndex={-1} className="member-reset-result"><Notice>가입한 이메일이면 재설정 링크를 보냈습니다. 메일이 오지 않으면 다시 요청해 주세요.</Notice><button type="button" onClick={() => setSent(false)}>다시 요청</button></div>
       : <form onSubmit={submit}><fieldset disabled={busy}>
-        {token !== null ? <label>새 비밀번호<input type="password" name="newPassword" autoFocus autoComplete="new-password" required value={password} onChange={e => setPassword(e.target.value)}/></label>
+        {token !== null ? <label>새 비밀번호<input type="password" name="newPassword" autoFocus autoComplete="new-password" required minLength={8} value={password} onChange={e => setPassword(e.target.value)}/><small>8자 이상으로 입력해 주세요.</small></label>
           : <label>이메일<input type="email" name="email" autoFocus autoComplete="username" maxLength={254} required value={email} onChange={e => setEmail(e.target.value)}/></label>}
         <button type="submit" className="primary" disabled={busy || (token !== null ? !password : !email.trim())}>{busy ? '처리 중…' : token !== null ? '비밀번호 변경' : '재설정 메일 보내기'}</button>
       </fieldset></form>}
@@ -162,11 +163,12 @@ export function MemberSettings({ member, busy, error, onClose, onLogout, onChang
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   useEffect(() => { const previous = document.activeElement as HTMLElement | null; dialog.current?.showModal(); return () => { dialog.current?.close(); previous?.focus(); }; }, []);
-  return <dialog ref={dialog} className="member-settings-dialog" aria-labelledby={titleId} onCancel={event => { if (busy) event.preventDefault(); else onClose(); }}>
+  // React also delivers the cancel of a confirmation dialog opened inside this one; only this dialog's own cancel closes it.
+  return <dialog ref={dialog} className="member-settings-dialog" aria-labelledby={titleId} onCancel={event => { if (event.target !== event.currentTarget) return; if (busy) event.preventDefault(); else onClose(); }}>
     <div className="row spread"><h2 id={titleId}>계정 설정</h2><button type="button" disabled={busy} onClick={onClose} aria-label="계정 설정 닫기">닫기</button></div>
     <p className="member-email">{member.email}</p><small>{member.role === 'owner' ? '관리자' : '회원'}</small><Notice error>{error}</Notice>
     {member.role === 'owner' && <MembershipRequests onSessionEnded={onSessionEnded}/>}
-    <PasswordChange busy={busy} onChangePassword={onChangePassword}/>
+    <PasswordChange busy={busy} onChangePassword={onChangePassword} minLength={8}/>
     <button type="button" disabled={busy} onClick={() => { void onLogout().catch(() => {}); }}>로그아웃</button>
   </dialog>;
 }
@@ -186,15 +188,25 @@ export function MembershipRequests({ onSessionEnded }: { onSessionEnded: () => v
     if (submitting.current) return;
     submitting.current = true; setBusy(true); setError(''); setMessage('');
     try {
-      await api('/members/requests/' + encodeURIComponent(request.id) + '/' + decision, 'POST', {});
-      setRequests(current => current?.filter(item => item.id !== request.id) ?? null);
-      setMessage(request.email + (decision === 'approve' ? ' 가입을 승인했습니다.' : ' 가입을 거절했습니다.'));
+      // The server changes a member only from the status this screen was showing.
+      await api('/members/requests/' + encodeURIComponent(request.id) + '/' + decision, 'POST', request.status === 'pending' ? {} : { expectedStatus: request.status });
+      if (request.status === 'pending') setRequests(current => current?.filter(item => item.id !== request.id) ?? null);
+      setMessage(request.email + (request.status === 'approved' ? ' 회원을 정지했습니다.' : request.status === 'rejected' ? ' 회원을 다시 승인했습니다.' : decision === 'approve' ? ' 가입을 승인했습니다.' : ' 가입을 거절했습니다.'));
       await refresh();
-    } catch (e) { if (e instanceof ApiError && e.status === 401) onSessionEnded(); else setError((e as Error).message); }
+      if (request.status === 'rejected') window.requestAnimationFrame(() => document.getElementById('member-list-heading')?.focus());
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) onSessionEnded();
+      else { setError((e as Error).message); if (e instanceof ApiError && e.code === 'request_changed') await refresh().catch(() => {}); }
+    }
     finally { submitting.current = false; setBusy(false); }
   }
   const pending = requests?.filter(request => request.status === 'pending');
+  const members = requests?.filter(request => request.status !== 'pending');
   return <section className="panel membership-requests"><div className="row spread"><h3>가입 승인</h3><button type="button" disabled={busy} onClick={() => { setError(''); void refresh().catch(e => setError((e as Error).message)); }}>새로고침</button></div><Notice error>{error}</Notice><Notice>{message}</Notice>
     {!requests ? <p role="status">{error ? '가입 신청을 불러오지 못했습니다.' : '가입 신청을 불러오고 있습니다…'}</p> : !pending?.length ? <p className="muted">승인 대기 중인 가입 신청이 없습니다.</p> : <ul className="member-request-list">{pending.map(request => <li key={request.id}><div><strong>{request.email}</strong><small>신청 {new Date(request.createdAt).toLocaleString('ko-KR')}</small></div><div className="row"><button type="button" className="primary" disabled={busy} aria-label={request.email + ' 가입 승인'} onClick={() => { void decide(request, 'approve'); }}>승인</button><button type="button" disabled={busy} aria-label={request.email + ' 가입 거절'} onClick={() => { void decide(request, 'reject'); }}>거절</button></div></li>)}</ul>}
+    {!!members?.length && <><h3 id="member-list-heading" tabIndex={-1}>회원 관리</h3><ul className="member-request-list">{members.map(request => <li key={request.id}><div><strong>{request.email}</strong><small>{request.status === 'approved' ? '승인됨' : '이용 중지 (거절 또는 정지)'}</small></div><div className="row">{request.status === 'approved'
+      // A failed suspension also dismisses the dialog; the error shows above the lists.
+      ? <DestructiveAction label="정지" accessibleLabel={request.email + ' 정지'} busy={busy} focusFallback="member-list-heading" action={async () => { await decide(request, 'reject'); return true; }} request={{ title: `${request.email} 회원을 정지할까요?`, description: '정지하면 이 회원의 로그인이 바로 끊기고, 투표를 만들거나 관리할 수 없습니다. 이미 만든 투표와 참가 링크는 계속 열려 있고, 다시 승인하면 그대로 관리할 수 있습니다.', path: '/members/requests/' + encodeURIComponent(request.id) + '/reject', method: 'POST', body: { expectedStatus: 'approved' }, success: request.email + ' 회원을 정지했습니다.' }}/>
+      : <button type="button" disabled={busy} aria-label={request.email + ' 다시 승인'} onClick={() => { void decide(request, 'approve'); }}>다시 승인</button>}</div></li>)}</ul></>}
   </section>;
 }

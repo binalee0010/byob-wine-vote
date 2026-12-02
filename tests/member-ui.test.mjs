@@ -99,7 +99,7 @@ for (const invalid of [false, true]) test(`new password reset ${invalid ? 'offer
   const app = mount(() => PasswordReset({ token: 'single-use-token', onBack() {}, onRequestAgain() { requestedAgain++; }, onComplete() { completed++; } }));
   try {
     let tree = app.render(); const input = nodes(tree).find(node => node.type === 'input');
-    assert.equal(input.props.minLength, undefined); assert.equal(input.props.maxLength, undefined); assert.equal(input.props.required, true); assert.equal(input.props.autoComplete, 'new-password'); assert.equal(input.props.autoFocus, true);
+    assert.equal(input.props.minLength, 8); assert.ok(JSON.stringify(tree).includes('8자 이상으로 입력해 주세요.')); assert.equal(input.props.maxLength, undefined); assert.equal(input.props.required, true); assert.equal(input.props.autoComplete, 'new-password'); assert.equal(input.props.autoFocus, true);
     assert.equal(button(tree, '비밀번호 변경').props.disabled, true);
     input.props.onChange({ target: { value: '1234' } }); tree = app.render();
     assert.equal(button(tree, '비밀번호 변경').props.disabled, false);
@@ -223,10 +223,12 @@ test('signup submits once, preserves failed input, then shows pending approval w
   globalThis.fetch = async (url, init) => { requests.push([url, init]); if (init.method === 'GET') return Response.json(session()); return fail ? Response.json({ error: '일시적 연결 오류' }, { status: 503 }) : Response.json(session(member('pending'))); };
   const app = mount(MemberPortal);
   try {
-    app.render(); await settle(); let tree = app.render(); button(tree, '가입 신청').props.onClick(); tree = app.render();
+    app.render(); await settle(); let tree = app.render();
+    assert.equal(nodes(tree).find(node => node.type === 'input' && node.props.name === 'password').props.minLength, undefined, 'login keeps accepting existing short passwords'); assert.ok(!JSON.stringify(tree).includes('8자 이상'));
+    button(tree, '가입 신청').props.onClick(); tree = app.render();
     nodes(tree).find(node => node.type === 'input' && node.props.name === 'email').props.onChange({ target: { value: 'member@example.com' } });
     const password = nodes(tree).find(node => node.type === 'input' && node.props.name === 'password');
-    assert.equal(password.props.minLength, undefined); assert.equal(password.props.maxLength, undefined); assert.equal(password.props.required, true);
+    assert.equal(password.props.minLength, 8); assert.ok(JSON.stringify(tree).includes('8자 이상으로 입력해 주세요.')); assert.equal(password.props.maxLength, undefined); assert.equal(password.props.required, true);
     password.props.onChange({ target: { value: '1234' } });
     tree = app.render(); const submit = nodes(tree).find(node => node.type === 'form').props.onSubmit;
     submit({ preventDefault }); submit({ preventDefault }); await settle(); tree = app.render();
@@ -247,7 +249,7 @@ test('approved member enters own admin, settings hides approvals from ordinary m
     app.render(); await settle(); let tree = app.render(); const admin = named(tree, 'Admin'); assert.equal(admin.props.member.workspaceSlug, 'member-space');
     admin.props.onSettings(); tree = app.render(); const props = named(tree, 'MemberSettings').props;
     settings = mount(() => MemberSettings(props)); const settingsTree = settings.render();
-    assert.equal(named(settingsTree, 'MembershipRequests'), undefined); assert.ok(named(settingsTree, 'PasswordChange')); assert.ok(button(settingsTree, '로그아웃'));
+    assert.equal(named(settingsTree, 'MembershipRequests'), undefined); assert.equal(named(settingsTree, 'PasswordChange').props.minLength, 8); assert.ok(button(settingsTree, '로그아웃'));
     assert.ok(nodes(settingsTree).some(node => node.type === 'small' && node.props.children === '회원'));
     settings.close(); settings = mount(() => MemberSettings({ ...props, member: member('approved', 'owner') })); const ownerSettings = settings.render(); assert.ok(named(ownerSettings, 'MembershipRequests'));
     assert.ok(nodes(ownerSettings).some(node => node.type === 'small' && node.props.children === '관리자'));
@@ -405,16 +407,60 @@ test('admin reads and writes remain pinned to the original member despite a chan
   } finally { restore(); }
 });
 
-test('owner approval lists only pending requests and guards duplicate decisions', async () => {
+test('owner approval lists pending requests apart from members and guards duplicate decisions', async () => {
   const restore = environment(); const requests = []; let approved = false;
   globalThis.fetch = async (url, init) => { requests.push([url, init]); if (init.method === 'POST') { approved = true; return Response.json({ ok: true }); } return Response.json({ requests: [{ ...member(approved ? 'approved' : 'pending'), createdAt: '2026-11-21T10:00:00Z' }, { ...member('approved'), id: 'other-id', email: 'other@example.com', createdAt: '2026-11-20T10:00:00Z' }] }); };
   const app = mount(() => MembershipRequests({ onSessionEnded() {} }));
+  const lists = tree => nodes(tree).filter(node => node.type === 'ul').map(list => nodes(list).filter(node => node.type === 'li').length);
   try {
     setMemberCsrfToken('csrf'); app.render(); await settle(); let tree = app.render();
-    assert.equal(nodes(tree).filter(node => node.type === 'li').length, 1);
+    assert.deepEqual(lists(tree), [1, 1]);
     const approve = button(tree, '승인'); approve.props.onClick(); approve.props.onClick(); await settle(); tree = app.render();
     const decisions = requests.filter(([, init]) => init.method === 'POST'); assert.equal(decisions.length, 1); assert.equal(decisions[0][0], '/api/members/requests/member-id/approve'); assert.equal(decisions[0][1].headers['X-Member-CSRF'], 'csrf');
-    assert.ok(JSON.stringify(tree).includes('승인 대기 중인 가입 신청이 없습니다.'));
+    assert.deepEqual(JSON.parse(decisions[0][1].body), {}, 'a pending request is decided without an expected status');
+    assert.ok(JSON.stringify(tree).includes('승인 대기 중인 가입 신청이 없습니다.')); assert.deepEqual(lists(tree), [2]);
+  } finally { app.close(); restore(); }
+});
+
+test('account settings stay open when a confirmation dialog inside them is dismissed', () => {
+  const restore = environment(); let closed = 0; globalThis.fetch = async () => Response.json({ requests: [] });
+  const settings = mount(() => MemberSettings({ member: member('approved', 'owner'), busy: false, error: '', onClose() { closed++; }, onLogout: async () => {}, onChangePassword: async () => {}, onSessionEnded() {} }));
+  try {
+    const dialog = nodes(settings.render()).find(node => node.type === 'dialog'), self = {};
+    dialog.props.onCancel({ target: {}, currentTarget: self, preventDefault }); assert.equal(closed, 0);
+    dialog.props.onCancel({ target: self, currentTarget: self, preventDefault }); assert.equal(closed, 1);
+  } finally { settings.close(); restore(); }
+});
+
+test('an owner suspends a member only after confirming and re-approves a stopped one, each from the status the screen showed', async () => {
+  const restore = environment(); const requests = []; const status = { 'member-id': 'approved', 'other-id': 'rejected' }; let conflict = false;
+  globalThis.window.requestAnimationFrame = () => {}; globalThis.document.getElementById = () => null;
+  globalThis.fetch = async (url, init) => {
+    requests.push([url, init]);
+    if (init.method !== 'POST') return Response.json({ requests: [{ ...member(status['member-id']), createdAt: '2026-11-21T10:00:00Z' }, { ...member(status['other-id']), id: 'other-id', email: 'other@example.com', createdAt: '2026-11-20T10:00:00Z' }] });
+    if (conflict) { conflict = false; status['other-id'] = 'approved'; return Response.json({ error: '이미 처리되었거나 세션이 변경되었습니다. 화면을 새로 고쳐 주세요.', code: 'request_changed' }, { status: 409 }); }
+    const [, id, decision] = url.match(/requests\/([^/]+)\/(approve|reject)$/); status[id] = decision === 'approve' ? 'approved' : 'rejected'; return Response.json({ ok: true });
+  };
+  const app = mount(() => MembershipRequests({ onSessionEnded() {} }));
+  const posts = () => requests.filter(([, init]) => init.method === 'POST').map(([url, init]) => [url, JSON.parse(init.body)]);
+  const reapprove = (tree, email) => nodes(tree).find(node => node.type === 'button' && node.props['aria-label'] === email + ' 다시 승인');
+  try {
+    setMemberCsrfToken('csrf'); app.render(); await settle(); let tree = app.render(), text = JSON.stringify(tree);
+    assert.ok(text.includes('승인 대기 중인 가입 신청이 없습니다.')); assert.ok(text.includes('회원 관리')); assert.ok(text.includes('승인됨')); assert.ok(text.includes('이용 중지 (거절 또는 정지)'));
+    const suspend = named(tree, 'DestructiveAction');
+    assert.equal(suspend.props.label, '정지'); assert.equal(suspend.props.accessibleLabel, 'member@example.com 정지'); assert.match(suspend.props.request.title, /member@example\.com 회원을 정지할까요/); assert.match(suspend.props.request.description, /로그인이 바로 끊기고.*다시 승인하면/);
+    assert.deepEqual(posts(), [], 'nothing is sent before the dialog is confirmed');
+    assert.equal(await suspend.props.action(), true); tree = app.render(); text = JSON.stringify(tree);
+    assert.deepEqual(posts(), [['/api/members/requests/member-id/reject', { expectedStatus: 'approved' }]]);
+    assert.ok(text.includes('member@example.com 회원을 정지했습니다.')); assert.equal(named(tree, 'DestructiveAction'), undefined);
+    conflict = true; const loads = requests.length - posts().length;
+    reapprove(tree, 'other@example.com').props.onClick(); await settle(); tree = app.render(); text = JSON.stringify(tree);
+    assert.deepEqual(posts()[1], ['/api/members/requests/other-id/approve', { expectedStatus: 'rejected' }]);
+    assert.ok(text.includes('이미 처리되었거나 세션이 변경되었습니다.')); assert.equal(requests.length - posts().length, loads + 1, 'a changed request reloads the list');
+    assert.equal(named(tree, 'DestructiveAction').props.accessibleLabel, 'other@example.com 정지', 'the reloaded row offers the action for its real status');
+    reapprove(tree, 'member@example.com').props.onClick(); await settle(); tree = app.render(); text = JSON.stringify(tree);
+    assert.deepEqual(posts()[2], ['/api/members/requests/member-id/approve', { expectedStatus: 'rejected' }]);
+    assert.ok(text.includes('member@example.com 회원을 다시 승인했습니다.')); assert.ok(!text.includes('이용 중지'));
   } finally { app.close(); restore(); }
 });
 
@@ -647,6 +693,9 @@ test('password change accepts 1234 and preserves mismatch and nonempty validatio
     let tree = app.render(); const inputs = nodes(tree).filter(node => node.type === 'input');
     for (const input of inputs) { assert.equal(input.props.minLength, undefined); assert.equal(input.props.maxLength, undefined); assert.equal(input.props.required, true); input.props.onChange({ target: { value: input.props.name === 'currentPassword' ? 'old' : '1234' } }); }
     tree = app.render(); await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault }); assert.deepEqual(changes, [['old', '1234']]);
+    const memberForm = mount(() => uploadApi.PasswordChange({ busy: false, onChangePassword: async () => {}, minLength: 8 })); const memberTree = memberForm.render(); memberForm.close();
+    assert.deepEqual(nodes(memberTree).filter(node => node.type === 'input').map(input => [input.props.name, input.props.minLength]), [['currentPassword', undefined], ['newPassword', 8], ['confirmPassword', undefined]]);
+    assert.ok(JSON.stringify(memberTree).includes('자 이상으로 입력해 주세요.')); assert.ok(!JSON.stringify(tree).includes('자 이상으로 입력해 주세요.'));
   } finally { app.close(); restore(); }
 });
 
