@@ -911,22 +911,27 @@ async function renameParticipant(request: Request, env: Env) {
   const current = renamed ?? await continueEarlierParticipant(env, participant, name, key);
   if (!current) {
     await requireParticipant(request, env);
-    if (await env.DB.prepare('SELECT 1 FROM participants WHERE name_key=? AND id<>?').bind(key, participant.id).first())
-      fail(409, '이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.', 'name_taken');
+    const other = await env.DB.prepare(`SELECT ${leftBehind} AND EXISTS(SELECT 1 FROM answers WHERE activity_id='byob' AND participant_id=?)
+        AND NOT EXISTS(SELECT 1 FROM activities WHERE id='byob' AND status='open' AND published=0) AS closed
+      FROM participants o WHERE o.name_key=? AND o.id<>?`).bind(participant.id, key, participant.id).first<{ closed: number }>();
+    // Entering under a left-behind name is refused after closing too, so the usual advice would not work for this voter.
+    if (other?.closed) fail(409, '마감된 투표에서는 이전 회차에 쓰던 이름으로 바꿀 수 없습니다.', 'rename_closed');
+    if (other) fail(409, '이미 있는 이름입니다. 그 이름으로 참여하려면 로그아웃한 뒤 다시 입장해 주세요.', 'name_taken');
     fail(403, '이 투표에 참여한 이름으로 입장해 주세요.', 'participant_not_entered');
   }
   return json({ participant: current });
 }
+// Participant o is left behind by an earlier round when it has no roster entry, round entry or ballot now.
+const leftBehind = `NOT EXISTS(SELECT 1 FROM participant_entries WHERE participant_id=o.id)
+  AND NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob' AND participant_id=o.id)
+  AND NOT EXISTS(SELECT 1 FROM participant_round_entries e JOIN activities a ON a.id='byob' AND a.revision=e.revision WHERE e.participant_id=o.id)`;
 // A name is the identity, so a name whose row only an earlier round left behind is the same person coming back:
 // this round's entry, ballot and sessions move to that row. Earlier rounds' records and the requester's own row stay as they are.
 async function continueEarlierParticipant(env: Env, participant: Participant & { token_hash: string }, name: string, key: string) {
   const self = participant.id, now = Date.now(), who = [key, self];
   const earlier = '(SELECT id FROM participants WHERE name_key=? AND id<>?)';
-  // Left behind means no roster entry, round entry or ballot now. The answer_update_open trigger lets a ballot change hands only while voting is open.
-  const guard = `EXISTS(SELECT 1 FROM participants o WHERE o.name_key=? AND o.id<>?
-      AND NOT EXISTS(SELECT 1 FROM participant_entries WHERE participant_id=o.id)
-      AND NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob' AND participant_id=o.id)
-      AND NOT EXISTS(SELECT 1 FROM participant_round_entries e JOIN activities a ON a.id='byob' AND a.revision=e.revision WHERE e.participant_id=o.id))
+  // The answer_update_open trigger lets a ballot change hands only while voting is open.
+  const guard = `EXISTS(SELECT 1 FROM participants o WHERE o.name_key=? AND o.id<>? AND ${leftBehind})
     AND EXISTS(SELECT 1 FROM activities a WHERE a.id='byob'
       AND (a.status<>'closed' OR EXISTS(SELECT 1 FROM participant_round_entries e WHERE e.revision=a.revision AND e.participant_id=?))
       AND ((a.status='open' AND a.published=0) OR NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob' AND participant_id=?)))

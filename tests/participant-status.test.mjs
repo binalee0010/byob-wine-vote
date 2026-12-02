@@ -228,15 +228,36 @@ for(const mode of ['fresh','legacy','member poll'])test(`renaming to a name an e
     const again=await enter('minsu');assert.equal(again.id,minsu.id);assert.equal((await vote(again,wine)).status,200);
     const revoted=await roster();assert.equal(revoted.submittedCount,2);assert.deepEqual(revoted.byobResults,before.byobResults);assert.equal(revoted.participants.length,2);
 
-    // After closing a ballot can no longer change hands, so a voter is refused as before; someone without a ballot still continues.
+    // After closing a ballot can no longer change hands, so a voter is refused; someone without a ballot still continues.
     const idle=await enter('Idle');await act('close',2);
     const stored=async()=>Object.fromEntries(await Promise.all(['participants','sessions','participant_entries','participant_round_entries','answers'].map(async table=>[table,await rows(table)])));
     const closed=await stored(),refused=await rename(active,'spare');
-    assert.equal(refused.status,409);assert.equal(refused.body.code,'name_taken');assert.deepEqual(await stored(),closed);
+    assert.equal(refused.status,409);assert.equal(refused.body.code,'rename_closed');assert.deepEqual(await stored(),closed);
     assert.deepEqual((await rename(idle,'spare')).body,{participant:{id:spare.id,name:'spare'}});
     const final=await roster();
     assert.deepEqual(final.participants.map(row=>row.name),['Active','MINSU','spare']);assert.equal(final.submittedCount,2);assert.deepEqual(final.byobResults,before.byobResults);
     assert.deepEqual(await earlierRecords(),kept);
     assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results,[]);
+  }finally{await local.mf.dispose();}
+});
+
+test('after closing, a voter asking for a name an earlier round left behind is told it cannot be done, while a name in use is still taken',async()=>{
+  const local=await createApp();
+  try{
+    const admin=client(local.mf);await login(admin);const wine=await addWine(admin);
+    const act=async(action,revision)=>assert.equal((await admin('/api/admin/activities/byob/state','POST',{action,revision})).status,200);
+    const enter=async name=>{const api=client(local.mf);assert.equal((await api('/api/session','POST',{name})).status,200);return api;};
+    await enter('Earlier');await act('open',0);await act('close',0);
+    assert.equal((await admin('/api/admin/activities/byob/reset','POST',{confirm:'reset',expectedRevision:0})).status,200);
+    const voter=await enter('Voter');await enter('Present');await act('open',1);
+    assert.equal((await voter('/api/activities/byob/answer','PUT',{ranking:[wine],revision:1})).status,200);
+    await act('close',1);
+    const dump=async()=>Object.fromEntries(await Promise.all(['participants','sessions','participant_entries','participant_round_entries','answers'].map(async table=>[table,(await local.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results])));
+    const stored=await dump(),refused=await voter('/api/session','PATCH',{name:'earlier'});
+    assert.equal(refused.status,409);assert.deepEqual(refused.body,{error:'마감된 투표에서는 이전 회차에 쓰던 이름으로 바꿀 수 없습니다.',code:'rename_closed'});
+    const taken=await voter('/api/session','PATCH',{name:'present'});assert.equal(taken.status,409);assert.equal(taken.body.code,'name_taken');
+    assert.deepEqual(await dump(),stored);
+    // Entering under that name is refused as well, which is why this voter is not told to sign out and enter again.
+    assert.equal((await client(local.mf)('/api/session','POST',{name:'earlier'})).body.code,'participant_not_entered');
   }finally{await local.mf.dispose();}
 });
