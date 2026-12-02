@@ -259,10 +259,17 @@ for (const submitted of [false, true]) test(`renaming to a name an earlier round
 test('a reload that overtakes the rename reply does not drop the unsent selection, and a form showing someone else renames nobody', async () => {
   const env = environment(); let app, release;
   const draftIds = () => [...env.storage.keys()].map(key => JSON.parse(key.slice(key.indexOf(':') + 1))[2]);
-  const rename = name => {
+  const type = name => {
     nodes(app.render().appTree).find(node => node.type === 'button' && node.props.children === '이름 변경')?.props.onClick();
     nodes(app.render().appTree).find(node => node.type === 'input' && node.props.id === 'participant-name').props.onChange({ target: { value: name } });
-    return nodes(app.render().appTree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  };
+  const save = () => nodes(app.render().appTree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  const rename = name => { type(name); return save(); };
+  const closedOn = name => {
+    const text = JSON.stringify(app.render().appTree);
+    assert.ok(text.includes('다른 화면에서 참가자 이름이 바뀌었습니다.')); assert.equal(env.state.participant.name, name);
+    assert.ok(nodes(app.render().appTree).some(node => node.type === 'strong' && node.props.children === name));
+    assert.ok(!nodes(app.render().appTree).some(node => node.type === 'input' && node.props.id === 'participant-name'));
   };
   try {
     app = await open(); choose(app, 'winner'); const key = app.render().key;
@@ -273,11 +280,12 @@ test('a reload that overtakes the rename reply does not drop the unsent selectio
     assert.notEqual(app.render().key, key); assert.deepEqual(ranking(app, 'winner'), ['b']); assert.deepEqual(draftIds(), ['earlier']);
     // Another tab entered as someone else: the server refuses the stale form, which closes onto the name bar of who this browser is now.
     env.state.continueAs = undefined; env.state.participant = { id: 'other', name: '다른 사람', submitted: { byob: false } };
-    await rename('잘못 바뀔 이름'); app.render(); await settle();
-    const text = JSON.stringify(app.render().appTree);
-    assert.ok(text.includes('다른 화면에서 참가자 이름이 바뀌었습니다.')); assert.equal(env.state.participant.name, '다른 사람');
-    assert.ok(nodes(app.render().appTree).some(node => node.type === 'strong' && node.props.children === '다른 사람'));
-    assert.ok(!nodes(app.render().appTree).some(node => node.type === 'input' && node.props.id === 'participant-name'));
+    await rename('잘못 바뀔 이름'); app.render(); await settle(); closedOn('다른 사람');
+    // The same after a reload has put the newcomer behind the open form: the form still belongs to the participant it was opened for.
+    type('또 잘못 바뀔 이름'); env.state.participant = { id: 'third', name: '세 번째 사람', submitted: { byob: false } };
+    await env.poll(); app.render(); await settle();
+    await save(); app.render(); await settle(); closedOn('세 번째 사람');
+    assert.deepEqual(env.requests.filter(([, verb]) => verb === 'PATCH').at(-1)[2], { name: '또 잘못 바뀔 이름', expectedParticipantId: 'other' });
   } finally { app?.close(); env.restore(); }
 });
 

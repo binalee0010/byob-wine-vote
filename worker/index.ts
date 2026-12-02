@@ -840,7 +840,7 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
   const waiting = "started_at IS NULL AND status='waiting' AND published=0";
   const attempt = async () => {
     // The revision trigger hides results as it does for a new round. No vote existed here, so the host's audience choice returns
-    // in the same batch, and the batch runs only while that choice is still the one read here: a setting saved meanwhile is never undone.
+    // in the same batch. The batch runs only while that choice is still the one read here, so a setting saved meanwhile is never undone.
     const kept = await env.DB.prepare("SELECT result_visibility,publish_on_close FROM activities WHERE id='byob'").first<Pick<Activity, 'result_visibility' | 'publish_on_close'>>();
     const audience = [kept?.result_visibility ?? 'private', kept?.publish_on_close ?? 0];
     const guard = `${activeAdmin(env)}
@@ -850,11 +850,8 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
     const [removed, updated] = await env.DB.batch([
       env.DB.prepare(`DELETE FROM candidates WHERE ${guard} RETURNING object_key`).bind(...bindings),
       env.DB.prepare(`UPDATE activities SET revision=revision+1 WHERE id='byob' AND ${guard} RETURNING revision`).bind(...bindings),
-      // The round opened just above is the one left hidden with no wines.
-      // shortcut: a vote with no wines that another screen reset between the read and this batch looks the same and takes this audience, mark the batch's own round if resets ever run unattended.
-      env.DB.prepare(`UPDATE activities SET result_visibility=?,publish_on_close=? WHERE id='byob' AND revision=? AND ${waiting}
-        AND result_visibility='private' AND publish_on_close=0 AND NOT EXISTS(SELECT 1 FROM candidates) AND ${activeAdmin(env)}`)
-        .bind(...audience, revision + 1, admin.token_hash, now)
+      // changes() counts the statement just above without its trigger: the audience returns only when this batch opened the round, so a refused reset writes nothing.
+      env.DB.prepare("UPDATE activities SET result_visibility=?,publish_on_close=? WHERE id='byob' AND changes()=1").bind(...audience)
     ]);
     return { deleted: removed.results.length, revision: (updated.results[0] as { revision: number } | undefined)?.revision };
   };
@@ -863,7 +860,11 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
   if (done.revision === undefined) done = await attempt();
   if (done.revision === undefined) {
     await requireAdmin(request, env);
-    sameRevision(await activity(env, 'byob'), revision);
+    const current = await activity(env, 'byob');
+    sameRevision(current, revision);
+    // Nothing is locked when settings were saved before both tries, and the same reset works a moment later.
+    if (!current.started_at && current.status === 'waiting' && !current.published)
+      fail(409, '다른 화면에서 설정을 저장하고 있어 초기화하지 못했습니다. 다시 시도해 주세요.', 'state_conflict');
     fail(409, '투표 시작 후 와인을 변경할 수 없습니다.', 'candidates_locked');
   }
   return json({ ok: true, deleted: done.deleted, revision: done.revision, cleanupPending: await retryCandidatePhotoCleanup(env) });

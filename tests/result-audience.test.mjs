@@ -183,7 +183,7 @@ for (const legacy of [false, true]) test(`resetting wine registration keeps the 
   } finally { await local.mf.dispose(); }
 });
 
-test('a result audience saved while a wine registration reset is under way is kept, and the reset completes', async () => {
+test('a wine registration reset keeps an audience saved while it runs, and a refused reset writes nothing', async () => {
   const local = await createApp();
   try {
     const admin = client(local.mf);
@@ -192,16 +192,35 @@ test('a result audience saved while a wine registration reset is under way is ke
     assert.equal((await admin('/api/admin/candidates', 'POST', { name: 'Draft wine', requestId: 'race-wine', revision: 0 })).status, 200);
     const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
     const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
-    // Another screen saves a narrower audience after the reset has read the current one and before its batch runs.
-    let attempts = 0;
+    // Each queued step is what another screen does after a reset attempt has read the audience and before that attempt's batch runs.
+    let attempts = 0, meanwhile = [];
     const DB = { prepare(sql) { if (sql.startsWith('DELETE FROM candidates')) attempts++; return local.db.prepare(sql); },
-      async batch(list) { if (attempts === 1) assert.equal((await scope(admin, 'participants')).status, 200); return local.db.batch(list); } };
-    const response = await worker.fetch(new Request('https://vote.test/api/admin/candidates/reset', { method: 'POST',
-      headers: { Cookie: cookie, Origin: 'https://vote.test', 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: 'reset-wines', revision: 0 }) }),
-      { DB, PHOTOS: await local.mf.getR2Bucket('PHOTOS'), PASSWORD_VERIFIER: await local.mf.getDurableObjectNamespace('PASSWORD_VERIFIER') }, { waitUntil() {} });
-    assert.equal(response.status, 200, await response.clone().text()); assert.equal((await response.json()).revision, 1);
+      async batch(list) { const step = meanwhile.shift(); if (step) assert.equal((await step()).status, 200); return local.db.batch(list); } };
+    const env = { DB, PHOTOS: await local.mf.getR2Bucket('PHOTOS'), PASSWORD_VERIFIER: await local.mf.getDurableObjectNamespace('PASSWORD_VERIFIER') };
+    const reset = async revision => { attempts = 0; const response = await worker.fetch(new Request('https://vote.test/api/admin/candidates/reset', { method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://vote.test', 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: 'reset-wines', revision }) }), env, { waitUntil() {} });
+      return { status: response.status, body: await response.json() }; };
+    const stored = async () => ({ ...(await local.db.prepare("SELECT revision,result_visibility,publish_on_close FROM activities WHERE id='byob'").first()) });
+
+    meanwhile = [() => scope(admin, 'participants')];
+    const done = await reset(0);
+    assert.equal(done.status, 200, JSON.stringify(done.body)); assert.equal(done.body.revision, 1);
     assert.equal(attempts, 2, 'the stopped batch ran once more with the audience saved meanwhile');
-    const after = await state(admin);
-    assert.equal(after.activities[0].resultVisibility, 'participants'); assert.equal(after.activities[0].revision, 1); assert.deepEqual(after.candidates, []);
+    assert.deepEqual(await stored(), { revision: 1, result_visibility: 'participants', publish_on_close: 1 }); assert.deepEqual((await state(admin)).candidates, []);
+
+    // Another screen runs the same reset and then chooses host-only: the reset for the old round is refused and must not bring the wider audience back.
+    assert.equal((await scope(admin, 'public', 1)).status, 200);
+    meanwhile = [async () => { assert.equal((await admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision: 1 })).status, 200); return scope(admin, 'private', 2); }];
+    const refused = await reset(1);
+    assert.equal(refused.status, 409); assert.equal(refused.body.code, 'revision_changed');
+    assert.deepEqual(await stored(), { revision: 2, result_visibility: 'private', publish_on_close: 0 });
+
+    // Saves that land before both attempts leave nothing locked, so the answer asks to try again instead of blaming a started vote.
+    meanwhile = [() => scope(admin, 'participants', 2), () => scope(admin, 'public', 2)];
+    const busy = await reset(2);
+    assert.equal(busy.status, 409); assert.equal(busy.body.code, 'state_conflict'); assert.ok(!busy.body.error.includes('투표 시작'), busy.body.error);
+    assert.deepEqual(await stored(), { revision: 2, result_visibility: 'public', publish_on_close: 1 });
+    const retried = await reset(2);
+    assert.equal(retried.status, 200); assert.deepEqual(await stored(), { revision: 3, result_visibility: 'public', publish_on_close: 1 });
   } finally { await local.mf.dispose(); }
 });

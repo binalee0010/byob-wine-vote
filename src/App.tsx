@@ -80,7 +80,8 @@ function ParticipantApp() {
         });
     }, []);
     const [notice, setNotice] = useState('');
-    const [changingName, setChangingName] = useState(false);
+    // The id of the participant the name form was opened for: a reload behind the open form may show someone else.
+    const [changingName, setChangingName] = useState<string | null>(null);
     const [missing, setMissing] = useState(false);
     const pollEpoch = useRef(0);
     // A reload that lands while a rename is being saved would show the new participant id before the unsent selection has moved to it.
@@ -144,23 +145,24 @@ function ParticipantApp() {
         setBusy(true);
         setError('');
         // Renaming keeps the same participant, so the ballot, its draft and the submitted vote stay as they are.
-        const shown = changingName ? data?.participant : null, renaming = !!shown;
+        const opened = data?.participant ? changingName : null, renaming = !!opened;
         try {
             ++pollEpoch.current;
             renamePending.current = renaming;
-            // The server renames only the participant this screen is showing.
-            const entered = await api<{ participant?: Participant }>('/session', shown ? 'PATCH' : 'POST', shown ? { name, expectedParticipantId: shown.id } : { name });
+            // The server renames only the participant the form was opened for.
+            const entered = await api<{ participant?: Participant }>('/session', opened ? 'PATCH' : 'POST', opened ? { name, expectedParticipantId: opened } : { name });
             // A name only an earlier round left behind continues as that participant, with a new id. The server moves the submitted
             // vote; the unsent selection is keyed by id in this tab, so it moves here before the ballot reloads under the new id.
             // shortcut: with browser storage blocked there is no draft to move and the unsent selection resets, lift it into state if that matters.
-            const nextId = renaming ? entered.participant?.id : undefined;
+            // Only the selection of the participant the form was opened for moves; one a reload put on screen meanwhile stays where it is.
+            const nextId = renaming && data?.participant?.id === opened ? entered.participant?.id : undefined;
             if (draftKey && rankedActivity && nextId && ballotDraftKey(rankedActivity, nextId) !== draftKey) try {
                 const draft = sessionStorage.getItem(draftKey);
                 if (draft !== null) sessionStorage.setItem(ballotDraftKey(rankedActivity, nextId), draft);
             } catch { /* Voting remains available when browser storage is blocked. */ }
             renamePending.current = false;
             await refresh();
-            setChangingName(false);
+            setChangingName(null);
             setName('');
             setNotice(renaming ? '이름을 변경했습니다.' : '');
             window.requestAnimationFrame(() => document.getElementById('ranked-vote-heading')?.focus());
@@ -168,7 +170,7 @@ function ParticipantApp() {
         catch (e) {
             renamePending.current = false;
             // The form was showing someone this browser no longer is, so it closes and the name bar shows the current participant.
-            if (isParticipantChanged(e)) { setChangingName(false); setName(''); setNotice(participantChangedMessage); void refresh().catch(() => { }); }
+            if (isParticipantChanged(e)) { setChangingName(null); setName(''); setNotice(participantChangedMessage); void refresh().catch(() => { }); }
             else setError((e as Error).message);
         }
         finally {
@@ -196,7 +198,7 @@ function ParticipantApp() {
     <Notice error>{connectionError}</Notice><button type="button" onClick={() => { setConnectionError(''); void refresh().catch(() => { }); }}>다시 불러오기</button>
   </> : <p className="loading" role="status">투표를 불러오고 있어요…</p>}</main></div>;
     const participantResults = rankedActivity?.status === 'closed' && rankedActivity.resultVisibility === 'participants';
-    const renaming = changingName && !!data.participant;
+    const renaming = !!changingName && !!data.participant;
     const identity = !data.participant || changingName
         ? <section className="panel identity"><form onSubmit={verify}>
       <label htmlFor="participant-name">{renaming ? '새 이름' : participantResults ? '이 투표에 참여했던 이름' : '참여할 이름'}</label>
@@ -205,9 +207,9 @@ function ParticipantApp() {
         <button className="primary" disabled={busy || !name.trim()}>{busy ? '확인 중…' : renaming ? '이름 변경' : participantResults ? '결과 보기' : '참여하기'}</button>
       </div>
       {renaming ? <small>제출한 표와 선택은 새 이름으로 그대로 옮겨집니다.</small> : !participantResults && <small>동명이인은 서로 다른 이름을 입력해 주세요.</small>}
-      {changingName && <button type="button" className="text-button" disabled={busy} onClick={() => { setChangingName(false); setName(''); setError(''); window.requestAnimationFrame(() => document.getElementById('ranked-vote-heading')?.focus()); }}>취소</button>}
+      {changingName && <button type="button" className="text-button" disabled={busy} onClick={() => { setChangingName(null); setName(''); setError(''); window.requestAnimationFrame(() => document.getElementById('ranked-vote-heading')?.focus()); }}>취소</button>}
     </form></section>
-        : <section className="identity-bar"><div><strong>{data.participant.name}</strong> 님</div><div className="row"><button className="text-button" disabled={busy || submitting} onClick={() => { if (busy || submitting) return; setChangingName(true); setNotice(''); }}>이름 변경</button><button className="text-button" disabled={busy || submitting} onClick={logout}>로그아웃</button></div></section>;
+        : <section className="identity-bar"><div><strong>{data.participant.name}</strong> 님</div><div className="row"><button className="text-button" disabled={busy || submitting} onClick={() => { if (busy || submitting) return; setChangingName(data.participant?.id ?? null); setNotice(''); }}>이름 변경</button><button className="text-button" disabled={busy || submitting} onClick={logout}>로그아웃</button></div></section>;
     // Like the blind app: the name entry stays a bordered card and the shell goes flat on small screens after entry.
     const entry = !data.participant && (!rankedActivity?.published || participantResults);
     return <div className={'participant-shell ballot-shell' + (entry ? '' : ' vote-participant')}>
