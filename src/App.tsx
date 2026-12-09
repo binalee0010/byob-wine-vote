@@ -223,7 +223,7 @@ function ParticipantApp() {
         <input id="participant-name" autoComplete="name" maxLength={80} required autoFocus={renaming} value={name} onChange={e => setName(e.target.value)} placeholder="이름"/>
         <button className="primary" disabled={busy || !name.trim()}>{busy ? '확인 중…' : renaming ? '이름 변경' : participantResults ? '결과 보기' : '참여하기'}</button>
       </div>
-      {renaming ? <small>제출한 표와 선택은 새 이름으로 그대로 옮겨집니다.</small> : !participantResults && <small>동명이인은 서로 다른 이름을 입력해 주세요.</small>}
+      {renaming && <small>제출한 표와 선택은 새 이름으로 그대로 옮겨집니다.</small>}
       {changingName && <button type="button" className="text-button" disabled={busy} onClick={() => { setChangingName(null); setName(''); setError(''); window.requestAnimationFrame(() => document.getElementById('ranked-vote-heading')?.focus()); }}>취소</button>}
     </form></section>
         : <section className="identity-bar"><div><strong>{data.participant.name}</strong> 님</div><div className="row"><button className="text-button" disabled={busy || submitting} onClick={() => { if (busy || submitting) return; setChangingName(data.participant?.id ?? null); setNotice(''); }}>이름 변경</button><button className="text-button" disabled={busy || submitting} onClick={logout}>로그아웃</button></div></section>;

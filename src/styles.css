@@ -404,6 +404,7 @@ html:has(:not([hidden]) > .candidate-names-form > .candidate-save-bar) { scroll-
 }
 @media (max-width: 650px) {
   .participant-shell { padding-inline: 34px; }
+  .member-login fieldset > .primary, .member-reset-result > .primary, .member-polls fieldset > .primary { width: 100%; min-height: 52px; }
   .admin-shell { padding-inline: 16px; }
   .admin-tabs { position: sticky; top: 0; z-index: 2; margin: 22px 0; }
   .blind-admin-tabs button { font-size: 14px; }

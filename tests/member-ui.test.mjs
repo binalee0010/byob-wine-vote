@@ -583,6 +583,13 @@ test('poll list opens independent polls and creates once with a stable retry req
   const app = mount(() => MemberPolls({ onSettings, onSessionEnded }));
   try {
     let tree = app.render(); assert.ok(nodes(tree).some(node => node.props?.role === 'status')); await settle(); tree = app.render();
+    const sections = nodes(tree).find(node => node.type === 'main').props.children.filter(node => node?.type === 'section');
+    assert.deepEqual(sections.map(section => nodes(section).find(node => node.type === 'h2').props.children), ['내 투표 목록', '새 투표 만들기']);
+    const list = nodes(sections[0]).find(node => node.type === 'ul' && node.props.className === 'member-poll-list');
+    const form = nodes(sections[1]).find(node => node.type === 'form');
+    assert.ok(list); assert.ok(form);
+    assert.ok(nodes(tree).indexOf(list) < nodes(tree).indexOf(form), 'the poll list precedes the creation form in tree and focus order');
+    assert.equal(nodes(sections[0]).some(node => node.type === 'form'), false);
     assert.deepEqual(nodes(tree).filter(node => node.type === 'a').map(node => node.props.href), ['/admin/p/old-poll', '/admin/p/other-poll']);
     assert.deepEqual(nodes(tree).filter(node => node.type === 'a').map(node => node.props.children), ['보존된 첫 투표', '점심 메뉴']);
     assert.equal(named(tree, 'DestructiveAction'), undefined); assert.equal(button(tree, '삭제'), undefined);
@@ -596,6 +603,10 @@ test('poll list opens independent polls and creates once with a stable retry req
     setMemberCsrfToken('poll-csrf'); const first = submit({ preventDefault }); await submit({ preventDefault }); await first; tree = app.render();
     assert.equal(requests.filter(([, init]) => init.method === 'POST').length, 1);
     assert.equal(nodes(tree).find(node => node.type === 'input').props.value, '여행지'); assert.equal(button(tree, '투표 만들기').props.disabled, false);
+    const createNotice = nodes(tree).find(node => node.type?.name === 'Notice' && node.props.children === '잠시 후 다시 시도');
+    assert.equal(createNotice?.props.error, true, 'creation failures keep their live alert announcement');
+    assert.ok(nodes(nodes(tree).find(node => node.type === 'form')).includes(createNotice), 'creation failures stay inside the creation form');
+    assert.equal(nodes(nodes(tree).find(node => node.type === 'section')).includes(createNotice), false);
     fail = false; await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault }); tree = app.render();
     const posts = requests.filter(([, init]) => init.method === 'POST'); assert.equal(posts.length, 2);
     assert.equal(posts[0][1].body, posts[1][1].body); assert.equal(JSON.parse(posts[1][1].body).title, '여행지'); assert.ok(JSON.parse(posts[1][1].body).requestId);
@@ -765,9 +776,46 @@ test('host tab history is scoped to its poll and rejects invalid indexes while n
   } finally { restore(); }
 });
 
-test('poll list reloads failed reads and ends an expired member session without creating', async () => {
+test('poll list and creation errors stay in their sections and retry independently', async () => {
+  const restore = environment(); const requests = []; let reads = 0; let creates = 0;
+  const polls = Array.from({ length: 14 }, (_, i) => ({ slug: 'poll-' + i, title: '보존된 투표 ' + i, status: 'waiting' }));
+  globalThis.fetch = async (url, init) => {
+    requests.push([url, init.method]);
+    if (init.method === 'GET') { reads++; return reads < 3 ? Response.json({ error: reads === 1 ? '목록 연결 실패' : '목록 재시도 실패' }, { status: 503 }) : Response.json({ polls }); }
+    creates++; return Response.json({ error: creates === 1 ? '만들기 실패' : '만들기 재시도 실패' }, { status: 503 });
+  };
+  const onSessionEnded = () => { assert.fail('session remains active'); };
+  const app = mount(() => MemberPolls({ sessionError: '세션 오류 안내', onSessionEnded }));
+  const sections = tree => nodes(tree).find(node => node.type === 'main').props.children.filter(node => node?.type === 'section');
+  const notices = section => nodes(section).filter(node => node.type?.name === 'Notice').map(node => node.props.children).filter(Boolean);
+  const errors = tree => sections(tree).map(notices);
+  try {
+    app.render(); await settle(); let tree = app.render();
+    assert.deepEqual(errors(tree), [['세션 오류 안내', '목록 연결 실패'], []]);
+    nodes(tree).find(node => node.type === 'input').props.onChange({ target: { value: '새 투표' } }); tree = app.render();
+    await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault }); tree = app.render();
+    assert.deepEqual(errors(tree), [['세션 오류 안내', '목록 연결 실패'], ['만들기 실패']]);
+    button(tree, '다시 불러오기').props.onClick(); tree = app.render();
+    assert.deepEqual(errors(tree), [['세션 오류 안내'], ['만들기 실패']]);
+    assert.ok(nodes(sections(tree)[0]).some(node => node.props?.role === 'status'));
+    await settle(); tree = app.render();
+    assert.deepEqual(errors(tree), [['세션 오류 안내', '목록 재시도 실패'], ['만들기 실패']]);
+    const retry = nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault }); tree = app.render();
+    assert.deepEqual(errors(tree), [['세션 오류 안내', '목록 재시도 실패'], []]);
+    await retry; tree = app.render();
+    assert.deepEqual(errors(tree), [['세션 오류 안내', '목록 재시도 실패'], ['만들기 재시도 실패']]);
+    button(tree, '다시 불러오기').props.onClick(); await settle(); tree = app.render();
+    assert.deepEqual(errors(tree), [['세션 오류 안내'], ['만들기 재시도 실패']]);
+    assert.equal(nodes(sections(tree)[0]).filter(node => node.type === 'li').length, 14);
+    assert.equal(nodes(tree).find(node => node.type === 'input').props.value, '새 투표');
+    assert.deepEqual(requests, ['GET', 'POST', 'GET', 'POST', 'GET'].map(method => ['/api/members/polls', method]));
+    assert.deepEqual(globalThis.location.assignments, []);
+  } finally { app.close(); restore(); }
+});
+
+for (const status of [401, 403]) test(`poll list reloads failed reads and ends a ${status} member session without creating`, async () => {
   const restore = environment(); let calls = 0; let ended = 0;
-  globalThis.fetch = async () => { calls++; return calls === 1 ? Response.json({ error: '연결 실패' }, { status: 503 }) : Response.json({ error: '로그인 필요' }, { status: 401 }); };
+  globalThis.fetch = async () => { calls++; return calls === 1 ? Response.json({ error: '연결 실패' }, { status: 503 }) : Response.json({ error: '로그인 필요' }, { status }); };
   const onSessionEnded = () => { ended++; };
   const app = mount(() => MemberPolls({ onSettings() {}, onSessionEnded }));
   try {
@@ -972,6 +1020,7 @@ test('participant enters a name directly even with legacy restricted event metad
   try {
     app.render(); await settle(); let tree = app.render(); const text = JSON.stringify(tree);
     assert.ok(text.includes('참여할 이름')); assert.ok(!text.includes('등록된 이름')); assert.ok(!text.includes('명단'));
+    assert.ok(!text.includes('동명이인'));
     nodes(tree).find(node => node.type === 'input').props.onChange({ target: { value: '새 참여자' } }); tree = app.render();
     await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault }); tree = app.render();
     assert.deepEqual(requests.filter(([, init]) => init.method === 'POST').map(([url, init]) => [url, JSON.parse(init.body)]), [['/v/direct-poll/api/session', { name: '새 참여자' }]]);
