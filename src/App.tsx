@@ -227,7 +227,6 @@ function ParticipantApp() {
       {changingName && <button type="button" className="text-button" disabled={busy} onClick={() => { setChangingName(null); setName(''); setError(''); window.requestAnimationFrame(() => document.getElementById('ranked-vote-heading')?.focus()); }}>취소</button>}
     </form></section>
         : <section className="identity-bar"><div><strong>{data.participant.name}</strong> 님</div><div className="row"><button className="text-button" disabled={busy || submitting} onClick={() => { if (busy || submitting) return; setChangingName(data.participant?.id ?? null); setNotice(''); }}>이름 변경</button><button className="text-button" disabled={busy || submitting} onClick={logout}>로그아웃</button></div></section>;
-    // Like the blind app: the name entry stays a bordered card and the shell goes flat on small screens after entry.
     const entry = !data.participant && (!rankedActivity?.published || participantResults);
     return <div className={'participant-shell ballot-shell' + (entry ? '' : ' vote-participant')}>
     <SiteHeader title={eventTitle || siteTitle}/>
@@ -466,7 +465,7 @@ export function RankedResultList({ rows, onPhoto, method = 'full', nameEditor }:
     const ranks = rows.map(row => row.rank);
     const hasPhotos = rows.some(row => row.photoUrl);
     return <ol className="ranked-result-list" role="list" aria-label={method === 'winner' ? '와인별 순위와 득표수' : '와인별 순위와 총점'}>
-    {rows.map(row => <li className={'ranked-result-row' + candidatePhotoClass(row, hasPhotos)} key={row.candidateId}>
+    {rows.map(row => <li className={'ranked-result-row' + candidatePhotoClass(row, hasPhotos)} data-rank={row.rank} key={row.candidateId}>
       <strong className="ranked-result-rank">{rankLabel(row.rank, ranks)}</strong>
       <CandidatePhoto candidate={{ ...row, id: row.candidateId }} onPhoto={onPhoto} compact/>
       <div className="ranked-result-wine"><small>와인 {row.number}</small>{nameEditor ? nameEditor(row) : <strong>{row.name}</strong>}</div>

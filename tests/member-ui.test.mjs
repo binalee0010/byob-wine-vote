@@ -940,6 +940,7 @@ test('result lists keep tied ranks and scores without a repeated tie explanation
         const tree = app.render(); assert.ok(!JSON.stringify(tree).includes('같으면 공동 순위'));
         const list = named(tree, 'RankedResultList'); const result = list.type(list.props);
         assert.equal(result.props.role, 'list'); assert.equal(result.props['aria-label'], method === 'winner' ? '와인별 순위와 득표수' : '와인별 순위와 총점');
+        assert.deepEqual(result.props.children.map(row => row.props['data-rank']), [1, 1, 3]);
         assert.deepEqual(nodes(result).filter(node => node.props?.className === 'ranked-result-rank').map(node => node.props.children), ['공동 1위', '공동 1위', '3위']);
         assert.deepEqual(nodes(result).filter(node => node.props?.className === 'ranked-result-points').map(node => node.props.children), method === 'winner' ? ['1표', '1표', '0표'] : ['4점', '4점', '1점']);
       } finally { app.close(); }
