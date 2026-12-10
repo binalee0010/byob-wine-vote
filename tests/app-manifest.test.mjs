@@ -151,4 +151,6 @@ test('content-hashed scripts and styles are cached for a year; other files still
   for (const path of ['/assets/main.js', '/icon-192.png'])
     assert.equal((await worker.fetch(new Request(origin + path), env)).headers.get('Cache-Control'), 'public, max-age=0, must-revalidate', path);
   assert.equal((await worker.fetch(new Request(origin + '/startup.js'), env)).headers.get('Cache-Control'), 'no-store');
+  env.ASSETS.fetch = async () => new Response(null, { status: 304, headers: { 'Content-Type': 'text/javascript', 'Cache-Control': 'public, max-age=0, must-revalidate' } });
+  assert.equal((await worker.fetch(new Request(origin + '/assets/index-CE1QE6Lq.js', { headers: { 'If-None-Match': '"x"' } }), env)).headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
 });

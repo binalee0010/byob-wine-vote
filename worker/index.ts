@@ -877,8 +877,9 @@ async function photo(request: Request, env: Env, id: string) {
   if (!admin && a.status !== 'open') await resultAccess(request, env, a);
   const c = await env.DB.prepare('SELECT * FROM candidates WHERE id=?').bind(id).first<Candidate>(); if (!c?.object_key) fail(404, '사진이 없습니다.');
   // A browser that already holds this photo gets 304 after the same access checks instead of the whole image again.
-  const conditional = request.headers.has('If-None-Match') ? { onlyIf: new Headers({ 'If-None-Match': request.headers.get('If-None-Match')! }) } : undefined;
-  const object = await env.PHOTOS.get(c.object_key, conditional); if (!object) fail(404, '사진이 없습니다.');
+  const ifNoneMatch = request.headers.get('If-None-Match')?.trim() ?? '';
+  const validTags = ifNoneMatch === '*' || /^(?:W\/)?"[^"]*"(?:\s*,\s*(?:W\/)?"[^"]*")*$/.test(ifNoneMatch);
+  const object = await env.PHOTOS.get(c.object_key, validTags ? { onlyIf: new Headers({ 'If-None-Match': ifNoneMatch }) } : undefined); if (!object) fail(404, '사진이 없습니다.');
   const body = 'body' in object ? (object as R2ObjectBody).body : null;
   try {
     const current = await activity(env, 'byob');
@@ -1003,7 +1004,7 @@ async function assetResponse(request: Request, env: Env, path: string) {
   if (html && (versioned || path === '/startup.js')) {
     return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' } });
   }
-  if (versioned && response.status === 200 && !html && /^\/assets\/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/.test(path)) {
+  if (versioned && (response.status === 200 || response.status === 304) && !html && /^\/assets\/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/.test(path)) {
     // Vite names these files by content hash, so a browser can keep them without asking again.
     const headers = new Headers(response.headers);
     headers.set('Cache-Control', 'public, max-age=31536000, immutable');

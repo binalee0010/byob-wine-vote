@@ -21,6 +21,8 @@ test('candidate images validate bytes, deduplicate concurrent retries and lock a
     const photos = await local.mf.getR2Bucket('PHOTOS');
     assert.equal((await photos.list()).objects.length, 1);
     assert.equal((await anon(candidate.photoUrl)).status, 403);
+    const hidden = await local.mf.dispatchFetch(`https://vote.test${candidate.photoUrl}`, { headers: { 'If-None-Match': '*' } });
+    assert.equal(hidden.status, 403); assert.equal(hidden.headers.get('cache-control'), 'no-store');
     assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'open', revision: 0 })).status, 200);
     const response = await local.mf.dispatchFetch(`https://vote.test${candidate.photoUrl}`);
     assert.equal(response.status, 200);
@@ -33,6 +35,10 @@ test('candidate images validate bytes, deduplicate concurrent retries and lock a
     assert.equal(unchanged.status, 304);
     assert.equal((await unchanged.arrayBuffer()).byteLength, 0);
     assert.equal(unchanged.headers.get('cache-control'), 'private, no-cache');
+    for (const header of ['garbage', etag.replaceAll('"', ''), '"stale"']) {
+      const fresh = await local.mf.dispatchFetch(`https://vote.test${candidate.photoUrl}`, { headers: { 'If-None-Match': header } });
+      assert.equal(fresh.status, 200, header); assert.deepEqual(Buffer.from(await fresh.arrayBuffer()), PNG);
+    }
     const stale = await local.mf.dispatchFetch(`https://vote.test${candidate.photoUrl}`, { headers: { 'If-None-Match': '"stale"' } });
     assert.equal(stale.status, 200);
     assert.deepEqual(Buffer.from(await stale.arrayBuffer()), PNG);

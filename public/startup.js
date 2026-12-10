@@ -3,10 +3,13 @@
   try {
     const vote = location.pathname.match(/^\/v\/([^/]+)\/?$/);
     if (location.pathname.startsWith('/v/') && !vote) return;
+    // A password-reset link does not read the session first.
+    if (/(?:^|[?&#])reset=/.test(location.search + location.hash)) return;
     const url = vote ? '/v/' + vote[1] + '/api/bootstrap' : '/api/members/session';
-    const response = fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+    const controller = new AbortController();
+    const response = fetch(url, { cache: 'no-store', credentials: 'same-origin', signal: controller.signal });
     response.catch(() => {});
-    window.__byobPrefetch = { url, response };
+    window.__byobPrefetch = { url, response, at: Date.now(), abort: () => controller.abort() };
   } catch { /* The app loads its data itself. */ }
 })();
 (() => {
