@@ -3,6 +3,7 @@
   --ink: #202024;
   --muted: #706169;
   --line: #e5dce0;
+  --frame: #cfc5ca;
   --line-strong: #8a7d84;
   --soft: #f2edef;
   --wine: #7b283e;
@@ -92,8 +93,17 @@ select:disabled { opacity: 1; }
 textarea { resize: vertical; }
 input[type=radio] { flex: none; width: 44px; height: 44px; margin: 0; accent-color: var(--wine); }
 
-.panel { min-width: 0; }
+main .panel, .candidate-card {
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid var(--frame);
+  border-radius: 6px;
+  background: var(--paper);
+}
 .panel > h2, .panel > p.muted { margin-bottom: 16px; }
+.panel > p:last-child { margin-bottom: 0; }
+main .panel > .notice:first-child { margin-top: 0; }
+main .panel > .notice:last-child { margin-bottom: 0; }
 .notice { margin: 12px 0; color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
 .notice.error, .upload-status p { color: var(--wine-dark); font-weight: 700; }
 .badge { color: var(--muted); font-size: 13px; font-weight: 700; white-space: nowrap; }
@@ -102,13 +112,13 @@ input[type=radio] { flex: none; width: 44px; height: 44px; margin: 0; accent-col
 .submission.done, .rank-draft { color: var(--wine); font-weight: 700; }
 .loading { padding: 24px 0; color: var(--muted); }
 
-.participant-shell { max-width: 640px; margin: 0 auto; padding: 40px 32px 24px; overflow: visible; }
-.site-header, .login-panel h2 { padding-bottom: 12px; border-bottom: 1px solid var(--ink); }
+.participant-shell { --ballot-gutter: 20px; max-width: 640px; margin: 0 auto; padding: 40px 32px 24px; overflow: visible; }
+.site-header { padding-bottom: 12px; border-bottom: 1px solid var(--ink); }
 .site-title-link { color: inherit; text-decoration: none; }
 .site-title-link:hover { text-decoration: underline; }
 .ballot-shell main { display: grid; grid-template-columns: minmax(0, 1fr); }
-.ballot-shell .panel, .admin-shell .panel, .member-settings-dialog > .panel { padding: 14px 0 20px; }
-.ballot-shell main > section ~ section, .admin-shell .panel, .member-settings-dialog > .panel { border-top: 1px solid var(--ink); }
+.ballot-shell main > :is(.panel, .ballot-form),
+.admin-shell main > .panel:not(.login-panel) { margin-top: 16px; }
 .identity form { gap: 11px; }
 .input-action { display: flex; gap: 8px; }
 .identity .input-action > input { flex: 1; min-height: 52px; margin: 0; font-size: 18px; }
@@ -120,24 +130,20 @@ input[type=radio] { flex: none; width: 44px; height: 44px; margin: 0; accent-col
   flex-wrap: wrap;
   gap: 8px;
   padding: 6px 0;
+  border-bottom: 1px solid var(--ink);
   font-size: 14px;
   overflow-wrap: anywhere;
 }
 .identity-bar .row { margin-left: auto; }
 .ballot-status .row { margin-bottom: 6px; }
-.ballot-status > p.muted { margin-bottom: 0; }
 .answer-panel > .row { margin-bottom: 22px; }
 .results p, .member-email { overflow-wrap: anywhere; }
-.results > h2 { margin: 8px 0 16px; }
 .form-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 15px;
-  margin-top: 8px;
-  padding-top: 20px;
-  border-top: 1px solid var(--ink);
 }
 .form-footer > .notice { flex: 1 0 100%; }
 
@@ -157,6 +163,8 @@ input[type=radio] { flex: none; width: 44px; height: 44px; margin: 0; accent-col
   padding: 3px 0;
   border-bottom: 1px solid var(--line);
 }
+/* Inside a frame the last row ends on the frame line; selection and drag boxes keep all four sides. */
+:is(.rank-list, .ranked-result-list) > li:last-child:not(.selected, .rank-placeholder), .upload-row:last-child { border-bottom: 0; }
 .rank-row { grid-template-columns: 60px var(--rank-photo-width) minmax(0, 1fr) auto; height: var(--rank-row-height); }
 .rank-movable, .rank-grip.can-drag { cursor: grab; user-select: none; }
 .rank-grip.can-drag { touch-action: none; }
@@ -263,7 +271,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
 .member-polls fieldset > button { margin-top: 16px; }
 .member-settings-dialog { width: min(680px, calc(100% - 24px)); padding: 24px; overflow-y: auto; }
 .member-settings-dialog > .member-email { margin-top: 16px; }
-.member-settings-dialog > .panel { margin-top: 20px; }
+.member-settings-dialog > .panel { margin-top: 16px; padding: 14px 0 20px; border-top: 1px solid var(--line); }
 .member-request-list, .member-poll-list, .submission-status-list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .member-request-list { margin-top: 16px; }
 .member-request-list li, .member-poll-list li, .submission-status-list li {
@@ -305,7 +313,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
 @media (forced-colors: active) {
   .blind-admin-tabs button.active { border-bottom-color: ButtonText; text-decoration: underline; text-underline-offset: 4px; }
 }
-.admin-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px; }
+.admin-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .full-width, .progress-controls { grid-column: 1 / -1; }
 .progress-layout { align-items: start; }
 .progress-controls, .progress-settings .progress-fields { min-width: 0; }
@@ -319,7 +327,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
 .progress-layout #submission-status-heading { scroll-margin-top: 96px; }
 .progress-danger-zone { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 16px; }
 .activity-reset { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
-.destructive-panel { margin-top: 22px; }
+.destructive-panel { margin-top: 16px; }
 .progress-danger-zone > .destructive-panel { margin: 0; }
 .destructive-dialog { width: min(440px, calc(100% - 24px)); padding: 22px; }
 .destructive-dialog h2 { margin-bottom: 12px; }
@@ -339,7 +347,8 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
 .share-url { display: block; min-height: 44px; margin-bottom: 12px; padding: 10px 0; overflow-wrap: anywhere; }
 .participant-share .qr { flex-shrink: 0; width: 256px; height: auto; background: #fff; }
 .submission-status-list span { font-size: 14px; }
-.section-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 14px; margin: 24px 0; }
+.section-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 14px; margin: 16px 0; }
+.vote-results-panel > .section-heading { margin-top: 0; }
 .section-heading > span { color: var(--muted); font-size: 13px; }
 .login-panel { max-width: 420px; margin: 32px auto 80px; }
 .login-panel .primary { width: 100%; min-height: 52px; }
@@ -369,8 +378,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
 .upload-row.error strong { color: var(--wine); }
 
 .candidate-names-form { display: flex; flex-direction: column; gap: 16px; }
-.admin-candidates { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
-.candidate-card { min-width: 0; padding: 12px 0; border-top: 1px solid var(--line); }
+.admin-candidates { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .photo-button { position: relative; display: block; width: 100%; padding: 0; overflow: hidden; border: 0; border-radius: 2px; background: var(--soft); }
 .photo-button img { width: 100%; height: 160px; object-fit: contain; }
 .photo-button span { position: absolute; right: 8px; bottom: 8px; padding: 4px 8px; border-radius: 3px; background: var(--paper); font-size: 13px; }
@@ -396,16 +404,16 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
 html:has(:not([hidden]) > .candidate-names-form > .candidate-save-bar) { scroll-padding-bottom: calc(150px + env(safe-area-inset-bottom, 0px)); }
 
 @media (max-width: 1000px) {
-  .admin-grid { gap: 16px; }
   .admin-candidates { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 900px) {
   .progress-layout { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 650px) {
-  .participant-shell { padding-inline: 34px; }
+  .participant-shell { --ballot-gutter: 10px; padding-inline: var(--ballot-gutter); }
+  main .panel, .candidate-card { padding: 14px; }
   .member-login fieldset > .primary, .member-reset-result > .primary, .member-polls fieldset > .primary { width: 100%; min-height: 52px; }
-  .admin-shell { padding-inline: 16px; }
+  .admin-shell { padding-inline: 10px; }
   .admin-tabs { position: sticky; top: 0; z-index: 2; margin: 22px 0; }
   .blind-admin-tabs button { font-size: 14px; }
   .admin-candidates, .upload-row { grid-template-columns: minmax(0, 1fr); }
@@ -424,16 +432,13 @@ html:has(:not([hidden]) > .candidate-names-form > .candidate-save-bar) { scroll-
 @media (max-width: 650px), (hover: none) and (pointer: coarse) {
   .participant-shell { padding-top: 24px; }
   .participant-shell.vote-participant {
-    --ballot-gutter: 20px;
     width: 100%;
     max-width: 800px;
     margin: 0 auto;
     padding-inline: var(--ballot-gutter);
     overflow: visible;
   }
-  .ballot-shell main > .answer-panel { padding-bottom: 0; }
   .answer-panel > .row, .results > h2 { margin: 0 0 12px; }
-  .answer-panel > form { display: flex; flex-direction: column; gap: 12px; }
   .vote-results-panel > form { gap: 12px; }
   .vote-results-panel > .section-heading { margin: 0 0 8px; }
   .vote-results-panel > p.muted { margin-bottom: 12px; }
@@ -444,6 +449,7 @@ html:has(:not([hidden]) > .candidate-names-form > .candidate-save-bar) { scroll-
     display: block;
     margin: 0 calc(-1 * var(--ballot-gutter));
     padding: 12px var(--ballot-gutter) calc(12px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--ink);
     background: var(--paper);
   }
   .form-footer > button { width: 100%; }

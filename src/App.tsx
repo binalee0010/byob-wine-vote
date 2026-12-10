@@ -396,15 +396,28 @@ function AnswerForm({ activity, view, participant, onSaved, onRevisionChanged, s
         }
     }
     const disabled = busy || submitting || participantChanged || activity.status !== 'open';
-    return <section className="panel answer-panel ranked-answer"><div className="row spread"><h2 id="ranked-vote-heading" tabIndex={-1}>{activity.title}</h2><Status activity={activity}/></div><Notice error>{!detail ? error : ''}</Notice>{!detail ? <>{!error && <p>참여 내용을 불러오는 중이에요.</p>}{error && <button onClick={load}>다시 불러오기</button>}</> : <form onSubmit={submit}>
-    {activity.status !== 'open' && <Notice>참여가 마감되어 답변을 제출하거나 수정할 수 없어요.</Notice>}
-    {method === 'full' && <RankedBallot candidates={candidates} ranking={ranking} submitted={submitted} disabled={disabled} onMove={moveRank} onPhoto={setPhoto}/>}
-    {method === 'custom' && <CustomRankBallot candidates={candidates} ranking={ranking} rankPoints={rankPoints} disabled={disabled} onSelect={(id, place) => changeRanking(current => selectCustomRank(current, id, place, selectionCount))} onMove={moveRank} onDragMove={(id, place) => changeRanking(current => moveSelectedCandidateRank(current, id, place))} onPhoto={setPhoto}/>}
-    {method === 'winner' && <SingleWineBallot candidates={candidates} selectedId={ranking[0]} disabled={disabled} onSelect={id => changeRanking([id])} onPhoto={setPhoto}/>}
-    <div className="form-footer"><Notice error>{error}</Notice>
-    <Notice error>{pendingConfirmation ? '투표는 저장됐지만 제출 상태를 확인하지 못했습니다. 연결을 확인해 주세요.' : ''}</Notice>
-    {saved && <Notice>투표를 저장했습니다.</Notice>}
-    {submitted && !saved && !pendingConfirmation && <p className={'submission' + (edited ? '' : ' done')}>{edited ? '수정 중 · 아직 제출되지 않았습니다.' : '제출 완료'}</p>}<button className="primary" disabled={disabled || !ready}>{busy ? '제출 확인 중…' : (submitted ? '수정 내용 제출' : method === 'winner' ? '투표 제출' : '순위 제출')}</button></div></form>}<PhotoDialog photo={photo} onClose={() => setPhoto(null)}/></section>;
+    return <>
+      <form className="ballot-form" onSubmit={submit}>
+        <section className="panel answer-panel ranked-answer">
+          <div className="row spread"><h2 id="ranked-vote-heading" tabIndex={-1}>{activity.title}</h2><Status activity={activity}/></div>
+          <Notice error>{!detail ? error : ''}</Notice>
+          {!detail ? <>{!error && <p>참여 내용을 불러오는 중이에요.</p>}{error && <button type="button" onClick={load}>다시 불러오기</button>}</> : <>
+            {activity.status !== 'open' && <Notice>참여가 마감되어 답변을 제출하거나 수정할 수 없어요.</Notice>}
+            {method === 'full' && <RankedBallot candidates={candidates} ranking={ranking} submitted={submitted} disabled={disabled} onMove={moveRank} onPhoto={setPhoto}/>}
+            {method === 'custom' && <CustomRankBallot candidates={candidates} ranking={ranking} rankPoints={rankPoints} disabled={disabled} onSelect={(id, place) => changeRanking(current => selectCustomRank(current, id, place, selectionCount))} onMove={moveRank} onDragMove={(id, place) => changeRanking(current => moveSelectedCandidateRank(current, id, place))} onPhoto={setPhoto}/>}
+            {method === 'winner' && <SingleWineBallot candidates={candidates} selectedId={ranking[0]} disabled={disabled} onSelect={id => changeRanking([id])} onPhoto={setPhoto}/>}
+          </>}
+        </section>
+        {detail && <div className="form-footer">
+          <Notice error>{error}</Notice>
+          <Notice error>{pendingConfirmation ? '투표는 저장됐지만 제출 상태를 확인하지 못했습니다. 연결을 확인해 주세요.' : ''}</Notice>
+          {saved && <Notice>투표를 저장했습니다.</Notice>}
+          {submitted && !saved && !pendingConfirmation && <p className={'submission' + (edited ? '' : ' done')}>{edited ? '수정 중 · 아직 제출되지 않았습니다.' : '제출 완료'}</p>}
+          <button className="primary" disabled={disabled || !ready}>{busy ? '제출 확인 중…' : (submitted ? '수정 내용 제출' : method === 'winner' ? '투표 제출' : '순위 제출')}</button>
+        </div>}
+      </form>
+      <PhotoDialog photo={photo} onClose={() => setPhoto(null)}/>
+    </>;
 }
 export function SingleWineBallot({ candidates, selectedId, disabled, onSelect, onPhoto }: {
     candidates: Candidate[];
