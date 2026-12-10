@@ -10,7 +10,7 @@
     const response = fetch(url, { cache: 'no-store', credentials: 'same-origin', signal: controller.signal });
     response.catch(() => {});
     window.__byobPrefetch = { url, response, at: Date.now(), abort: () => controller.abort() };
-  } catch { /* The app loads its data itself. */ }
+  } catch (error) { /* The app loads its data itself. */ }
 })();
 (() => {
   const retryLink = document.getElementById('startup-retry');
