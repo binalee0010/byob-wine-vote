@@ -26,6 +26,16 @@ test('candidate images validate bytes, deduplicate concurrent retries and lock a
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'image/png');
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), PNG);
+    assert.equal(response.headers.get('cache-control'), 'private, no-cache');
+    const etag = response.headers.get('etag');
+    assert.ok(etag);
+    const unchanged = await local.mf.dispatchFetch(`https://vote.test${candidate.photoUrl}`, { headers: { 'If-None-Match': etag } });
+    assert.equal(unchanged.status, 304);
+    assert.equal((await unchanged.arrayBuffer()).byteLength, 0);
+    assert.equal(unchanged.headers.get('cache-control'), 'private, no-cache');
+    const stale = await local.mf.dispatchFetch(`https://vote.test${candidate.photoUrl}`, { headers: { 'If-None-Match': '"stale"' } });
+    assert.equal(stale.status, 200);
+    assert.deepEqual(Buffer.from(await stale.arrayBuffer()), PNG);
     assert.equal((await admin('/api/admin/candidates', 'POST', photo('Locked'))).status, 409);
     assert.equal((await admin(`/api/admin/candidates/${candidate.id}`, 'DELETE', { revision: 0 })).status, 409);
     await assert.rejects(local.db.prepare("UPDATE candidates SET name='Locked'").run(), /candidates_locked/);

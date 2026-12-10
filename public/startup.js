@@ -1,3 +1,14 @@
+// Start the first API read while the app script downloads; api() takes it once, and only for this exact URL.
+(() => {
+  try {
+    const vote = location.pathname.match(/^\/v\/([^/]+)\/?$/);
+    if (location.pathname.startsWith('/v/') && !vote) return;
+    const url = vote ? '/v/' + vote[1] + '/api/bootstrap' : '/api/members/session';
+    const response = fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+    response.catch(() => {});
+    window.__byobPrefetch = { url, response };
+  } catch { /* The app loads its data itself. */ }
+})();
 (() => {
   const retryLink = document.getElementById('startup-retry');
   const message = document.getElementById('startup-message');

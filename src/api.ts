@@ -36,6 +36,14 @@ export function isParticipantChanged(error: unknown) { return error instanceof A
 export function saveActivityAnswer(activity: Pick<Activity, 'id' | 'revision'>, expectedParticipantId: string, answer: { ranking: string[] }) {
   return api('/activities/' + activity.id + '/answer', 'PUT', { ...answer, revision: activity.revision, expectedParticipantId });
 }
+type Prefetch = { url: string; response: Promise<Response> };
+// startup.js starts the first read early; only the very first API call may use it, so a later read never gets a stale answer.
+function takePrefetch(url: string, method: string, data: unknown, headers: Record<string, string>) {
+  const holder = globalThis as unknown as { __byobPrefetch?: Prefetch };
+  const early = holder.__byobPrefetch;
+  delete holder.__byobPrefetch;
+  return early && method === 'GET' && data === undefined && !Object.keys(headers).length && early.url === url ? early.response : null;
+}
 export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 20000);
@@ -43,7 +51,10 @@ export async function api<T>(path: string, method = 'GET', data?: unknown): Prom
     const headers: Record<string, string> = {};
     if (data !== undefined && !(data instanceof FormData)) headers['Content-Type'] = 'application/json';
     if (memberCsrfToken && (path.startsWith('/admin/') || (method !== 'GET' && path.startsWith('/members/')))) headers['X-Member-CSRF'] = memberCsrfToken;
-    const response = await fetch(apiPath(path), { method, cache: method === 'GET' ? 'no-store' : undefined, credentials: 'same-origin', signal: controller.signal, headers, body: data === undefined ? undefined : data instanceof FormData ? data : JSON.stringify(data) });
+    const url = apiPath(path);
+    const early = takePrefetch(url, method, data, headers);
+    const aborted = new Promise<null>(resolve => controller.signal.addEventListener('abort', () => resolve(null), { once: true }));
+    const response = (early && await Promise.race([early.catch(() => null), aborted])) || await fetch(url, { method, cache: method === 'GET' ? 'no-store' : undefined, credentials: 'same-origin', signal: controller.signal, headers, body: data === undefined ? undefined : data instanceof FormData ? data : JSON.stringify(data) });
     const body = await response.json().catch(() => null) as { error?: string; code?: string } | null;
     if (!response.ok || body?.error) throw new ApiError(body?.error || '요청을 처리하지 못했습니다. 다시 시도해 주세요.', response.status, body?.code);
     if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.keys(body).length) throw new Error('Invalid API response');

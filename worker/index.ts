@@ -876,14 +876,18 @@ async function photo(request: Request, env: Env, id: string) {
   const admin = await session(request, env, 'admin');
   if (!admin && a.status !== 'open') await resultAccess(request, env, a);
   const c = await env.DB.prepare('SELECT * FROM candidates WHERE id=?').bind(id).first<Candidate>(); if (!c?.object_key) fail(404, '사진이 없습니다.');
-  const object = await env.PHOTOS.get(c.object_key); if (!object) fail(404, '사진이 없습니다.');
+  // A browser that already holds this photo gets 304 after the same access checks instead of the whole image again.
+  const conditional = request.headers.has('If-None-Match') ? { onlyIf: new Headers({ 'If-None-Match': request.headers.get('If-None-Match')! }) } : undefined;
+  const object = await env.PHOTOS.get(c.object_key, conditional); if (!object) fail(404, '사진이 없습니다.');
+  const body = 'body' in object ? (object as R2ObjectBody).body : null;
   try {
     const current = await activity(env, 'byob');
     if (current.revision !== a.revision) fail(403, '사진이 아직 공개되지 않았습니다.');
     if (admin) await requireAdmin(request, env);
     else if (current.status !== 'open') await resultAccess(request, env, current);
-  } catch (error) { await object.body.cancel(); throw error; }
-  return new Response(object.body, { headers: { 'Content-Type': c.content_type, 'Content-Disposition': 'inline', 'Cache-Control': 'no-store' } });
+  } catch (error) { await body?.cancel(); throw error; }
+  const headers = { 'Content-Type': c.content_type, 'Content-Disposition': 'inline', 'Cache-Control': 'private, no-cache', ETag: object.httpEtag };
+  return body ? new Response(body, { headers }) : new Response(null, { status: 304, headers });
 }
 async function participantLogin(request: Request, env: Env) {
   await rateLimit(request, env, 'participant', 120);
@@ -998,6 +1002,12 @@ async function assetResponse(request: Request, env: Env, path: string) {
   const html = response.headers.get('Content-Type')?.includes('text/html');
   if (html && (versioned || path === '/startup.js')) {
     return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' } });
+  }
+  if (versioned && response.status === 200 && !html && /^\/assets\/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/.test(path)) {
+    // Vite names these files by content hash, so a browser can keep them without asking again.
+    const headers = new Headers(response.headers);
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   }
   if (!html && path !== '/startup.js' && !roundedTouch) return response;
   const headers = new Headers(response.headers);
@@ -1136,7 +1146,8 @@ export default {
     headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     if (new URL(request.url).protocol === 'https:') headers.set('Strict-Transport-Security', 'max-age=31536000');
-    if (path.startsWith('/api/') || /^\/v\/[^/]+\/api\//.test(path)) { headers.set('Cache-Control','no-store'); headers.set('Pragma','no-cache'); }
+    const photoResponse = /^(?:\/v\/[^/]+)?\/api\/photos\//.test(path) && (response.status === 200 || response.status === 304);
+    if (!photoResponse && (path.startsWith('/api/') || /^\/v\/[^/]+\/api\//.test(path))) { headers.set('Cache-Control','no-store'); headers.set('Pragma','no-cache'); }
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   },
   async queue(batch: MessageBatch<unknown>, env: Env) {

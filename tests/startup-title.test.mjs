@@ -59,3 +59,17 @@ test('a failed module or preload reloads once by itself, then leaves the manual 
   const recovered = page(next.href); recovered.events.get('byob:mounted')();
   assert.deepEqual(recovered.historyChanges, ['https://vote.example.test/admin/p/poll?view=1#tab']);
 });
+
+test('startup starts only the first read of a vote or the member screens, never other addresses', () => {
+  const cases = { '/v/saved-poll': '/v/saved-poll/api/bootstrap', '/v/saved-poll/': '/v/saved-poll/api/bootstrap', '/': '/api/members/session', '/admin': '/api/members/session', '/v/saved-poll/extra': null, '/v/': null };
+  for (const [pathname, expected] of Object.entries(cases)) {
+    const calls = [], window = { addEventListener() {}, removeEventListener() {} };
+    runInNewContext(startup, {
+      URL, window, document: { getElementById: () => null }, location: { href: 'https://vote.example.test' + pathname, pathname },
+      fetch: (url, init) => { calls.push([url, init]); return Promise.resolve(new Response('{}')); },
+    });
+    if (expected === null) { assert.equal(calls.length, 0, pathname); assert.equal(window.__byobPrefetch, undefined); continue; }
+    assert.deepEqual(calls.map(([url, init]) => [url, init.cache, init.credentials]), [[expected, 'no-store', 'same-origin']], pathname);
+    assert.equal(window.__byobPrefetch.url, expected);
+  }
+});

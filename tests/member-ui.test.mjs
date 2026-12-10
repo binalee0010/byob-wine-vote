@@ -13,7 +13,7 @@ const bundle = await build({ stdin: { contents: `export {default as MemberPortal
   builder.onResolve({ filter: /^react\/jsx-runtime$/ }, ({ path }) => ({ path: pathToFileURL(require.resolve(path)).href, external: true }));
 } }] });
 const { MemberPortal, PasswordReset, MemberSettings, MembershipRequests, MemberPolls, candidateNameChanges, passwordChangeError, progressServerFields, progressDraftChanges, progressSettingsUpdate, submissionStatusText, api, apiPath, setMemberCsrfToken, setMemberWorkspaceSlug } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
-const uploadBundle = await build({ stdin: { contents: `export {default as Admin,sendPhoto,PasswordChange,Candidates,Participants,Progress,RankedResponses} from './Admin';export {default as App,PhotoDialog} from './App'; export {default as CandidatePhoto} from './CandidatePhoto';export {default as DestructiveAction} from './DestructiveAction';export {setMemberCsrfToken,setMemberWorkspaceSlug} from './api';`, resolveDir: fileURLToPath(new URL('../src', import.meta.url)), loader: 'tsx' }, bundle: true, write: false, format: 'esm', platform: 'browser', plugins: [{ name: 'legacy-test-hooks', setup(builder) {
+const uploadBundle = await build({ stdin: { contents: `export {default as Admin,sendPhoto,PasswordChange,Candidates,Participants,Progress,RankedResponses} from './Admin';export {default as App,PhotoDialog,loadPortal} from './App'; export {default as CandidatePhoto} from './CandidatePhoto';export {default as DestructiveAction} from './DestructiveAction';export {setMemberCsrfToken,setMemberWorkspaceSlug} from './api';`, resolveDir: fileURLToPath(new URL('../src', import.meta.url)), loader: 'tsx' }, bundle: true, write: false, format: 'esm', platform: 'browser', plugins: [{ name: 'legacy-test-hooks', setup(builder) {
   builder.onResolve({ filter: /^qrcode$/ }, () => ({ path: 'qr', namespace: 'test' }));
   builder.onLoad({ filter: /^qr$/, namespace: 'test' }, () => ({ contents: `export default {toDataURL:async value=>{globalThis.memberQrCalls?.push(value);return 'data:image/png;base64,c2hvcnQ='}}` }));
   builder.onResolve({ filter: /^react$/ }, () => ({ path: 'hooks', namespace: 'test' }));
@@ -21,6 +21,7 @@ const uploadBundle = await build({ stdin: { contents: `export {default as Admin,
   builder.onResolve({ filter: /^react\/jsx-runtime$/ }, ({ path }) => ({ path: pathToFileURL(require.resolve(path)).href, external: true }));
 } }] });
 const uploadApi = await import('data:text/javascript;base64,' + Buffer.from(uploadBundle.outputFiles[0].text).toString('base64'));
+await uploadApi.loadPortal();
 const nodes = tree => !tree || typeof tree !== 'object' ? [] : Array.isArray(tree) ? tree.flatMap(nodes) : [tree, ...nodes(tree.props?.children)];
 const button = (tree, label) => nodes(tree).find(node => node.type === 'button' && node.props.children === label);
 const named = (tree, name) => nodes(tree).find(node => node.type?.name === name);

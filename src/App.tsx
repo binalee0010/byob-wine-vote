@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type SetStateAction } from 'react';
 import { api, apiPath, ApiError, isParticipantChanged, participantChangedMessage, pollWhileVisible, saveActivityAnswer, statusText, type Activity, type Bootstrap, type ByobResult, type Candidate, type Detail, type Id, type Participant, type Results, type VotingMethod } from './api';
-import MemberPortal from './MemberPortal';
-import Admin from './Admin';
 import { rankLabel, submissionStatusText } from './format';
 import { isCompleteRanking, moveCandidateRank, moveSelectedCandidateRank, selectCustomRank } from './forms';
 import RankedBallot from './RankedBallot';
@@ -9,6 +7,12 @@ import CandidatePhoto, { candidatePhotoClass } from './CandidatePhoto';
 import { siteTitle } from './branding';
 import { Notice, SiteHeader } from './SiteChrome';
 export { Notice };
+// Participants open /v/... on phones, so host and member screens load as a separate chunk; main.tsx awaits it before the first render.
+let portal: { MemberPortal: typeof import('./MemberPortal').default; Admin: typeof import('./Admin').default } | null = null;
+export async function loadPortal() {
+    const [member, admin] = await Promise.all([import('./MemberPortal'), import('./Admin')]);
+    portal = { MemberPortal: member.default, Admin: admin.default };
+}
 export function Status({ activity }: {
     activity: Activity;
 }) { return <span className={'badge ' + activity.status}>{statusText[activity.status]}</span>; }
@@ -35,6 +39,8 @@ export default function App() {
     if (/^\/v\/[^/]+\/?$/.test(location.pathname)) return <ParticipantApp />;
     // The server answers any other address under /v/ with the app and a 404, so it is a vote that does not exist, not the host login.
     if (location.pathname.startsWith('/v/')) return missingVote;
+    if (!portal) throw new Error('loadPortal() must finish before the member screens render');
+    const { MemberPortal, Admin } = portal;
     if (standalone) return location.pathname.startsWith('/admin') ? <Admin /> : <ParticipantApp />;
     return <MemberPortal onStandalone={useStandalone}/>;
 }
