@@ -139,3 +139,18 @@ for (const method of ['GET', 'HEAD']) test(`${method}: rounded 304 responses ret
     assert.equal(await response.text(), '');
   }
 });
+
+test('content-hashed scripts and styles are cached for a year; other files still revalidate', async () => {
+  const { env } = environment();
+  env.ASSETS.fetch = async request => {
+    const path = new URL(request.url).pathname;
+    return new Response('x', { headers: { 'Content-Type': path.endsWith('.css') ? 'text/css' : path.endsWith('.js') ? 'text/javascript' : 'image/png', 'Cache-Control': 'public, max-age=0, must-revalidate' } });
+  };
+  for (const path of ['/assets/index-CE1QE6Lq.js', '/assets/Admin-HfoqAEWl.js', '/assets/index-BXs1JidF.css'])
+    assert.equal((await worker.fetch(new Request(origin + path), env)).headers.get('Cache-Control'), 'public, max-age=31536000, immutable', path);
+  for (const path of ['/assets/main.js', '/icon-192.png'])
+    assert.equal((await worker.fetch(new Request(origin + path), env)).headers.get('Cache-Control'), 'public, max-age=0, must-revalidate', path);
+  assert.equal((await worker.fetch(new Request(origin + '/startup.js'), env)).headers.get('Cache-Control'), 'no-store');
+  env.ASSETS.fetch = async () => new Response(null, { status: 304, headers: { 'Content-Type': 'text/javascript', 'Cache-Control': 'public, max-age=0, must-revalidate' } });
+  assert.equal((await worker.fetch(new Request(origin + '/assets/index-CE1QE6Lq.js', { headers: { 'If-None-Match': '"x"' } }), env)).headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+});

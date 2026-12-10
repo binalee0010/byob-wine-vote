@@ -1,3 +1,17 @@
+// Start the first API read while the app script downloads; api() takes it once, and only for this exact URL.
+(() => {
+  try {
+    const vote = location.pathname.match(/^\/v\/([^/]+)\/?$/);
+    if (location.pathname.startsWith('/v/') && !vote) return;
+    // A password-reset link does not read the session first.
+    if (/(?:^|[?&#])reset=/.test(location.search + location.hash)) return;
+    const url = vote ? '/v/' + vote[1] + '/api/bootstrap' : '/api/members/session';
+    const controller = new AbortController();
+    const response = fetch(url, { cache: 'no-store', credentials: 'same-origin', signal: controller.signal });
+    response.catch(() => {});
+    window.__byobPrefetch = { url, response, at: Date.now(), abort: () => controller.abort() };
+  } catch (error) { /* The app loads its data itself. */ }
+})();
 (() => {
   const retryLink = document.getElementById('startup-retry');
   const message = document.getElementById('startup-message');
