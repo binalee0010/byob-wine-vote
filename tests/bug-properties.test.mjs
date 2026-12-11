@@ -134,7 +134,8 @@ test('names stay one person with at most one ballot through any sequence of entr
             }
           }
         }
-        // After every step: one roster row per name, and the host's count matches the roster's marks.
+        // After every step: one roster row per name (the schema enforces it; kept as a statement of the rule), and the host's
+        // count matches the roster's marks.
         const after = await state();
         const keys = after.participants.map(person => key(person.name));
         assert.equal(new Set(keys).size, keys.length, `one roster row per name: ${keys}`);
@@ -219,7 +220,15 @@ test('wrong passwords from other networks cannot lock out a member while the add
       if (sameWindow) assert.ok(budget <= 40, `the address got ${budget} checked tries`);
       const member = await client(local.mf)('/api/members/login', 'POST', { email: address, password: secret }, net(8));
       if (budget < 40) assert.equal(member.status, 200, `locked out after ${attempts.length} wrong tries: ${JSON.stringify(member.body)}`);
-    }), { ...runs(6), endOnFailure: true });
+    }), { ...runs(6),
+      // Always also check the two decisive shapes: one network spent past its cap followed by tries from six others
+      // (blocked tries must not use the address budget), and seven networks at their cap (the address-wide cap binds).
+      examples: [
+        [[...Array(12).fill(0), ...Array.from({ length: 35 }, (_, at) => 1 + at % 6)]],
+        [Array.from({ length: 56 }, (_, at) => at % 7)],
+      ],
+      // A failing run of up to 70 tries is reported unshrunk: shrinking it replays every login and takes many minutes.
+      endOnFailure: true });
   } finally { await local.mf.dispose(); }
 });
 
@@ -317,6 +326,6 @@ test('a wine registration reset keeps the chosen result audience', async () => {
           }
         }
       }
-    }), runs(12));
+    }), { ...runs(12), examples: [[[{ kind: 'audience', visibility: 'public' }, { kind: 'wine' }, { kind: 'reset', stale: false }]]] });
   } finally { await local.mf.dispose(); }
 });
