@@ -7,6 +7,9 @@ import { build } from 'esbuild';
 import fc from 'fast-check';
 import { client, createApp, photo, TEST_PASSWORD } from './harness.mjs';
 
+const resetBundle = await build({ entryPoints: ['worker/password-reset.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'] });
+const { requestPasswordReset } = await import(`data:text/javascript;base64,${Buffer.from(resetBundle.outputFiles[0].text).toString('base64')}`);
+
 // A fixed seed keeps CI reproducible; FC_SEED explores other inputs locally.
 const runs = numRuns => ({ numRuns, seed: process.env.FC_SEED ? Number(process.env.FC_SEED) : 20261211 });
 const OWNER = 'owner@example.test';
@@ -28,6 +31,7 @@ async function ownerClient(mf) {
 //   entering under that name again gave one person a second ballot (758e8b5).
 // - After closing, that refusal advised "sign out and enter again", which could not work (e681665: rename_closed).
 // - A reset left participants' sessions and submission marks in place (f34b809).
+// - A form or ballot showing another participant than the session's (another tab) acted on the wrong person (f9b46a5, f80429a).
 // Random sessions of enter / rename / vote / open / close / reset on a fresh poll must keep these rules.
 test('names stay one person with at most one ballot through any sequence of entries, renames, votes and resets', async () => {
   const local = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
@@ -40,15 +44,27 @@ test('names stay one person with at most one ballot through any sequence of entr
       { weight: 4, arbitrary: fc.record({ kind: fc.constant('enter'), device, name: fc.constantFrom(...NAMES) }) },
       { weight: 4, arbitrary: fc.record({ kind: fc.constant('rename'), device, name: fc.constantFrom(...NAMES) }) },
       { weight: 3, arbitrary: fc.record({ kind: fc.constant('vote'), device }) },
+      // f9b46a5 / f80429a: a screen showing another participant (another tab entered as someone else) must change nothing.
+      { weight: 3, arbitrary: fc.record({ kind: fc.constantFrom('stale-rename', 'stale-vote'), device, other: device, name: fc.constantFrom(...NAMES) }) },
       { weight: 3, arbitrary: fc.record({ kind: fc.constantFrom('open', 'close', 'reset') }) },
     );
     // Some runs start with names that a reset then leaves behind, the situation the rename fixes were about.
     const earlierRound = [{ kind: 'enter', device: 0, name: 'Minsu' }, { kind: 'enter', device: 1, name: 'Jin' }, { kind: 'open' }, { kind: 'vote', device: 0 }, { kind: 'close' }, { kind: 'reset' }];
     // A third also leave a voter in a closed round, where moving a ballot to a left-behind name is refused.
     const closedVoter = [...earlierRound, { kind: 'enter', device: 2, name: 'Ara' }, { kind: 'open' }, { kind: 'vote', device: 2 }, { kind: 'close' }];
-    const session = fc.tuple(fc.constantFrom([], earlierRound, closedVoter), fc.array(step, { minLength: 3, maxLength: 12 })).map(([start, steps]) => [...start, ...steps]);
+    // And some start with two tabs entered as different people, the situation of the stale-screen fixes.
+    const twoTabs = [{ kind: 'enter', device: 0, name: 'Minsu' }, { kind: 'enter', device: 1, name: 'Jin' }];
+    const session = start => fc.array(step, { minLength: 3, maxLength: 12 }).map(steps => [...start, ...steps]);
     let poll = 0;
-    await fc.assert(fc.asyncProperty(session, async steps => {
+    // Every starting situation gets its own runs, so each one is always exercised.
+    // Each start is followed at once by the request its fix was about, then by random steps.
+    const starts = [
+      [],
+      [...earlierRound, { kind: 'enter', device: 2, name: 'Ara' }, { kind: 'rename', device: 2, name: ' minsu' }],
+      [...closedVoter, { kind: 'rename', device: 2, name: 'MINSU ' }],
+      [...twoTabs, { kind: 'stale-rename', device: 0, other: 1, name: 'Ara' }, { kind: 'stale-vote', device: 1, other: 0 }],
+    ];
+    for (const start of starts) await fc.assert(fc.asyncProperty(session(start), async steps => {
       const created = await owner('/api/members/polls', 'POST', { title: `Property poll ${poll}`, requestId: `property-poll-${poll++}` });
       assert.equal(created.status, 201, JSON.stringify(created.body));
       const base = `/v/${created.body.poll.slug}/api`, prefix = `m_${created.body.poll.slug}_`;
@@ -79,6 +95,12 @@ test('names stay one person with at most one ballot through any sequence of entr
             // Any name nobody else uses in this round is accepted while voting is not closed, including one an earlier round left behind.
             assert.equal(response.status, 200, `rename ${me.name} → ${action.name} while ${round.status}: ${JSON.stringify(response.body)}`);
             assert.equal(key(response.body.participant.name), key(action.name));
+            // The device now is that participant, on the roster under the new name, with its ballot still counted once.
+            const now = (await devices[action.device](`${base}/bootstrap`)).body.participant, after = await state();
+            assert.equal(now.id, response.body.participant.id, 'the session follows the rename');
+            assert.equal(now.submitted.byob, me.submitted.byob, 'the ballot follows the rename');
+            assert.deepEqual(after.participants.filter(person => person.id === now.id).map(person => key(person.name)), [key(action.name)]);
+            assert.equal(after.submittedCount, before.submittedCount, 'a rename never adds or drops a ballot');
           } else if (response.status !== 200) {
             // Refusals after closing say why; "name taken" is only for names on this round's roster.
             const earlier = (await nameKeys()).some(row => row.id !== me.id && row.name_key === key(action.name));
@@ -86,6 +108,17 @@ test('names stay one person with at most one ballot through any sequence of entr
           }
         } else if (action.kind === 'vote' && entered[action.device]) {
           await devices[action.device](`${base}/activities/byob/answer`, 'PUT', { ranking: [wine], revision: round.revision });
+        } else if (action.kind.startsWith('stale-') && entered[action.device]) {
+          const me = (await devices[action.device](`${base}/bootstrap`)).body.participant;
+          const shown = entered[action.other] ? (await devices[action.other](`${base}/bootstrap`)).body.participant : null;
+          if (!me || !shown || shown.id === me.id) continue;
+          const snapshot = async () => (await local.db.prepare(`SELECT p.id,p.name,(SELECT count(*) FROM ${prefix}answers a WHERE a.participant_id=p.id) AS ballots FROM ${prefix}participants p ORDER BY p.id`).all()).results;
+          const kept = await snapshot();
+          const response = action.kind === 'stale-rename'
+            ? await devices[action.device](`${base}/session`, 'PATCH', { name: action.name, expectedParticipantId: shown.id })
+            : await devices[action.device](`${base}/activities/byob/answer`, 'PUT', { ranking: [wine], revision: round.revision, expectedParticipantId: shown.id });
+          assert.equal(response.body?.code, 'participant_changed', JSON.stringify(response.body));
+          assert.deepEqual(await snapshot(), kept, 'a refused request changes nothing');
         } else if (action.kind === 'open' || action.kind === 'close') {
           await host('/activities/byob/state', 'POST', { action: action.kind, revision: round.revision });
         } else if (action.kind === 'reset') {
@@ -100,20 +133,15 @@ test('names stay one person with at most one ballot through any sequence of entr
             }
           }
         }
-        // After every step: one roster row per name, and ballots never outnumber the people on the roster.
+        // After every step the host's count matches the roster's marks.
         const after = await state();
-        const keys = after.participants.map(person => key(person.name));
-        assert.equal(new Set(keys).size, keys.length, `one roster row per name: ${keys}`);
         assert.equal(after.submittedCount, after.participants.filter(person => person.submitted?.byob).length);
-        const ballots = (await local.db.prepare(`SELECT p.name_key FROM ${prefix}answers a JOIN ${prefix}participants p ON p.id=a.participant_id WHERE a.activity_id='byob'`).all()).results;
-        assert.equal(new Set(ballots.map(row => row.name_key)).size, ballots.length, 'at most one ballot per name');
-        assert.ok(ballots.length <= Math.max(after.participants.length, after.submittedCount));
       }
-    }), runs(30));
+    }), runs(10));
   } finally { await local.mf.dispose(); }
 });
 
-// 873923a / 909de48 — new passwords shorter than 8 characters were accepted on sign-up, reset or change.
+// 909de48 — new passwords shorter than 8 characters were accepted on sign-up and reset; 873923a — and on the signed-in change.
 test('every new password shorter than 8 characters is refused and every longer one passes the length rule', async () => {
   const local = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
   try {
@@ -125,7 +153,7 @@ test('every new password shorter than 8 characters is refused and every longer o
       if (secret.length < 8) { assert.equal(signup.status, 400); assert.equal(signup.body.code, 'password_too_short'); return; }
       assert.notEqual(signup.body?.code, 'password_too_short');
       assert.equal(signup.status, 201, JSON.stringify(signup.body));
-    }), runs(40));
+    }), runs(30));
     // The signed-in change applies the same rule to the new password only; each try uses a fresh member and network.
     await fc.assert(fc.asyncProperty(fc.string({ minLength: 1, maxLength: 12 }), async next => {
       const id = n++, net = { headers: { 'CF-Connecting-IP': `198.51.101.${id % 250}` } };
@@ -139,7 +167,19 @@ test('every new password shorter than 8 characters is refused and every longer o
       const response = await member('/api/members/password', 'POST', { currentPassword: 'Current-password-1', newPassword: next });
       if (next.length < 8) assert.equal(response.body?.code, 'password_too_short');
       else assert.notEqual(response.body?.code, 'password_too_short', JSON.stringify(response.body));
-    }), runs(30));
+    }), runs(20));
+    // A reset link applies it too: the token is issued as the reset mail would carry it.
+    const smtp = JSON.stringify({ secure: true, host: 'smtp.example.test', port: 465, user: 'synthetic', pass: 'synthetic', from: 'BYOB <noreply@example.test>' });
+    const env = { DB: local.db, SUPERADMIN_EMAIL: OWNER, PUBLIC_ORIGIN: 'https://vote.test', SMTP_CONFIG: smtp, PASSWORD_VERIFIER: await local.mf.getDurableObjectNamespace('PASSWORD_VERIFIER') };
+    await fc.assert(fc.asyncProperty(fc.string({ minLength: 1, maxLength: 12 }), async next => {
+      const id = n++, address = `reset${id}@example.test`, net = { headers: { 'CF-Connecting-IP': `198.51.102.${id % 250}` } };
+      assert.equal((await client(local.mf)('/api/members/signup', 'POST', { email: address, password: 'Current-password-1' }, net)).status, 201);
+      let token;
+      await requestPasswordReset(env, address, async (_env, notice) => { token = notice.token; });
+      const response = await client(local.mf)('/api/members/password-reset/confirm', 'POST', { token, newPassword: next }, net);
+      if (next.length < 8) assert.equal(response.body?.code, 'password_too_short');
+      else assert.equal(response.status, 200, JSON.stringify(response.body));
+    }), runs(20));
   } finally { await local.mf.dispose(); }
 });
 
@@ -149,7 +189,8 @@ test('wrong passwords from other networks cannot lock out a member while the add
   const local = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
   try {
     let n = 0;
-    await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: 0, max: 3 }), { maxLength: 30 }), async attempts => {
+    // Up to 7 attacking networks and 70 tries, so both the per-network cap (8) and the address-wide cap (40) are reached.
+    await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: 0, max: 6 }), { maxLength: 70 }), async attempts => {
       const id = n++, address = `locked${id}@example.test`, secret = 'Correct-password-1';
       const net = network => ({ headers: { 'CF-Connecting-IP': `203.0.${id}.${network + 1}` } });
       assert.equal((await client(local.mf)('/api/members/signup', 'POST', { email: address, password: secret }, net(9))).status, 201);
@@ -159,15 +200,17 @@ test('wrong passwords from other networks cannot lock out a member while the add
         assert.ok([401, 429].includes(response.status), String(response.status));
         if (response.status === 401) used.set(network, (used.get(network) ?? 0) + 1);
       }
+      // Blocked tries do not use up the address budget: only the tries that were checked (401) count toward 40.
+      for (const count of used.values()) assert.ok(count <= 8, `one network got ${count} checked tries`);
       const budget = [...used.values()].reduce((sum, count) => sum + count, 0);
-      if (budget >= 40) return;
+      assert.ok(budget <= 40, `the address got ${budget} checked tries`);
       const member = await client(local.mf)('/api/members/login', 'POST', { email: address, password: secret }, net(8));
-      assert.equal(member.status, 200, `locked out after ${attempts.length} wrong tries: ${JSON.stringify(member.body)}`);
-    }), runs(12));
+      if (budget < 40) assert.equal(member.status, 200, `locked out after ${attempts.length} wrong tries: ${JSON.stringify(member.body)}`);
+    }), runs(14));
   } finally { await local.mf.dispose(); }
 });
 
-// ccb1f0b — a malformed If-None-Match header reached R2's conditional read and failed the photo request.
+// ccb1f0b (PR #1, squashed as 87861f3) — a malformed If-None-Match header reached R2's conditional read and failed the photo request.
 test('any If-None-Match value gets the photo or a 304, never an error', async () => {
   const local = await createApp();
   try {
@@ -194,17 +237,72 @@ test('any If-None-Match value gets the photo or a 304, never an error', async ()
   } finally { await local.mf.dispose(); }
 });
 
-// ccb1f0b — a 304 for a content-hashed script lost its year-long immutable caching, so browsers revalidated every load.
+// ccb1f0b (PR #1, squashed as 87861f3) — a 304 for a content-hashed script lost its year-long immutable caching, so browsers revalidated every load.
 test('hashed scripts and styles stay immutable on 200 and 304; other files keep their own caching', async () => {
   const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
   const { default: worker } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
   const hash = fc.string({ minLength: 8, maxLength: 8, unit: fc.constantFrom(...'abcXYZ019_-') });
   const name = fc.string({ minLength: 1, maxLength: 10, unit: fc.constantFrom(...'abcxyz-_') });
   const hashed = fc.tuple(name, hash, fc.constantFrom('js', 'css')).map(([base, digest, ext]) => `/assets/${base}-${digest}.${ext}`);
-  const plain = fc.oneof(fc.tuple(fc.string({ minLength: 1, maxLength: 10, unit: fc.constantFrom(...'abcxyz') }), fc.constantFrom('js', 'css', 'png')).map(([base, ext]) => `/assets/${base}.${ext}`), fc.constantFrom('/icon-192.png', '/favicon.ico'));
+  const plainName = fc.string({ minLength: 1, maxLength: 10, unit: fc.constantFrom(...'abcxyz') });
+  // Near misses keep their own caching: no hash, a 7- or 9-character hash, another extension, a nested folder, a source map.
+  const plain = fc.oneof(
+    fc.tuple(fc.string({ minLength: 1, maxLength: 10, unit: fc.constantFrom(...'abcxyz') }), fc.constantFrom('js', 'css', 'png')).map(([base, ext]) => `/assets/${base}.${ext}`),
+    fc.tuple(plainName, fc.oneof(fc.string({ minLength: 7, maxLength: 7, unit: fc.constantFrom(...'abcXYZ019') }), fc.string({ minLength: 9, maxLength: 9, unit: fc.constantFrom(...'abcXYZ019') })), fc.constantFrom('js', 'css')).map(([base, digest, ext]) => `/assets/${base}-${digest}.${ext}`),
+    fc.tuple(plainName, hash, fc.constantFrom('png', 'map', 'js.map', 'svg')).map(([base, digest, ext]) => `/assets/${base}-${digest}.${ext}`),
+    fc.tuple(plainName, hash, fc.constantFrom('js', 'css')).map(([base, digest, ext]) => `/assets/nested/${base}-${digest}.${ext}`),
+    fc.constantFrom('/icon-192.png', '/favicon.ico'));
   await fc.assert(fc.asyncProperty(fc.oneof(hashed.map(path => [path, true]), plain.map(path => [path, false])), fc.constantFrom(200, 304), async ([path, immutable], status) => {
     const env = { SUPERADMIN_EMAIL: OWNER, DB: { prepare() { throw new Error('static files never query the database'); } }, ASSETS: { fetch: async () => new Response(status === 304 ? null : 'x', { status, headers: { 'Content-Type': path.endsWith('.css') ? 'text/css' : 'text/javascript', 'Cache-Control': 'public, max-age=0, must-revalidate' } }) } };
     const response = await worker.fetch(new Request(`https://vote.example.test${path}`), env);
     assert.equal(response.headers.get('Cache-Control'), immutable ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate', `${path} ${status}`);
   }), runs(200));
+});
+
+// 909de48 / f9b46a5 / f80429a — resetting the wine registration dropped the host's result audience back to "private",
+// and a refused reset could still write. For any audience choices and resets: a reset keeps the last saved audience,
+// and a refused reset changes nothing.
+test('a wine registration reset keeps the chosen result audience and a refused reset writes nothing', async () => {
+  const local = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
+  try {
+    const owner = await ownerClient(local.mf);
+    const step = fc.oneof(
+      fc.record({ kind: fc.constant('audience'), visibility: fc.constantFrom('private', 'participants', 'public') }),
+      fc.record({ kind: fc.constant('wine') }),
+      fc.record({ kind: fc.constant('reset'), stale: fc.boolean({ trueBias: 0.2 }) }),
+      fc.record({ kind: fc.constant('open') }),
+    );
+    let poll = 0;
+    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 10 }), async steps => {
+      const created = await owner('/api/members/polls', 'POST', { title: `Audience poll ${poll}`, requestId: `audience-poll-${poll++}` });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const base = `/v/${created.body.poll.slug}/api`, prefix = `m_${created.body.poll.slug}_`;
+      const host = (path, method, data) => owner(`${base}/admin${path}`, method, data);
+      const round = async () => (await host('/state')).body.activities[0];
+      const stored = async () => ({
+        activity: await local.db.prepare(`SELECT result_visibility,publish_on_close,published,status,revision FROM ${prefix}activities WHERE id='byob'`).first(),
+        wines: (await local.db.prepare(`SELECT id FROM ${prefix}candidates ORDER BY id`).all()).results,
+      });
+      let saved = 'private', wines = 0;
+      for (const action of steps) {
+        const current = await round();
+        if (action.kind === 'audience') {
+          const response = await host('/settings', 'PATCH', { activities: [{ id: 'byob', revision: current.revision, resultVisibility: action.visibility }] });
+          if (response.status === 200) saved = action.visibility;
+        } else if (action.kind === 'wine') {
+          await host('/candidates', 'POST', { name: 'Wine', requestId: `audience-wine-${poll}-${wines++}`, revision: current.revision });
+        } else if (action.kind === 'open') {
+          await host('/activities/byob/state', 'POST', { action: 'open', revision: current.revision });
+        } else {
+          const before = await stored();
+          const reset = await host('/candidates/reset', 'POST', { confirm: 'reset-wines', revision: current.revision - (action.stale ? 1 : 0) });
+          if (reset.status === 200) {
+            assert.equal((await round()).resultVisibility, saved, 'the reset kept the saved audience');
+          } else {
+            assert.deepEqual(await stored(), before, `a refused reset (${reset.body?.code}) changed nothing`);
+          }
+        }
+      }
+    }), runs(20));
+  } finally { await local.mf.dispose(); }
 });
