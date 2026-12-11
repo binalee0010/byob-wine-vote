@@ -7,3 +7,6 @@ coverage/
 *.log
 .deploy-existing.json
 wrangler.*.local.jsonc
+
+# TLC model-checker state files
+formal/states/

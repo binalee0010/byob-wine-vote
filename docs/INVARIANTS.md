@@ -1,0 +1,55 @@
+# BYOB vote invariants
+
+What the code silently relies on, how each rule is enforced, and how it was checked. "Proved" means a model
+checker or solver covered every case of the stated model; "explored" means seeded random walks over the real
+Worker checked it after every step; neither is a proof for unbounded inputs unless it says so.
+
+| # | Invariant | Enforced by | Status | Evidence |
+|---|-----------|-------------|--------|----------|
+| B1 | Every stored ballot lists distinct, existing candidates, exactly as many as the method asks (1 / number of custom points / all) | `byob_candidate_insert/update` triggers, candidate and method locks after start, `activity_reset_clear` | Proved (model), explored (code) | `formal/ByobRound.tla` `BallotsValid`; `tests/invariants.test.mjs` |
+| B2 | Total points = ballots × weight of one ballot (1, sum of points, n(n+1)/2) | follows from B1 and `rankedCandidateSql` | Explored | `tests/invariants.test.mjs` checks the admin tally every step |
+| B3 | Rank = 1 + number of candidates with strictly more points (ties share a rank, ranks in 1..n) | `rankRows` | Proved for up to 8 candidates with any scores and any tie order; general proof below | `formal/ranking.py`; walks check real responses |
+| B4 | published ⇒ closed; never started ⇒ waiting with no ballots; locked ⇒ not open; published ⇒ locked; published ⇒ audience is not private; publish-on-close ⇔ audience is not private | guarded `changeState`, `updateSettings`, `activity_results_lock_sync`, `activity_publish_on_close_sync` (as replaced in 0009) | Proved (model), explored (code) | `ByobRound.tla` invariants; walks |
+| B5 | Revision and roster revision never decrease | updates only add 1 | Explored | walks |
+| B6 | Candidate numbers are always exactly 1..n. While a round is started, the candidate set, their ids and numbers, the method and the points do not change; names and descriptions can be corrected only once the round is closed; photos can be replaced at any time | `candidates_*_lock` (as replaced in 0011), `byob_method_lock`, `byob_rank_points_lock`, `byob_candidate_order_lock`, SQL guards | Proved (model, set and method), explored (code, ids, numbers, names). Photo replacement: existing tests only | `ByobRound.tla` `FrozenAfterStart`; walks rename and reorder candidates |
+| B7 | Participant sessions point at present participants; admin sessions carry the current credential version | `participant_delete_children`, `admin_session_version`, `createSession` and `session()` guards | Explored (sessions); existing tests (credentials) | walks; `tests/auth.test.mjs` |
+| B8 | Once results are locked, the ballots behind them (as a multiset) never change within the round, so the points and ranks shown never change; results are readable only when closed, published and not private; "participants only" results are readable exactly by someone who entered this round under their current name (never anonymously); readable results equal the admin tally | lock triggers, `answer_*_open` triggers, `resultAccess` | Ballots frozen: proved (model) and explored. Readability and audience: explored only (`resultAccess` is not in the model). A ballot may move to another participant row when a guest continues under an earlier name; the model allows that anywhere | `ByobRound.tla` `LockedResultsFrozen`; walks read results as participants and anonymously |
+| B9 | The production (legacy) schema enforces the same rules as a fresh database | migrations | Triggers, indexes and column types checked, with 10 documented legacy-only trigger differences, all unreachable from the Worker. Table CHECK/UNIQUE/FK clauses were compared by hand (legacy `activities.id` also allows the retired `price` and `blind` rows) | `tests/schema-equivalence.test.mjs`; walks alternate fresh and legacy schemas. **Not checked:** the per-member poll tables (`worker/workspaces.ts`), built lazily from a subset of migrations with every table name prefixed by `workspaceSql`; neither the schema test nor the walks run inside a member workspace |
+
+## Not invariants (by design)
+
+- **A higher place does not always earn more points.** Custom points accept any non-negative integers with at least one
+  above zero, so `[1, 3]` gives second place more than first. The admin screen allows it on purpose.
+- **A candidate's name is not frozen for the whole round.** After closing (even once published) the host can fix a
+  wine's name or description, and the published results show the new name. Points and ranks cannot change.
+- **A name is the participant's identity.** Typing an existing name enters as that participant; nothing stops one guest
+  from changing another's ballot. This is the product's open-entry design, not an authentication rule.
+- `vote_history` is no longer written by any code path; it is only read by the photo-cleanup trigger and query.
+
+## Not covered
+
+- Member accounts and member polls (workspaces), member sessions and credential versions, and a deleted poll refusing
+  writes (`activePoll`) are covered only by the existing tests, not by the walks.
+- That a reset removes the round's participant entries is not asserted by the walks.
+- The walks never call the bulk name edit (`PUT /api/admin/candidates/names`), a candidate description edit, photo
+  upload, replacement or cleanup (`POST /api/admin/candidates/cleanup`), event settings (`PATCH /api/admin/event`),
+  session revocation (`DELETE /api/admin/sessions`), the full event reset (`POST /api/admin/reset`) or logout; those
+  are covered by the existing tests only.
+- Requests are sent one at a time, so the SQL guards against concurrent requests are never raced.
+
+## General proof of B3
+
+`rankRows` sorts scores descending and gives row *i* (0-based) the rank `i + 1` when its score differs from the previous
+row, otherwise the previous rank. In a descending list the first row with score *s* sits right after every row with a
+strictly higher score, so its index equals the number of higher rows; later rows with the same score copy that rank.
+Hence rank = 1 + #{higher}. Z3 checks this mechanically for n ≤ 8, including every tie order a sort may return.
+
+## How to run
+
+- Random walks: `npm test` runs 10 walks × 80 steps. The actions and states the walks must reach are asserted for the default seed (what CI runs); with `INVARIANT_SEED` set, any invariant violation still fails and coverage gaps are only reported. Picks follow candidate numbers, not random ids, and guidance only looks at the walk's own progress, so the seed in a
+  failure message replays that walk with `INVARIANT_SEED=<seed> INVARIANT_WALKS=1`. Longer: `INVARIANT_WALKS=40 INVARIANT_STEPS=100 node --test tests/invariants.test.mjs`
+  (40 × 100 found nothing).
+- TLA+: from `formal/`, `java -cp tla2tools.jar tlc2.TLC -deadlock -metadir /tmp/tlc ByobRound.tla` (2 participants,
+  3 candidates, up to 2 resets: 13,437 distinct states, no violation). Without `-metadir`, TLC writes its state files to
+  `formal/states/`, which is ignored by git.
+- Z3: `pip install z3-solver && python3 formal/ranking.py` (about 75 seconds).
