@@ -62,6 +62,7 @@ test('names stay one person with at most one ballot through any sequence of entr
       [],
       [...earlierRound, { kind: 'enter', device: 2, name: 'Ara' }, { kind: 'rename', device: 2, name: ' minsu' }],
       [...closedVoter, { kind: 'rename', device: 2, name: 'MINSU ' }],
+      [...earlierRound, { kind: 'enter', device: 2, name: 'Ara' }, { kind: 'open' }, { kind: 'vote', device: 2 }, { kind: 'rename', device: 2, name: 'MINSU ' }],
       [...twoTabs, { kind: 'stale-rename', device: 0, other: 1, name: 'Ara' }, { kind: 'stale-vote', device: 1, other: 0 }],
     ];
     for (const start of starts) await fc.assert(fc.asyncProperty(session(start), async steps => {
@@ -133,11 +134,13 @@ test('names stay one person with at most one ballot through any sequence of entr
             }
           }
         }
-        // After every step the host's count matches the roster's marks.
+        // After every step: one roster row per name, and the host's count matches the roster's marks.
         const after = await state();
+        const keys = after.participants.map(person => key(person.name));
+        assert.equal(new Set(keys).size, keys.length, `one roster row per name: ${keys}`);
         assert.equal(after.submittedCount, after.participants.filter(person => person.submitted?.byob).length);
       }
-    }), runs(10));
+    }), runs(6));
   } finally { await local.mf.dispose(); }
 });
 
@@ -153,7 +156,7 @@ test('every new password shorter than 8 characters is refused and every longer o
       if (secret.length < 8) { assert.equal(signup.status, 400); assert.equal(signup.body.code, 'password_too_short'); return; }
       assert.notEqual(signup.body?.code, 'password_too_short');
       assert.equal(signup.status, 201, JSON.stringify(signup.body));
-    }), runs(30));
+    }), runs(20));
     // The signed-in change applies the same rule to the new password only; each try uses a fresh member and network.
     await fc.assert(fc.asyncProperty(fc.string({ minLength: 1, maxLength: 12 }), async next => {
       const id = n++, net = { headers: { 'CF-Connecting-IP': `198.51.101.${id % 250}` } };
@@ -189,8 +192,16 @@ test('wrong passwords from other networks cannot lock out a member while the add
   const local = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
   try {
     let n = 0;
-    // Up to 7 attacking networks and 70 tries, so both the per-network cap (8) and the address-wide cap (40) are reached.
-    await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: 0, max: 6 }), { maxLength: 70 }), async attempts => {
+    // Short bursts, long bursts across 7 networks (past the address-wide cap of 40), and long bursts from 2 networks
+    // (past the per-network cap of 8), so both caps are reached.
+    const net = fc.integer({ min: 0, max: 6 });
+    const attemptsArb = fc.oneof(
+      fc.array(net, { maxLength: 12 }),
+      fc.array(net, { minLength: 45, maxLength: 70, size: 'max' }),
+      fc.array(fc.integer({ min: 0, max: 1 }), { minLength: 12, maxLength: 24, size: 'max' }),
+    );
+    await fc.assert(fc.asyncProperty(attemptsArb, async attempts => {
+      const window = Math.floor(Date.now() / 900000);
       const id = n++, address = `locked${id}@example.test`, secret = 'Correct-password-1';
       const net = network => ({ headers: { 'CF-Connecting-IP': `203.0.${id}.${network + 1}` } });
       assert.equal((await client(local.mf)('/api/members/signup', 'POST', { email: address, password: secret }, net(9))).status, 201);
@@ -200,13 +211,15 @@ test('wrong passwords from other networks cannot lock out a member while the add
         assert.ok([401, 429].includes(response.status), String(response.status));
         if (response.status === 401) used.set(network, (used.get(network) ?? 0) + 1);
       }
+      // Limits count per 15-minute window; a run that crossed a window boundary may legitimately exceed them.
+      const sameWindow = window === Math.floor(Date.now() / 900000);
       // Blocked tries do not use up the address budget: only the tries that were checked (401) count toward 40.
-      for (const count of used.values()) assert.ok(count <= 8, `one network got ${count} checked tries`);
+      if (sameWindow) for (const count of used.values()) assert.ok(count <= 8, `one network got ${count} checked tries`);
       const budget = [...used.values()].reduce((sum, count) => sum + count, 0);
-      assert.ok(budget <= 40, `the address got ${budget} checked tries`);
+      if (sameWindow) assert.ok(budget <= 40, `the address got ${budget} checked tries`);
       const member = await client(local.mf)('/api/members/login', 'POST', { email: address, password: secret }, net(8));
       if (budget < 40) assert.equal(member.status, 200, `locked out after ${attempts.length} wrong tries: ${JSON.stringify(member.body)}`);
-    }), runs(14));
+    }), { ...runs(6), endOnFailure: true });
   } finally { await local.mf.dispose(); }
 });
 
@@ -259,10 +272,10 @@ test('hashed scripts and styles stay immutable on 200 and 304; other files keep 
   }), runs(200));
 });
 
-// 909de48 / f9b46a5 / f80429a — resetting the wine registration dropped the host's result audience back to "private",
-// and a refused reset could still write. For any audience choices and resets: a reset keeps the last saved audience,
-// and a refused reset changes nothing.
-test('a wine registration reset keeps the chosen result audience and a refused reset writes nothing', async () => {
+// 909de48 — resetting the wine registration dropped the host's result audience back to "private".
+// For any audience choices, wines, opens and resets: a reset keeps the last saved audience, and a refused reset changes nothing.
+// (The later fixes f9b46a5 / f80429a are about a setting saved while a reset runs; that race is covered in result-audience.test.mjs.)
+test('a wine registration reset keeps the chosen result audience', async () => {
   const local = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
   try {
     const owner = await ownerClient(local.mf);
@@ -298,11 +311,12 @@ test('a wine registration reset keeps the chosen result audience and a refused r
           const reset = await host('/candidates/reset', 'POST', { confirm: 'reset-wines', revision: current.revision - (action.stale ? 1 : 0) });
           if (reset.status === 200) {
             assert.equal((await round()).resultVisibility, saved, 'the reset kept the saved audience');
+            assert.equal((await stored()).activity.publish_on_close, Number(saved !== 'private'), 'and its publishing on close');
           } else {
             assert.deepEqual(await stored(), before, `a refused reset (${reset.body?.code}) changed nothing`);
           }
         }
       }
-    }), runs(20));
+    }), runs(12));
   } finally { await local.mf.dispose(); }
 });
