@@ -233,8 +233,8 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
     </ol>;
   if (compact) return <><p className="rank-announcement" role="status">{announcement}</p>{rows}</>;
   return <fieldset className="ranked-ballot">
-    <legend>와인 순위 정렬</legend>
-    {!submitted && <p className="rank-draft">미제출</p>}
+    <legend>{ranking.length > 1 ? '왼쪽 순위를 끌거나 화살표로 옮기세요.' : ranking.length === 1 ? '이 와인이 1위로 제출됩니다.' : '등록된 와인이 없습니다.'}</legend>
+    {!submitted && <p className="rank-draft">{ranking.length > 1 ? '미제출 · 화면에 보이는 순서로 제출됩니다.' : '미제출'}</p>}
     <p className="rank-announcement" role="status">{announcement}</p>
     {rows}
   </fieldset>;

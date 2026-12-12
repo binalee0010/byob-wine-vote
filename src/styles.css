@@ -165,7 +165,7 @@ main .panel > .notice:last-child { margin-bottom: 0; }
 }
 /* Inside a frame the last row ends on the frame line; selection and drag boxes keep all four sides. */
 :is(.rank-list, .ranked-result-list) > li:last-child:not(.selected, .rank-placeholder), .upload-row:last-child { border-bottom: 0; }
-.rank-row { grid-template-columns: 60px var(--rank-photo-width) minmax(0, 1fr) auto; height: var(--rank-row-height); }
+.rank-row { grid-template-columns: 60px var(--rank-photo-width) minmax(0, 1fr) auto; min-height: var(--rank-row-height); }
 .rank-movable, .rank-grip.can-drag { cursor: grab; user-select: none; }
 .rank-grip.can-drag { touch-action: none; }
 .rank-movable:active, .rank-grip.can-drag:active { cursor: grabbing; }
@@ -189,17 +189,14 @@ main .panel > .notice:last-child { margin-bottom: 0; }
 .rank-grip-dots { font-size: 14px; line-height: 1; }
 .rank-wine, .ranked-result-wine { min-width: 0; overflow-wrap: anywhere; }
 .rank-wine strong, .ranked-result-wine strong {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  display: block;
   font-size: 15px;
   line-height: 1.35;
 }
 .rank-actions { display: flex; gap: 2px; }
 .rank-actions button { flex: none; width: 44px; height: 44px; padding: 0; border: 0; background: transparent; font-size: 20px; }
 .rank-actions button:disabled { background: transparent; }
-.rank-announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.rank-announcement, .compact-single-ballot legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .wine-number { display: grid; place-items: center; min-height: 44px; padding: 4px; background: var(--soft); color: var(--muted); text-align: center; }
 .rank-photo {
@@ -212,6 +209,7 @@ main .panel > .notice:last-child { margin-bottom: 0; }
   background: var(--soft);
 }
 .rank-photo img { width: 100%; height: 100%; object-fit: cover; }
+.candidate-empty-photo > span.rank-photo { background: transparent; }
 .rank-photo.wine-number {
   display: flex;
   flex-direction: column;
@@ -253,10 +251,23 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
 }
 .single-choice-row.selected { padding-inline: 6px; border: 1px solid var(--wine); border-radius: 3px; background: var(--soft); }
 .single-choice-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; cursor: pointer; }
+.single-choice-label .ranked-result-wine { flex: 1; }
 .custom-rank-row { grid-template-columns: var(--rank-photo-width) minmax(0, 1fr) minmax(0, 132px); }
 .custom-rank-row select { margin: 0; padding-inline: 6px; font-size: 14px; }
 .custom-rank-summary { margin-bottom: 12px; }
+.panel > .result-scoring.muted { margin: 0 0 12px; }
+.result-scoring > summary { min-height: 44px; padding-block: 9px; cursor: pointer; }
+.result-scoring > p { margin-top: 8px; }
 .custom-rank-summary .rank-row, .rank-row.custom-rank-summary-row { --rank-row-height: 64px; grid-template-columns: 60px minmax(0, 1fr) auto; }
+
+/* Photo-free lists reclaim the thumbnail column; descriptions keep their own reachable row. */
+.candidate-no-photo > span.rank-photo { display: none; }
+.rank-row.candidate-no-photo { grid-template-columns: 60px minmax(0, 1fr) auto; }
+.single-choice-row.candidate-no-photo { grid-template-columns: minmax(0, 1fr); }
+.custom-rank-row.candidate-no-photo { grid-template-columns: minmax(0, 1fr) minmax(0, 132px); }
+.ranked-result-row.candidate-no-photo { grid-template-columns: 60px minmax(0, 1fr) max-content; }
+.ranked-result-row.candidate-no-photo:has(input) { grid-template-columns: 54px minmax(0, 1fr) max-content; }
+.candidate-no-photo > button.rank-photo { grid-column: 1 / -1; grid-row: 2; width: auto; height: auto; min-height: 44px; }
 
 .member-shell main { padding-bottom: 12px; }
 .member-login-links { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 12px; }
@@ -305,7 +316,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
   text-decoration: none;
 }
 .admin-header-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-left: auto; }
-.header-link, .admin-header-actions button { padding-inline: 12px; font-size: 14px; }
+.header-link, .admin-header-actions button, .admin-account-button { padding-inline: 12px; font-size: 14px; }
 .header-link { text-decoration: none; }
 .admin-tabs { display: flex; gap: 6px; margin: 24px 0 26px; border-bottom: 1px solid var(--line); background: var(--paper); }
 .blind-admin-tabs button { flex: 1; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: transparent; color: var(--muted); }
@@ -408,6 +419,8 @@ html:has(:not([hidden]) > .candidate-names-form > .candidate-save-bar) { scroll-
 }
 @media (max-width: 900px) {
   .progress-layout { grid-template-columns: minmax(0, 1fr); }
+  .member-admin-header .admin-header-actions { flex-basis: 100%; }
+  .member-detail-logout { display: none; }
 }
 @media (max-width: 650px) {
   .participant-shell { --ballot-gutter: 10px; padding-inline: var(--ballot-gutter); }
@@ -438,7 +451,9 @@ html:has(:not([hidden]) > .candidate-names-form > .candidate-save-bar) { scroll-
     padding-inline: var(--ballot-gutter);
     overflow: visible;
   }
-  .answer-panel > .row, .results > h2 { margin: 0 0 12px; }
+  .answer-panel > .row { margin: 0 0 6px; }
+  .ranked-ballot legend { margin-bottom: 2px; padding: 0; }
+  .results > h2 { margin: 0 0 2px; }
   .vote-results-panel > form { gap: 12px; }
   .vote-results-panel > .section-heading { margin: 0 0 8px; }
   .vote-results-panel > p.muted { margin-bottom: 12px; }
@@ -448,34 +463,29 @@ html:has(:not([hidden]) > .candidate-names-form > .candidate-save-bar) { scroll-
     z-index: 3;
     display: block;
     margin: 0 calc(-1 * var(--ballot-gutter));
-    padding: 12px var(--ballot-gutter) calc(12px + env(safe-area-inset-bottom, 0px));
+    padding: 8px var(--ballot-gutter) calc(8px + env(safe-area-inset-bottom, 0px));
     border-top: 1px solid var(--ink);
     background: var(--paper);
   }
-  .form-footer > button { width: 100%; }
+  .form-footer > button { width: 100%; min-height: 52px; font-size: 16px; font-weight: 700; }
   .form-footer > p { margin-bottom: 8px; }
   html:has(.participant-shell.vote-participant .form-footer) { scroll-padding-bottom: calc(150px + env(safe-area-inset-bottom, 0px)); }
 
-  .rank-row, .ranked-result-row { --rank-photo-width: 66px; --rank-photo-height: 88px; }
-  .rank-row, .ranked-result-row, .single-choice-row, .custom-rank-row { padding-block: 5px; column-gap: 10px; }
+  .rank-row, .ranked-result-row { --rank-photo-width: 56px; --rank-photo-height: 74px; }
+  .rank-row, .ranked-result-row, .single-choice-row, .custom-rank-row { padding-block: 5px; column-gap: 8px; }
   .rank-row { grid-template-columns: 44px var(--rank-photo-width) minmax(0, 1fr) auto; height: auto; min-height: 98px; }
   .rank-grip { flex-direction: column; align-items: flex-start; gap: 4px; }
   .rank-grip-dots { order: 1; }
   .rank-actions { flex-direction: column; }
-  .rank-wine strong, .ranked-result-wine strong { display: block; overflow: visible; -webkit-line-clamp: unset; }
   .custom-rank-summary .rank-row, .rank-row.custom-rank-summary-row { grid-template-columns: 44px minmax(0, 1fr) auto; }
   .custom-rank-row { grid-template-columns: var(--rank-photo-width) minmax(0, 1fr); }
   .custom-rank-row > select { grid-column: 1 / -1; grid-row: 2; font-size: 16px; }
-  .single-choice-label .ranked-result-wine { flex: 1; }
-  .ranked-result-row { grid-template-columns: 52px var(--rank-photo-width) minmax(0, 1fr) max-content; min-height: 98px; }
+  .ranked-result-row { grid-template-columns: 52px var(--rank-photo-width) minmax(0, 1fr) max-content; min-height: 90px; }
   .ranked-result-row > .ranked-result-points { grid-column: -2; grid-row: 1; }
 
-  /* A photo-free list gives the name the thumbnail column. Description buttons remain reachable. */
-  .candidate-no-photo > span.rank-photo, .candidate-no-photo .photo-number-label { display: none; }
   .rank-row.candidate-no-photo { grid-template-columns: 44px minmax(0, 1fr) auto; }
   .single-choice-row.candidate-no-photo, .custom-rank-row.candidate-no-photo { grid-template-columns: minmax(0, 1fr); }
   .ranked-result-row.candidate-no-photo { grid-template-columns: 52px minmax(0, 1fr) max-content; }
-  .candidate-no-photo > button.rank-photo { grid-column: 1 / -1; grid-row: 2; width: auto; height: auto; min-height: 44px; }
   .custom-rank-row.candidate-no-photo > button.rank-photo, .ranked-result-row.candidate-no-photo:has(input) > button.rank-photo { grid-row: 3; }
 
   /* The admin name editor occupies its own row below the rank, thumbnail and score. */
@@ -490,6 +500,16 @@ html:has(:not([hidden]) > .candidate-names-form > .candidate-save-bar) { scroll-
   .ranked-result-row:has(input) > .ranked-result-points { grid-column: 3; grid-row: 1; }
   .ranked-result-row.candidate-no-photo:has(input) { grid-template-columns: 40px minmax(0, 1fr); }
   .ranked-result-row.candidate-no-photo:has(input) > .ranked-result-points { grid-column: 2; grid-row: 1; }
+}
+@media (max-width: 400px) {
+  .ranked-result-list[data-wide-scores] > .ranked-result-row:not(:has(input)) { grid-template-columns: 52px var(--rank-photo-width) minmax(0, 1fr); row-gap: 2px; }
+  .ranked-result-list[data-wide-scores] > .ranked-result-row:not(:has(input)) > .ranked-result-rank,
+  .ranked-result-list[data-wide-scores] > .ranked-result-row:not(.candidate-no-photo):not(:has(input)) > .rank-photo { grid-row: 1 / span 2; }
+  .ranked-result-list[data-wide-scores] > .ranked-result-row:not(:has(input)) > .ranked-result-wine { grid-column: 3; grid-row: 1; align-self: end; }
+  .ranked-result-list[data-wide-scores] > .ranked-result-row:not(:has(input)) > .ranked-result-points { grid-column: 3; grid-row: 2; align-self: start; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  .ranked-result-list[data-wide-scores] > .ranked-result-row.candidate-no-photo:not(:has(input)) { grid-template-columns: 52px minmax(0, 1fr); }
+  .ranked-result-list[data-wide-scores] > .ranked-result-row.candidate-no-photo:not(:has(input)) > :is(.ranked-result-wine, .ranked-result-points) { grid-column: 2; }
+  .ranked-result-list[data-wide-scores] > .ranked-result-row.candidate-no-photo:not(:has(input)) > button.rank-photo { grid-row: 3; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; transition: none !important; }

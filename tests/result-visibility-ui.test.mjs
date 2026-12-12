@@ -5,12 +5,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 const require = createRequire(import.meta.url);
-const bundle = await build({ stdin: { contents: `export {default as App,RankedVote,viewChangeReason,SingleWineBallot,CustomRankBallot,RankedResultList} from './App'; export {default as RankedBallot} from './RankedBallot'; export {Progress} from './Admin'; export {progressServerFields,progressSettingsUpdate} from './forms';`, resolveDir: fileURLToPath(new URL('../src', import.meta.url)), loader: 'tsx' }, bundle: true, write: false, format: 'esm', platform: 'browser', plugins: [{ name: 'visibility-hooks', setup(builder) {
+const bundle = await build({ stdin: { contents: `export {default as App,RankedVote,viewChangeReason,SingleWineBallot,CustomRankBallot,RankedResultList,ResultScoring} from './App'; export {default as RankedBallot} from './RankedBallot'; export {Progress,RankedResponses} from './Admin'; export {questionHeading} from './format'; export {progressServerFields,progressSettingsUpdate} from './forms';`, resolveDir: fileURLToPath(new URL('../src', import.meta.url)), loader: 'tsx' }, bundle: true, write: false, format: 'esm', platform: 'browser', plugins: [{ name: 'visibility-hooks', setup(builder) {
   builder.onResolve({ filter: /^react$/ }, () => ({ path: 'hooks', namespace: 'test' }));
   builder.onLoad({ filter: /^hooks$/, namespace: 'test' }, () => ({ contents: `export const useState=v=>globalThis.visibilityHooks.state(v);export const useRef=v=>globalThis.visibilityHooks.memo(()=>({current:v}),[]);export const useEffect=(fn,deps)=>globalThis.visibilityHooks.effect(fn,deps);export const useLayoutEffect=useEffect;export const useCallback=(fn,deps)=>globalThis.visibilityHooks.memo(()=>fn,deps);export const useMemo=(fn,deps)=>globalThis.visibilityHooks.memo(fn,deps);export const useId=()=>globalThis.visibilityHooks.memo(()=> 'visibility',[]);` }));
   builder.onResolve({ filter: /^react\/jsx-runtime$/ }, ({ path }) => ({ path: pathToFileURL(require.resolve(path)).href, external: true }));
 } }] });
-const { App, RankedVote, Progress, RankedBallot, SingleWineBallot, CustomRankBallot, RankedResultList, viewChangeReason, progressServerFields, progressSettingsUpdate } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+const { App, RankedVote, Progress, RankedBallot, SingleWineBallot, CustomRankBallot, RankedResultList, ResultScoring, RankedResponses, questionHeading, viewChangeReason, progressServerFields, progressSettingsUpdate } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
 const nodes = tree => !tree || typeof tree !== 'object' ? [] : Array.isArray(tree) ? tree.flatMap(nodes) : [tree, ...nodes(tree.props?.children)];
 const named = (tree, name) => nodes(tree).find(node => node.type?.name === name);
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -32,6 +32,150 @@ function environment() {
 }
 const activity = (resultVisibility, status = 'closed') => ({ id: 'byob', title: '질문', revision: 2, status, started: true, published: resultVisibility !== 'private' && status === 'closed', resultVisibility, resultsLocked: true });
 const participant = { id: 'joined', name: '먼저 참여한 이름' };
+
+test('only an identical event title replaces the question in participant status headings', () => {
+  assert.equal(questionHeading('모임', '모임', '안내'), '안내');
+  for (const question of ['별도 질문', '모임?', ' 모임 ']) assert.equal(questionHeading(question, '모임', '안내'), question);
+  assert.equal(questionHeading('질문', undefined, '안내'), '질문');
+  for (const [status, heading] of [['waiting', '투표 시작 대기'], ['open', '투표 참여'], ['closed', '투표 마감']]) {
+    for (const title of ['모임', '별도 질문']) {
+      const current = { ...activity('private', status), title };
+      const app = mount(() => RankedVote({ activity: current, eventTitle: '모임', participant: null, refresh: async () => {}, onRevisionChanged() {} }));
+      try {
+        const tree = app.render(); const h2 = nodes(tree).find(node => node.type === 'h2');
+        assert.equal(h2.props.children, title === '모임' ? heading : title);
+        assert.equal(h2.props.id, 'ranked-vote-heading'); assert.equal(h2.props.tabIndex, -1);
+        assert.equal(named(tree, 'Status').props.activity, current);
+      } finally { app.close(); }
+    }
+  }
+});
+
+test('each ballot keeps distinct host questions and gives matching-title participants a method-specific instruction', async () => {
+  const env = environment();
+  const candidates = ['a', 'b'].map((id, i) => ({ id, number: i + 1, name: id, photoUrl: null }));
+  try {
+    for (const [method, instruction] of [['full', '좋아하는 와인부터 순서대로'], ['winner', '좋아하는 와인 한 병을 선택하세요'], ['custom', '좋아하는 와인 2개를 순서대로']]) for (const title of ['모임', '오늘의 발견은?']) {
+      const current = { ...activity('private', 'open'), title, votingMethod: method, rankPoints: [3, 1] };
+      globalThis.fetch = async () => Response.json({ activity: current, candidates, selectionCount: method === 'winner' ? 1 : 2, mine: null });
+      const entry = mount(() => RankedVote({ activity: current, eventTitle: '모임', participant, refresh: async () => {}, onRevisionChanged() {} }));
+      const screen = entry.render(); const answer = mount(() => screen.type(screen.props));
+      try {
+        answer.render(); await settle(); const tree = answer.render(); const h2 = nodes(tree).find(node => node.type === 'h2');
+        assert.equal(h2.props.children, title === '모임' ? instruction : title); assert.equal(h2.props.id, 'ranked-vote-heading'); assert.equal(h2.props.tabIndex, -1);
+        assert.equal(named(tree, 'Status').props.activity, current);
+      } finally { answer.close(); entry.close(); }
+    }
+    let submitted = false;
+    const ranking = mount(() => RankedBallot({ candidates, ranking: ['a', 'b'], submitted, disabled: false, onMove() {}, onPhoto() {} }));
+    try {
+      const tree = ranking.render(); assert.equal(nodes(tree).find(node => node.type === 'legend').props.children, '왼쪽 순위를 끌거나 화살표로 옮기세요.');
+      assert.equal(nodes(tree).find(node => node.props?.className === 'rank-draft').props.children, '미제출 · 화면에 보이는 순서로 제출됩니다.');
+      submitted = true; assert.equal(nodes(ranking.render()).find(node => node.props?.className === 'rank-draft'), undefined);
+    } finally { ranking.close(); }
+  } finally { env.restore(); }
+});
+
+test('result scoring states actual method and exact nonmonotonic points, with a compact disclosure for large N', () => {
+  assert.equal(ResultScoring({ candidateCount: 3 }), null);
+  assert.equal(ResultScoring({ method: 'winner', candidateCount: 7 }).props.children, '1개만 선택 · 1표');
+  assert.equal(ResultScoring({ method: 'full', candidateCount: 7 }).props.children, '전체 순위 · 1위 7점, 최하위 1점');
+  assert.equal(ResultScoring({ method: 'full', candidateCount: 1 }).props.children, '전체 순위 · 1위 1점');
+  assert.equal(ResultScoring({ method: 'full', candidateCount: 0 }).props.children, '전체 순위');
+  assert.equal(ResultScoring({ method: 'custom', candidateCount: 7 }).props.children, 'N개 선택');
+  for (const points of [[3, 1], [0, 1000000, 1], [0, 7, 7, 2, 0, 1], Array.from({ length: 100 }, (_, i) => i % 3 === 0 ? 0 : 100 - i)]) {
+    Object.freeze(points);
+    const tree = ResultScoring({ method: 'custom', candidateCount: 100, rankPoints: points });
+    const expected = points.map((point, i) => `${i + 1}위 ${point.toLocaleString('ko-KR')}점`).join(', ');
+    if (points.length <= 6) { assert.equal(tree.type, 'p'); assert.equal(tree.props.children, `${points.length}개 선택 · ${expected}`); }
+    else {
+      assert.equal(tree.type, 'details'); assert.equal(tree.props.open, undefined);
+      assert.equal(nodes(tree).find(node => node.type === 'summary').props.children, '100개 선택 · 등수별 배점 보기');
+      assert.equal(nodes(tree).find(node => node.type === 'p').props.children, expected);
+    }
+  }
+});
+
+test('a single-wine full ballot explains submission instead of unavailable rank movement', async () => {
+  const env = environment(); const candidates = [{ id: 'a', number: 1, name: '한 병', photoUrl: null }];
+  try {
+    for (const title of ['모임', '별도 질문']) {
+      const current = { ...activity('private', 'open'), title, votingMethod: 'full' };
+      globalThis.fetch = async () => Response.json({ activity: current, candidates, selectionCount: 1, mine: null });
+      const entry = mount(() => RankedVote({ activity: current, eventTitle: '모임', participant, refresh: async () => {}, onRevisionChanged() {} }));
+      const shown = entry.render(); const answer = mount(() => shown.type(shown.props)); let ballot;
+      try {
+        answer.render(); await settle(); const tree = answer.render();
+        const heading = nodes(tree).find(node => node.type === 'h2'); assert.equal(heading.props.children, title === '모임' ? '와인을 확인하고 제출하세요' : title);
+        const ranked = named(tree, 'RankedBallot'); ballot = mount(() => ranked.type(ranked.props)); const contents = ballot.render();
+        assert.equal(nodes(contents).find(node => node.type === 'legend').props.children, '이 와인이 1위로 제출됩니다.');
+        assert.equal(nodes(contents).find(node => node.props?.className === 'rank-draft').props.children, '미제출');
+        assert.equal(nodes(contents).filter(node => node.type === 'button').length, 0);
+        assert.ok(!JSON.stringify(contents).includes('can-drag')); assert.ok(!JSON.stringify(contents).includes('화살표'));
+        assert.equal(nodes(tree).find(node => node.type === 'button' && node.props.children === '순위 제출').props.disabled, false);
+      } finally { ballot?.close(); answer.close(); entry.close(); }
+    }
+    assert.equal(nodes(SingleWineBallot({ candidates, disabled: false, onSelect() {}, onPhoto() {} })).find(node => node.type === 'legend').props.children, '와인 선택');
+    assert.equal(nodes(CustomRankBallot({ candidates, ranking: [], rankPoints: [3], disabled: false, onSelect() {}, onMove() {}, onDragMove() {}, onPhoto() {} })).find(node => node.type === 'legend').props.children, '각 와인의 선택창에서 등수를 고르세요.');
+  } finally { env.restore(); }
+});
+
+test('large result totals request a wider layout and retain exact localized scores, ties and zeroes', () => {
+  for (const method of ['winner', 'full']) {
+    const rows = [1000000, 1000000, 9999, 0].map((value, index) => ({ id: String(index), candidateId: String(index), number: index + 1, name: '와인', photoUrl: null, rank: [1, 1, 3, 4][index], ...(method === 'winner' ? { votes: value } : { points: value }) }));
+    const list = RankedResultList({ rows, method, onPhoto() {} });
+    assert.equal(list.props['data-wide-scores'], true);
+    assert.deepEqual(nodes(list).filter(node => node.props?.className === 'ranked-result-points').map(node => node.props.children), ['1,000,000', '1,000,000', '9,999', '0'].map(value => value + (method === 'winner' ? '표' : '점')));
+    assert.deepEqual(nodes(list).filter(node => node.props?.className === 'ranked-result-rank').map(node => node.props.children), ['공동 1위', '공동 1위', '3위', '4위']);
+    assert.deepEqual(list.props.children.map(node => node.props['data-rank']), [1, 1, 3, 4]);
+    const small = rows.slice(2); assert.equal(RankedResultList({ rows: small, method, onPhoto() {} }).props['data-wide-scores'], undefined);
+    const boundary = [{ ...rows[0], ...(method === 'winner' ? { votes: 10000 } : { points: 10000 }) }];
+    assert.equal(RankedResultList({ rows: boundary, method, onPhoto() {} }).props['data-wide-scores'], true);
+  }
+});
+
+test('public results combine points only with matching activity metadata and clear them when access is revoked', async () => {
+  const env = environment();
+  const rows = [{ id: 'a', candidateId: 'a', number: 1, rank: 1, name: '와인', photoUrl: null, points: 3 }];
+  try {
+    for (const scope of ['public', 'participants']) for (const title of ['모임', '별도 질문']) {
+      let current = { ...activity(scope), title, votingMethod: 'custom', rankPoints: [0, 3, 1] };
+      const response = { id: 'byob', title, revision: 2, votingMethod: 'custom', ...(scope === 'participants' ? { participantId: participant.id } : {}), rows };
+      globalThis.fetch = async () => Response.json(response);
+      const entry = mount(() => RankedVote({ activity: current, eventTitle: '모임', participant: scope === 'participants' ? participant : null, refresh: async () => {}, onRevisionChanged() {} }));
+      const shown = named(entry.render(), 'PublicResults'); let props = shown.props; const results = mount(() => shown.type(props));
+      try {
+        results.render(); await settle(); let tree = results.render();
+        const heading = nodes(tree).find(node => node.type === 'h2'); assert.equal(heading.props.children, title === '모임' ? '최종 순위' : title); assert.equal(heading.props.id, 'ranked-vote-heading'); assert.equal(heading.props.tabIndex, -1);
+        assert.deepEqual(named(tree, 'ResultScoring').props.rankPoints, [0, 3, 1]); assert.equal(named(tree, 'ResultScoring').props.method, 'custom');
+        props = { ...props, activity: { ...current, votingMethod: 'winner' } }; assert.equal(named(results.render(), 'ResultScoring').props.rankPoints, undefined);
+        props = { ...props, activity: { ...current, revision: 3 } }; assert.equal(named(results.render(), 'ResultScoring').props.rankPoints, undefined);
+        props = { ...props, activity: { ...current, id: 'other' } }; assert.equal(named(results.render(), 'ResultScoring').props.rankPoints, undefined);
+        props = { ...props, activity: current };
+        globalThis.fetch = async () => Response.json({ error: '결과 비공개', code: 'results_unpublished' }, { status: 403 });
+        await env.polls.at(-1)(); tree = results.render(); assert.equal(named(tree, 'ResultScoring'), undefined); assert.equal(named(tree, 'RankedResultList'), undefined);
+      } finally { results.close(); entry.close(); }
+    }
+  } finally { env.restore(); }
+});
+
+test('host results use the same scoring summary and preserve distinct questions and result heading focus', () => {
+  const env = environment();
+  try {
+    for (const status of ['waiting', 'open', 'closed']) for (const title of ['모임', '별도 질문']) {
+      const current = { ...activity('private', status), title, votingMethod: 'custom', rankPoints: [0, 5, 1] };
+      const state = { event: { title: '모임', memo: '호스트만 보는 메모' }, activities: [current], byobResults: [], submittedCount: 0 };
+      const app = mount(() => RankedResponses({ state, action: async () => true, busy: false }));
+      try {
+        const tree = app.render(); const heading = nodes(tree).find(node => node.type === 'h2');
+        assert.equal(heading.props.children, title === '모임' ? status === 'closed' ? '최종 순위' : '현재 순위' : title);
+        assert.equal(heading.props.id, 'vote-results-heading'); assert.equal(heading.props.tabIndex, -1);
+        assert.deepEqual(named(tree, 'ResultScoring').props, { method: 'custom', candidateCount: 0, rankPoints: [0, 5, 1] });
+        assert.ok(!JSON.stringify(tree).includes(state.event.memo));
+      } finally { app.close(); }
+    }
+  } finally { env.restore(); }
+});
 
 test('photo slots follow the whole list through photo additions and removals, including dragged rows', () => {
   const env = environment(); const previousCancel = globalThis.cancelAnimationFrame; const ghosts = [];

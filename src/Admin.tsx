@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type MouseEvent } from 'react';
 import { api, apiPath, ApiError, getMemberCsrfToken, pollWhileVisible, statusText, type Activity, type AdminActivity, type AdminState, type Candidate, type Member, type ResultVisibility } from './api';
-import { Notice, PhotoDialog, RankedResultList, Status } from './App';
+import { Notice, PhotoDialog, RankedResultList, ResultScoring, Status } from './App';
 import CandidatePhoto from './CandidatePhoto';
 import { preparePhoto } from './image';
-import { submissionStatusText, votingMethodInfo } from './format';
+import { questionHeading, submissionStatusText, votingMethodInfo } from './format';
 import { candidateNameChanges, customRankCount, keepProgressEdits, leave, maxRankCount, progressDraftChanges, passwordChangeError, progressFieldKey, progressServerFields, progressSettingsUpdate, protectUnsaved, useServerDraft } from './forms';
 import DestructiveAction, { type Action } from './DestructiveAction';
 import ParticipantShare from './ParticipantShare';
@@ -257,7 +257,8 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
     <section className="panel progress-settings">
       <h2 id="progress-settings-heading" tabIndex={-1}>투표 정보</h2>
       <form id="progress-settings" onSubmit={saveSettings}><div className="progress-fields">
-        <label>투표 제목<input {...field('event:title')} maxLength={120} required disabled={busy}/></label>
+        <label>투표 제목<input {...field('event:title')} maxLength={120} required disabled={busy} aria-describedby="event-title-help"/></label>
+        <small id="event-title-help">모임 이름으로, 참가자 화면 맨 위에 표시됩니다.</small>
         <label>메모<textarea {...field('event:memo')} maxLength={2000} rows={4} disabled={busy}/></label>
         {state.activities.map(activity => <ActivitySettings key={activity.id + ':' + activity.revision} activity={activity} busy={busy} field={field} candidateCount={state.candidates.length}/>)}
       </div></form>
@@ -386,10 +387,12 @@ export function VotingMethodSetting({ activity, busy, field, candidateCount }: {
 export function ActivitySettings({ activity, busy, field, candidateCount }: { activity: AdminActivity; busy: boolean; field: SettingField; candidateCount: number }) {
     const visibility = field(progressFieldKey(activity, 'resultVisibility'));
     const visibilityHelp = activity.id + '-result-visibility-help';
+    const questionHelp = activity.id + '-question-help';
     const visibilityChanged = visibility.value !== activity.resultVisibility;
     const resultsLocked = activity.resultsLocked || activity.published;
     return <><div className="progress-fields">
-      <label>투표 질문<input {...field(progressFieldKey(activity, 'title'))} maxLength={100} required disabled={busy}/></label>
+      <label>투표 질문<input {...field(progressFieldKey(activity, 'title'))} maxLength={100} required disabled={busy} aria-describedby={questionHelp}/></label>
+      <small id={questionHelp}>참가자에게 보여줄 질문입니다. 투표 제목과 같으면 화면에 맞는 안내로 표시합니다.</small>
       <VotingMethodSetting activity={activity} busy={busy} field={field} candidateCount={candidateCount}/>
       {<div>
         <label>결과 공개<select className="activity-reveal-select" {...visibility} disabled={busy} aria-describedby={visibilityHelp}>
@@ -767,7 +770,8 @@ export function RankedResponses({ state, action, busy }: {
         } finally { saving.current = false; }
     }
     return <section className="panel vote-results-panel">
-    <div className="section-heading"><h2 id="vote-results-heading" tabIndex={-1}>{activity.title}</h2><span>{statusText[activity.status]} · {activity.published ? '결과 공개됨' : '결과 비공개 (호스트만 보기)'}</span></div>
+    <div className="section-heading"><h2 id="vote-results-heading" tabIndex={-1}>{questionHeading(activity.title, state.event.title, activity.status === 'closed' ? '최종 순위' : '현재 순위')}</h2><span>{statusText[activity.status]} · {activity.published ? '결과 공개됨' : '결과 비공개 (호스트만 보기)'}</span></div>
+    <ResultScoring method={activity.votingMethod ?? 'full'} candidateCount={rows.length} rankPoints={activity.rankPoints}/>
     <p className="muted">투표 {state.submittedCount}건</p>
     {rows.length ? <form ref={form} onSubmit={saveNames} onChange={() => { setNameError(''); setNameFeedback(''); }}>
       <RankedResultList rows={rows} onPhoto={setPhoto} method={activity.votingMethod} nameEditor={editing ? row => <ServerTextInput name={row.candidateId} aria-label={'와인 ' + row.number + ' 표시 이름'} serverValue={row.name} required maxLength={maxWineNameLength} disabled={busy || metadataLocked}/> : undefined}/>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type SetStateAction } from 'react';
 import { api, apiPath, ApiError, isParticipantChanged, participantChangedMessage, pollWhileVisible, saveActivityAnswer, statusText, type Activity, type Bootstrap, type ByobResult, type Candidate, type Detail, type Id, type Participant, type Results, type VotingMethod } from './api';
-import { rankLabel, submissionStatusText } from './format';
+import { questionHeading, rankLabel, submissionStatusText } from './format';
 import { isCompleteRanking, moveCandidateRank, moveSelectedCandidateRank, selectCustomRank } from './forms';
 import RankedBallot from './RankedBallot';
 import CandidatePhoto, { candidatePhotoClass } from './CandidatePhoto';
@@ -239,12 +239,13 @@ function ParticipantApp() {
     <main id="main-content">
       <Notice error>{connectionError}</Notice>{connectionError && <button type="button" disabled={busy} onClick={() => refresh().catch(() => { })}>다시 불러오기</button>}<Notice error>{error}</Notice><Notice>{notice}</Notice>
       {(!rankedActivity?.published || participantResults || data.participant) && identity}
-      {rankedActivity && !(rankedActivity.published && connectionError) && <RankedVote key={rankedActivity.revision + ':' + rankedActivity.published + ':' + (rankedActivity.published ? rankedActivity.resultVisibility : '') + ':' + (data.participant?.id ?? '') + ':' + (data.participant?.draftSessionKey ?? '')} activity={rankedActivity} participant={data.participant} refresh={refresh} onRevisionChanged={refreshRankedView} submitting={submitting} onSubmissionStart={beginSubmission}/>}
+      {rankedActivity && !(rankedActivity.published && connectionError) && <RankedVote key={rankedActivity.revision + ':' + rankedActivity.published + ':' + (rankedActivity.published ? rankedActivity.resultVisibility : '') + ':' + (data.participant?.id ?? '') + ':' + (data.participant?.draftSessionKey ?? '')} activity={rankedActivity} eventTitle={eventTitle} participant={data.participant} refresh={refresh} onRevisionChanged={refreshRankedView} submitting={submitting} onSubmissionStart={beginSubmission}/>}
     </main>
   </div>;
 }
-export function RankedVote({ activity, participant, refresh, onRevisionChanged, submitting = false, onSubmissionStart }: {
+export function RankedVote({ activity, eventTitle, participant, refresh, onRevisionChanged, submitting = false, onSubmissionStart }: {
     activity: Activity;
+    eventTitle?: string;
     participant: Participant | null;
     refresh: () => Promise<Bootstrap>;
     onRevisionChanged: (view: EventView, reason?: ViewChangeReason) => void;
@@ -253,9 +254,9 @@ export function RankedVote({ activity, participant, refresh, onRevisionChanged, 
 }) {
     const [view] = useState<EventView>(() => ({ id: activity.id, results: activity.published, revision: activity.revision, resultVisibility: activity.resultVisibility }));
     if (activity.status === 'closed' && activity.published && (activity.resultVisibility !== 'participants' || participant))
-        return <PublicResults view={view} participantId={activity.resultVisibility === 'participants' ? participant?.id : undefined} onRevisionChanged={onRevisionChanged}/>;
+        return <PublicResults view={view} activity={activity} eventTitle={eventTitle} participantId={activity.resultVisibility === 'participants' ? participant?.id : undefined} onRevisionChanged={onRevisionChanged}/>;
     if (activity.status === 'open' && participant)
-        return <AnswerForm key={participant.id} activity={activity} view={view} participant={participant} submitting={submitting} onSubmissionStart={onSubmissionStart} onRevisionChanged={onRevisionChanged} onSaved={async () => {
+        return <AnswerForm key={participant.id} activity={activity} eventTitle={eventTitle} view={view} participant={participant} submitting={submitting} onSubmissionStart={onSubmissionStart} onRevisionChanged={onRevisionChanged} onSaved={async () => {
                 const next = await refresh();
                 if (!isCurrentView(next.activities.find(row => row.id === view.id), view))
                     return false;
@@ -268,12 +269,13 @@ export function RankedVote({ activity, participant, refresh, onRevisionChanged, 
                 return true;
             }}/>;
     return <section className="panel ballot-status">
-    <div className="row spread"><h2 id="ranked-vote-heading" tabIndex={-1}>{activity.title}</h2><Status activity={activity}/></div>
+    <div className="row spread"><h2 id="ranked-vote-heading" tabIndex={-1}>{questionHeading(activity.title, eventTitle, activity.status === 'closed' ? '투표 마감' : activity.status === 'waiting' ? '투표 시작 대기' : '투표 참여')}</h2><Status activity={activity}/></div>
     {activity.status === 'closed' && <>{participant && <p className="submission">{'내 투표 ' + submissionStatusText(!!participant.submitted?.byob)}</p>}<p className="muted">{activity.resultVisibility === 'participants' ? '참여했던 이름으로 로그인하면 결과를 볼 수 있습니다.' : '현재 결과는 공개되지 않았어요.'}</p></>}
   </section>;
 }
-function AnswerForm({ activity, view, participant, onSaved, onRevisionChanged, submitting, onSubmissionStart }: {
+function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisionChanged, submitting, onSubmissionStart }: {
     activity: Activity;
+    eventTitle?: string;
     view: EventView;
     participant: Participant;
     onSaved: () => Promise<boolean | void>;
@@ -402,10 +404,14 @@ function AnswerForm({ activity, view, participant, onSaved, onRevisionChanged, s
         }
     }
     const disabled = busy || submitting || participantChanged || activity.status !== 'open';
+    let ballotHeading = '좋아하는 와인부터 순서대로';
+    if (method === 'winner') ballotHeading = '좋아하는 와인 한 병을 선택하세요';
+    else if (method === 'custom') ballotHeading = `좋아하는 와인 ${selectionCount}개를 순서대로`;
+    else if (detail && candidates.length === 1) ballotHeading = '와인을 확인하고 제출하세요';
     return <>
       <form className="ballot-form" onSubmit={submit}>
         <section className="panel answer-panel ranked-answer">
-          <div className="row spread"><h2 id="ranked-vote-heading" tabIndex={-1}>{activity.title}</h2><Status activity={activity}/></div>
+          <div className="row spread"><h2 id="ranked-vote-heading" tabIndex={-1}>{questionHeading(activity.title, eventTitle, ballotHeading)}</h2><Status activity={activity}/></div>
           <Notice error>{!detail ? error : ''}</Notice>
           {!detail ? <>{!error && <p>참여 내용을 불러오는 중이에요.</p>}{error && <button type="button" onClick={load}>다시 불러오기</button>}</> : <>
             {activity.status !== 'open' && <Notice>참여가 마감되어 답변을 제출하거나 수정할 수 없어요.</Notice>}
@@ -459,7 +465,7 @@ export function CustomRankBallot({ candidates, ranking, rankPoints, disabled, on
 }) {
     const hasPhotos = candidates.some(candidate => candidate.photoUrl);
     return <fieldset className="custom-rank-ballot">
-    <legend>{`상위 ${rankPoints.length}개 순위`}</legend>
+    <legend>각 와인의 선택창에서 등수를 고르세요.</legend>
     <p className="rank-draft" role="status">{ranking.filter(Boolean).length} / {rankPoints.length}개 선택</p>
     <ul className="ranked-result-list" role="list">
       {candidates.map(candidate => <li className={'custom-rank-row' + candidatePhotoClass(candidate, hasPhotos)} key={candidate.id}>
@@ -483,17 +489,38 @@ export function RankedResultList({ rows, onPhoto, method = 'full', nameEditor }:
 }) {
     const ranks = rows.map(row => row.rank);
     const hasPhotos = rows.some(row => row.photoUrl);
-    return <ol className="ranked-result-list" role="list" aria-label={method === 'winner' ? '와인별 순위와 득표수' : '와인별 순위와 총점'}>
+    return <ol className="ranked-result-list" role="list" aria-label={method === 'winner' ? '와인별 순위와 득표수' : '와인별 순위와 총점'} data-wide-scores={rows.some(row => ('points' in row ? row.points : row.votes) >= 10000) || undefined}>
     {rows.map(row => <li className={'ranked-result-row' + candidatePhotoClass(row, hasPhotos)} data-rank={row.rank} key={row.candidateId}>
       <strong className="ranked-result-rank">{rankLabel(row.rank, ranks)}</strong>
       <CandidatePhoto candidate={{ ...row, id: row.candidateId }} onPhoto={onPhoto} compact/>
       <div className="ranked-result-wine"><small>와인 {row.number}</small>{nameEditor ? nameEditor(row) : <strong>{row.name}</strong>}</div>
-      <strong className="ranked-result-points">{'points' in row ? row.points + '점' : row.votes + '표'}</strong>
+      <strong className="ranked-result-points">{'points' in row ? row.points.toLocaleString('ko-KR') + '점' : row.votes.toLocaleString('ko-KR') + '표'}</strong>
     </li>)}
   </ol>;
 }
-function PublicResults({ view, participantId, onRevisionChanged }: {
+export function ResultScoring({ method, candidateCount, rankPoints }: {
+    method?: VotingMethod;
+    candidateCount: number;
+    rankPoints?: number[];
+}) {
+    if (!method) return null;
+    if (method === 'winner') return <p className="result-scoring muted">1개만 선택 · 1표</p>;
+    if (method === 'full') {
+        let points = '';
+        if (candidateCount === 1) points = '1위 1점';
+        else if (candidateCount > 1) points = `1위 ${candidateCount.toLocaleString('ko-KR')}점, 최하위 1점`;
+        return <p className="result-scoring muted">{'전체 순위' + (points ? ' · ' + points : '')}</p>;
+    }
+    const label = rankPoints?.length ? `${rankPoints.length}개 선택` : 'N개 선택';
+    const points = rankPoints?.map((points, index) => `${index + 1}위 ${points.toLocaleString('ko-KR')}점`).join(', ');
+    if (rankPoints && rankPoints.length > 6)
+        return <details className="result-scoring muted"><summary>{label + ' · 등수별 배점 보기'}</summary><p>{points}</p></details>;
+    return <p className="result-scoring muted">{label + (points ? ' · ' + points : '')}</p>;
+}
+function PublicResults({ view, activity, eventTitle, participantId, onRevisionChanged }: {
     view: EventView;
+    activity: Activity;
+    eventTitle?: string;
     participantId?: string;
     onRevisionChanged: (view: EventView, reason?: ViewChangeReason) => void;
 }) {
@@ -522,5 +549,6 @@ function PublicResults({ view, participantId, onRevisionChanged }: {
         }
     }, [view, participantId, onRevisionChanged]);
     useEffect(() => { const stop = pollWhileVisible(load); return () => { stop(); ++loadEpoch.current; }; }, [load]);
-    return <section className="panel results"><h2 id="ranked-vote-heading" tabIndex={-1}>{results?.title || '투표 결과'}</h2><Notice error>{error}</Notice>{error && <button onClick={load}>다시 불러오기</button>}{results && <RankedResultList rows={results.rows} onPhoto={setPhoto} method={results.votingMethod}/>}<PhotoDialog photo={photo} onClose={() => setPhoto(null)}/></section>;
+    const matchingActivity = results?.id === activity.id && results.revision === activity.revision && results.votingMethod === activity.votingMethod;
+    return <section className="panel results"><h2 id="ranked-vote-heading" tabIndex={-1}>{results ? questionHeading(results.title, eventTitle, '최종 순위') : '투표 결과'}</h2><Notice error>{error}</Notice>{error && <button onClick={load}>다시 불러오기</button>}{results && <><ResultScoring method={results.votingMethod} candidateCount={results.rows.length} rankPoints={matchingActivity ? activity.rankPoints : undefined}/><RankedResultList rows={results.rows} onPhoto={setPhoto} method={results.votingMethod}/></>}<PhotoDialog photo={photo} onClose={() => setPhoto(null)}/></section>;
 }

@@ -168,9 +168,9 @@ export function MemberSettings({ member, busy, error, onClose, onLogout, onChang
   return <dialog ref={dialog} className="member-settings-dialog" aria-labelledby={titleId} onCancel={event => { if (event.target !== event.currentTarget) return; if (busy) event.preventDefault(); else onClose(); }}>
     <div className="row spread"><h2 id={titleId}>계정 설정</h2><button type="button" disabled={busy} onClick={onClose} aria-label="계정 설정 닫기">닫기</button></div>
     <p className="member-email">{member.email}</p><small>{member.role === 'owner' ? '관리자' : '회원'}</small><Notice error>{error}</Notice>
+    <button type="button" disabled={busy} onClick={() => { void onLogout().catch(() => {}); }}>로그아웃</button>
     {member.role === 'owner' && <MembershipRequests onSessionEnded={onSessionEnded}/>}
     <PasswordChange busy={busy} onChangePassword={onChangePassword} minLength={8}/>
-    <button type="button" disabled={busy} onClick={() => { void onLogout().catch(() => {}); }}>로그아웃</button>
   </dialog>;
 }
 

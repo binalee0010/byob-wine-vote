@@ -253,6 +253,8 @@ test('approved member enters own admin, settings hides approvals from ordinary m
     assert.equal(named(settingsTree, 'MembershipRequests'), undefined); assert.equal(named(settingsTree, 'PasswordChange').props.minLength, 8); assert.ok(button(settingsTree, '로그아웃'));
     assert.ok(nodes(settingsTree).some(node => node.type === 'small' && node.props.children === '회원'));
     settings.close(); settings = mount(() => MemberSettings({ ...props, member: member('approved', 'owner') })); const ownerSettings = settings.render(); assert.ok(named(ownerSettings, 'MembershipRequests'));
+    assert.ok(nodes(ownerSettings).indexOf(button(ownerSettings, '로그아웃')) < nodes(ownerSettings).indexOf(named(ownerSettings, 'MembershipRequests')), 'logout is reachable before the approval list');
+    assert.ok(nodes(ownerSettings).indexOf(button(ownerSettings, '로그아웃')) < nodes(ownerSettings).indexOf(named(ownerSettings, 'PasswordChange')), 'logout is reachable before password settings');
     assert.ok(nodes(ownerSettings).some(node => node.type === 'small' && node.props.children === '관리자'));
   } finally { settings?.close(); app.close(); restore(); }
 });
@@ -983,7 +985,7 @@ test('result lists keep tied ranks and scores without a repeated tie explanation
   try {
     for (const method of ['winner', 'full']) {
       const rows = [1, 1, 3].map((rank, i) => ({ id: 'wine-' + i, candidateId: 'wine-' + i, number: i + 1, name: '와인 ' + i, photoUrl: null, rank, ...(method === 'winner' ? { votes: i < 2 ? 1 : 0 } : { points: i < 2 ? 4 : 1 }) }));
-      const state = { activities: [{ id: 'byob', title: '질문', revision: 1, started: true, status: 'closed', votingMethod: method }], candidates: rows, byobResults: rows, submittedCount: 2 };
+      const state = { event: { title: '투표' }, activities: [{ id: 'byob', title: '질문', revision: 1, started: true, status: 'closed', votingMethod: method }], candidates: rows, byobResults: rows, submittedCount: 2 };
       const app = mount(() => uploadApi.RankedResponses({ state, action: async () => true, busy: false }));
       try {
         const tree = app.render(); assert.ok(!JSON.stringify(tree).includes('같으면 공동 순위'));

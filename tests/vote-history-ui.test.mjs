@@ -9,7 +9,7 @@ const bundle=await build({ stdin:{ contents:`export {default as Admin, Progress,
   builder.onResolve({filter:/^react$/},()=>({path:'hooks',namespace:'test'}));
   builder.onLoad({filter:/^hooks$/,namespace:'test'},()=>({contents:`export const useState=v=>globalThis.historyHooks.state(v); export const useRef=v=>globalThis.historyHooks.memo(()=>({current:v}),[]); export const useEffect=(fn,deps)=>globalThis.historyHooks.effect(fn,deps); export const useLayoutEffect=useEffect; export const useId=()=>globalThis.historyHooks.memo(()=> 'confirm-history',[]); export const useMemo=(fn,deps)=>globalThis.historyHooks.memo(fn,deps); export const useCallback=(fn,deps)=>globalThis.historyHooks.memo(()=>fn,deps);`}));
   builder.onResolve({filter:/^\.\/App$/},()=>({path:'app',namespace:'test'}));
-  builder.onLoad({filter:/^app$/,namespace:'test'},()=>({contents:`export function Notice(props){return props.children};export function PhotoDialog(){return null};export function RankedResultList(){return null};export function Status(){return null}`}));
+  builder.onLoad({filter:/^app$/,namespace:'test'},()=>({contents:`export function Notice(props){return props.children};export function PhotoDialog(){return null};export function RankedResultList(){return null};export function ResultScoring(){return null};export function Status(){return null}`}));
   builder.onResolve({filter:/^react\/jsx-runtime$/},({path})=>({path:pathToFileURL(require.resolve(path)).href,external:true}));
 }}]});
 const {Admin,Progress,RankedResponses}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].text).toString('base64'));
