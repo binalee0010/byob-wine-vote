@@ -34,6 +34,15 @@ for (const legacy of [false, true]) test(`record reset clears submitted and unsu
     const before = await dump(local.db), current = await state(admin), photos = (await bucket.list()).objects.map(row => row.key);
     assert.equal(current.participants.length, 2); assert.equal(current.submittedCount, 1);
     assert.equal((await reset(anon, 0, legacy)).status, 401);
+    for (const [path, body] of [
+      ['activities/byob/reset', { confirm: 'reset', expectedRevision: 0 }],
+      ['reset', { confirm: 'reset', expectedRevisions: { byob: 0 } }],
+      ['reset-all', { confirm: 'reset-all', expectedRevision: 0, expectedRosterRevision: current.rosterRevision }],
+      ['candidates/reset', { confirm: 'reset-wines', revision: 0 }],
+    ]) {
+      const oldTab = await admin('/api/admin/' + path, 'POST', body);
+      assert.equal(oldTab.status, 400); assert.match(oldTab.body.error, /새로고침/);
+    }
     assert.equal((await reset(admin, 1, legacy)).body.code, 'revision_changed');
     assert.deepEqual(await dump(local.db), before);
     assert.equal((await reset(admin, 0, legacy)).status, 200);

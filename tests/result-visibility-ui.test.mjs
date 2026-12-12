@@ -233,6 +233,8 @@ test('rank controls distinguish duplicate wine names and keep the actual number 
   try {
     const selects = nodes(CustomRankBallot(props)).filter(node => node.type === 'select');
     assert.deepEqual(selects.map(node => node.props['aria-label']), ['와인 01 순위', '투표 번호 2, 와인 01 순위', '와인 3, 같은 이름 순위', '와인 4, 같은 이름 순위']);
+    assert.match(JSON.stringify(selects[2]), /와인 01 선택 중/);
+    assert.match(JSON.stringify(selects[2]), /투표 번호 2 선택 중/);
     const rows = nodes(app.render()).filter(node => node.type === 'li');
     const small = row => nodes(row).filter(node => node.type === 'small').map(node => [node.props.children].flat().join(''));
     assert.deepEqual(small(rows[0]), ['5점']);
@@ -262,12 +264,14 @@ test('the sticky footer excludes hidden drops and scrolls only a covered arrow i
       row.props.onPointerUp({ pointerId: 1, clientX: 10, clientY });
     }
     assert.deepEqual(moves, [['a', 1]]);
-    document.activeElement = { focus() {}, getBoundingClientRect: () => ({ top: 90, bottom }), scrollIntoView: options => scrolls.push(options) };
-    for (bottom of [120, 160]) {
+    window.innerHeight = 340;
+    window.scrollBy = (x, y) => scrolls.push([x, y]);
+    document.activeElement = { focus() {}, getBoundingClientRect: () => ({ top: 90, bottom }), scrollIntoView(options) { scrolls.push(options); bottom = Math.min(bottom, window.innerHeight - 150); } };
+    for (bottom of [120, 210]) {
       nodes(row).filter(node => node.type === 'button')[1].props.onClick({ currentTarget: document.activeElement });
       ranking = [...ranking].reverse(); app.render();
     }
-    assert.deepEqual(scrolls, [{ block: 'nearest' }]);
+    assert.deepEqual(scrolls, [{ block: 'nearest' }, [0, 50]]);
   } finally { app.close(); Object.assign(globalThis,previous); env.restore(); }
 });
 
@@ -495,6 +499,7 @@ test('custom rank selects replace an unselected wine, swap selected wines and sa
   const env = environment(); const requests = []; let fail = true; let refreshed = 0; let ballotNode; let ballot;
   const currentActivity = { ...activity('private', 'open'), resultsLocked: false, votingMethod: 'custom', rankPoints: [5, 2] };
   const candidates = ['a', 'b', 'c'].map((id, i) => ({ id, number: i + 1, name: id, photoUrl: null }));
+  candidates[2].name = '와인 5';
   globalThis.fetch = async (path, init) => {
     if (init.method === 'GET') return Response.json({ activity: currentActivity, candidates, selectionCount: 2, mine: null });
     requests.push([path, init.method, JSON.parse(init.body)]);
@@ -503,7 +508,7 @@ test('custom rank selects replace an unselected wine, swap selected wines and sa
   const entry = mount(() => RankedVote({ activity: currentActivity, participant, refresh: async () => { refreshed++; return { activities: [currentActivity], participant: { ...participant, submitted: { byob: true } } }; }, onRevisionChanged() { assert.fail('the current vote remains active'); } }));
   const screen = entry.render(); const answer = mount(() => screen.type(screen.props));
   const render = () => { const tree = answer.render(); ballotNode = named(tree, 'CustomRankBallot'); return tree; };
-  const select = id => nodes(ballot.render()).find(node => node.type === 'select' && node.props['aria-label'] === id + ' 순위');
+  const select = id => nodes(ballot.render()).find(node => node.type === 'select' && node.props['aria-label'] === (id === 'c' ? '투표 번호 3, 와인 5' : id) + ' 순위');
   const choose = (id, place) => { select(id).props.onChange({ target: { value: place === null ? '' : String(place) } }); render(); };
   const readback = () => candidates.map(candidate => select(candidate.id).props.value);
   try {
@@ -519,7 +524,11 @@ test('custom rank selects replace an unselected wine, swap selected wines and sa
     choose('b', null); choose('a', 1); assert.deepEqual(readback(), [1, '', '']);
     tree = render(); assert.equal(nodes(tree).find(node => node.type === 'button' && node.props.children === '순위 제출').props.disabled, true);
     assert.match(JSON.stringify(tree), /1\/2개 선택 · 1위 미선택/);
-    choose('a', 0); choose('b', 1); choose('c', 0); choose('b', 0); assert.deepEqual(readback(), ['', 0, 1]);
+    choose('a', 0); choose('b', 1); choose('c', 0);
+    assert.match(status(), /1위 투표 번호 3 · 와인 1 선택 해제/);
+    assert.match(JSON.stringify(select('b')), /투표 번호 3 선택 중/);
+    choose('b', 0); assert.deepEqual(readback(), ['', 0, 1]);
+    assert.match(status(), /1위 와인 2 · 2위 투표 번호 3로 교환/);
     const summary = named(ballot.render(), 'RankedBallot'); assert.equal(summary.props.compact, true); assert.deepEqual(summary.props.rankPoints, [5, 2]);
     summary.props.onDragMove('c', 0); render(); assert.deepEqual(readback(), ['', 1, 0]);
     named(ballot.render(), 'RankedBallot').props.onMove('c', 1); render(); assert.deepEqual(readback(), ['', 0, 1]);

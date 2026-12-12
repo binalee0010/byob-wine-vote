@@ -135,10 +135,73 @@ test('another device updates the saved ballot and a replacement photo without ov
     await refresh(); assert.equal(ballot().candidates[0].photoUrl, 'replacement');
     assert.equal(named(app.render().tree,'PhotoDialog').props.photo.photoUrl, 'replacement');
     assert.deepEqual(ranking(app, 'winner'), ['b']);
+    env.state.candidates[0].name = 'corrected'; env.state.candidates[0].description = 'updated';
+    env.state.participant.detailVersion = 'metadata'; await refresh();
+    assert.equal(ballot().candidates[0].name, 'corrected');
+    assert.equal(named(app.render().tree,'PhotoDialog').props.photo.description, 'updated');
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
     env.state.saved = ['b']; env.state.participant.detailVersion = 'matched';
     await refresh(); assert.equal(env.storage.size, 0); assert(hasText(app, '제출 완료'));
     env.state.saved = ['a']; env.state.participant.detailVersion = 'again';
     await refresh(); assert.deepEqual(ranking(app, 'winner'), ['a']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a lost confirmation cannot confirm a local update when the next poll returns the original version', async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    env.state.participant.detailVersion = 'original';
+    app = await open(); choose(app, 'winner');
+    env.state.bootstrapFailure = true; await submit(app);
+    assert.deepEqual(env.state.saved, ['b']); assert.ok(hasText(app, '투표는 저장됐지만'));
+    env.state.saved = ['a']; env.state.bootstrapFailure = false;
+    await env.poll(); assert.equal(hasText(app, '제출 완료'), false);
+    await settle(); app.render();
+    assert.deepEqual(ranking(app, 'winner'), ['a']);
+    assert.ok(hasText(app, '제출 완료')); assert.equal(hasText(app, '투표는 저장됐지만'), false);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a failed detail reload suppresses stale confirmation and backs off independently of bootstrap', async t => {
+  const env = environment('winner', ['a']); let app;
+  const original = fetch; let failures = 0, now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  try {
+    env.state.participant.detailVersion = 'first'; app = await open();
+    env.state.saved = ['b']; env.state.participant.detailVersion = 'changed';
+    globalThis.fetch = (path, init) => {
+      if (path.endsWith('/activities/byob')) { failures++; return Response.json({error:'상세 조회 실패'}, {status:503}); }
+      return original(path, init);
+    };
+    const tick = async ms => { now += ms; await env.poll(); app.render(); await settle(); app.render(); };
+    await tick(3000); assert.equal(failures, 1);
+    assert.ok(hasText(app, '상세 조회 실패')); assert.equal(hasText(app, '제출 완료'), false);
+    await tick(3000); assert.equal(failures, 1); await tick(3000); assert.equal(failures, 2);
+    await tick(9000); assert.equal(failures, 2);
+    globalThis.fetch = original; await tick(3000);
+    assert.deepEqual(ranking(app, 'winner'), ['b']); assert.ok(hasText(app, '제출 완료'));
+    assert.equal(hasText(app, '상세 조회 실패'), false);
+    env.state.participant.detailVersion = 'next'; env.state.saved = ['c']; await tick(3000);
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const edit of [false, true]) test(`a lost PUT response is reconciled against its saved ranking (new edit: ${edit})`, async () => {
+  const env = environment(); let app;
+  const original = fetch;
+  try {
+    globalThis.fetch = async (path, init) => {
+      const response = await original(path, init);
+      if (init.method === 'PUT') throw new Error('lost response');
+      return response;
+    };
+    app = await open(); choose(app, 'winner'); await submit(app);
+    assert.ok(hasText(app, '연결을 확인한 뒤')); assert.deepEqual(env.state.saved, ['b']);
+    if (edit) named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.equal(hasText(app, '연결을 확인한 뒤'), false);
+    assert.equal(hasText(app, '제출 완료'), !edit); assert.deepEqual(ranking(app, 'winner'), [edit ? 'c' : 'b']);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 1);
   } finally { app?.close(); env.restore(); }
 });
 
@@ -704,7 +767,8 @@ test('a successful poll cannot hide a new draft save failure after an earlier co
     app = await open(); choose(app, 'winner'); env.state.bootstrapFailure = true; await submit(app); app.render();
     named(app.render().tree, 'SingleWineBallot').props.onSelect('c'); app.render();
     env.state.saveFailure = true; await submit(app); app.render();
-    env.state.bootstrapFailure = false; await env.poll(); app.render();
+    env.state.bootstrapFailure = false; env.state.participant.detailVersion = 'new';
+    await env.poll(); app.render(); await settle(); app.render();
     assert.equal(hasText(app, '실제 저장 실패'), true); assert.deepEqual(ranking(app, 'winner'), ['c']);
     assert.equal(hasText(app, '투표를 저장했습니다.'), false); assert.deepEqual(env.state.saved, ['b']);
     app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['c']);

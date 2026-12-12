@@ -79,7 +79,11 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
     if (!next) return;
     next.focus({ preventScroll: true });
     const bounds = next.getBoundingClientRect();
-    if (bounds.top < 0 || bounds.bottom > dragFloor(list.current, window.innerHeight)) next.scrollIntoView({ block: 'nearest' });
+    if (bounds.top < 0 || bounds.bottom > dragFloor(list.current, window.innerHeight)) {
+      next.scrollIntoView({ block: 'nearest' });
+      const covered = next.getBoundingClientRect().bottom - dragFloor(list.current, window.innerHeight);
+      if (covered > 0) window.scrollBy(0, Math.ceil(covered));
+    }
   }, [ranking]);
 
   const releaseDrag = useCallback(() => {

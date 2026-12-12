@@ -28,7 +28,7 @@ npm run dev
 ## 회원 가입과 참가 링크
 
 1. 회원은 `/` 또는 `/admin`에서 이메일과 비밀번호로 가입을 신청합니다. 관리자에게 신청 알림이 발송됩니다.
-2. 관리자는 오른쪽 위 **설정 → 가입 승인**에서 승인하거나 거절합니다. 최초 승인·거절 결과는 신청 이메일로 한 번 안내합니다. 메일 전송에 실패해도 결정은 유지되며 **승인 상태 확인**에서 결과를 볼 수 있습니다. 이후 같은 이메일과 비밀번호로 접속할 수 있습니다.
+2. 관리자는 오른쪽 위 **설정 → 가입 승인**에서 승인하거나 거절합니다. 최초 결정은 신청 이메일로 한 번 안내하며, 메일 전송에 실패해도 결정은 유지됩니다. 승인된 경우 대기 화면에서 **승인 상태 확인**을 누르면 내 투표로 이동합니다. 거절되면 기존 세션이 종료되므로 신청한 이메일과 비밀번호로 다시 로그인해 결과를 확인하세요.
 3. 승인된 회원은 **내 투표**에서 여러 투표를 만들 수 있습니다. 투표마다 고유한 관리 주소 `/admin/p/<고유주소>`와 짧은 참가 주소 `/v/<8자리 무작위 주소>`가 생깁니다. 회원 설정은 오른쪽 위에서 열 수 있습니다.
 4. 로그인 화면의 **비밀번호 재설정**에서 가입한 이메일을 입력합니다. 메일 링크는 30분 동안 한 번만 사용할 수 있습니다. 새 비밀번호를 설정하면 해당 회원은 다시 로그인해야 합니다.
 5. 기존 설치에서 관리자가 운영하던 투표도 **내 투표 목록**에서 열 수 있습니다. **투표 진행**의 주소 복사·QR 코드와 **참가자 화면 보기**는 같은 짧은 주소를 사용합니다. 기존에 공유한 긴 참가 주소와 로그인 상태도 유지되며, 삭제한 투표의 주소는 다시 사용하지 않습니다.
@@ -81,7 +81,15 @@ GitHub Actions는 푸시와 PR에서 자동 검사만 수행합니다. 위 배�
 이미 12개 마이그레이션을 적용해 운영하던 투표 DB는 그대로 연결할 수 있습니다. **기존 DB에 새 설치용 `migrations/0001_initial.sql`을 적용하지 마세요.** 기존 Worker 이름, 계정, D1·R2, `PasswordVerifier` 클래스와 관리자 비밀 `ADMIN_PASSWORD_HASH`를 유지해야 합니다. 기존 비밀번호를 새로 설정하거나 기존 DB를 새 DB로 바꾸지 마세요. 관리자 자격증명 버전·비밀번호 변경 이력과 참가자/관리자 세션은 기존 저장 형식을 그대로 사용합니다.
 
 1. [deploy-existing.example.json](deploy-existing.example.json)을 저장소 루트의 `.deploy-existing.json`으로 복사하고 모든 자리표시자를 기존 운영 값으로 바꿉니다. 이 비공개 파일은 Git에서 제외됩니다. `adminSessionCookie`와 `participantSessionCookie`에는 기존의 정확한 `__Host-` 쿠키 이름을 넣습니다. 값이 달라지면 기존 로그인은 인식되지 않습니다. `publicOrigin`은 정식 참가자 HTTPS origin, `routes`에는 그 호스트와 유지할 기존 별칭 호스트를 넣습니다.
-2. 기존 Worker의 **Settings → Variables and Secrets**에 위 두 Secret을 추가합니다. D1 복구 지점을 확보한 뒤 `npm run deploy:existing:check`, `node scripts/deploy-existing.mjs --migrate` 순서로 실행합니다. 기존 12개 이력에 회원, 비밀번호 재설정, 후보 설명, 회원별 투표 목록, 참여 기록, 투표 삭제, 메모, 결과 공개 범위, 기존 투표의 고유 주소, 후보 사진 변경, 짧은 참가 주소와 와인 표시 순서를 위한 `0013`~`0024` 마이그레이션을 순서대로 적용합니다. 이미 적용한 마이그레이션은 건너뜁니다. 이후 자동 배포는 코드를 갱신합니다. 직접 배포하는 환경에서는 `npm run deploy:existing`을 실행합니다.
+2. 기존 Worker의 **Settings → Variables and Secrets**에 위 두 Secret을 추가합니다. **첫 배포 전 한 번** 빌드와 같은 계정·토큰으로 기존 D1 이력을 조회하세요. 아래 명령의 `<databaseName>`은 기존 설정의 DB 이름으로 바꿉니다.
+
+   ```sh
+   npx wrangler d1 execute <databaseName> --remote --command "SELECT name FROM d1_migrations" --json
+   ```
+
+   조회에 실패하면 대상 DB와 빌드 토큰 권한을 확인하세요. 조회된 `name`을 `migrations-existing/`의 SQL 파일명(확장자 포함)과 대조합니다. SQL을 직접 실행했다면 이력만 누락됐을 수 있습니다. 실제 스키마와 적용 기록을 대조해 이력을 먼저 바로잡고 이미 적용한 SQL은 다시 실행하지 마세요.
+
+   D1 복구 지점을 확보한 뒤 `npm run deploy:existing:check`를 실행합니다. 실제 미적용분이 있을 때만 `node scripts/deploy-existing.mjs --migrate`를 실행합니다. 기존 12개 이력에 회원, 비밀번호 재설정, 후보 설명, 회원별 투표 목록, 참여 기록, 투표 삭제, 메모, 결과 공개 범위, 기존 투표의 고유 주소, 후보 사진 변경, 짧은 참가 주소와 와인 표시 순서를 위한 `0013`~`0024` 마이그레이션을 순서대로 적용합니다. 이력에 기록된 파일은 건너뜁니다. 이후 자동 배포는 코드를 갱신합니다. 직접 배포하는 환경에서는 `npm run deploy:existing`을 실행합니다.
 3. Cloudflare Workers Builds에서 이 저장소의 `main` 브랜치를 기존 운영 Worker에 연결하고 아래처럼 설정합니다. 다른 브랜치의 자동 배포는 끕니다. 다른 사용자는 자기 Cloudflare 계정과 자기 운영 자원의 값으로 구성합니다.
 
    | 항목 | 값 |
@@ -93,7 +101,7 @@ GitHub Actions는 푸시와 PR에서 자동 검사만 수행합니다. 위 배�
    | 배포 명령 | `npm run deploy:existing` |
    | 빌드 비밀 환경변수 | `VOTE_DEPLOY_CONFIG`에 `.deploy-existing.json`과 같은 JSON 전체 |
 
-   `deploy:existing`은 프론트 빌드 후 D1의 `d1_migrations` 이력과 `migrations-existing` 파일명을 대조합니다. 이력을 읽을 수 없거나 미적용 파일이 있으면 배포를 중단하고, 마이그레이션은 자동 적용하지 않습니다. `deploy:existing:check`는 원격 이력을 조회하지 않습니다. 환경변수가 로컬 파일보다 우선합니다. 실제 계정·DB ID·도메인·쿠키 이름을 공개 저장소에 커밋하지 마세요. Worker의 기존 `ADMIN_PASSWORD_HASH` secret은 빌드 JSON에 넣지 않으며 그대로 유지합니다. 배포 권한은 해당 Worker·리소스에 필요한 계정 권한을 사용합니다.
+   `deploy:existing`은 프론트 빌드 후 D1의 `d1_migrations` 이력과 `migrations-existing` 파일명을 대조합니다. 이력을 읽을 수 없거나 파일명이 이력에 없으면 배포를 중단하고, 마이그레이션은 자동 적용하지 않습니다. `deploy:existing:check`는 원격 이력을 조회하지 않습니다. 환경변수가 로컬 파일보다 우선합니다. 실제 계정·DB ID·도메인·쿠키 이름을 공개 저장소에 커밋하지 마세요. Worker의 기존 `ADMIN_PASSWORD_HASH` secret은 빌드 JSON에 넣지 않으며 그대로 유지합니다. 배포 권한은 해당 Worker·리소스에 필요한 계정 권한을 사용합니다.
 
 연결 후 `main`에 푸시하면 Cloudflare가 자체 빌드 명령의 타입·테스트 검사를 통과한 커밋을 배포합니다. GitHub Actions의 기존 검사는 유지되며 Cloudflare와 각각 실행됩니다. 연결 설정과 해당 커밋의 Cloudflare 배포 성공을 확인한 뒤 자동 배포 완료로 판단합니다.
 

@@ -86,6 +86,17 @@ test('only the first signup decision schedules a message, and mail failure leave
     assert.equal((await local.db.prepare('SELECT status FROM members WHERE id=?').bind(second).first()).status, 'rejected');
     assert.equal(jobs.length, 2); assert.equal(globalThis.__resetMailMessages[1].to, 'second@example.test');
     assert.match(globalThis.__resetMailMessages[1].text, /거절/); assert.deepEqual(logs, [['signup_decision_mail_failed']]);
+    globalThis.__resetMailFailure = false;
+    const third = await signup('third@example.test');
+    env.DB = { prepare(sql) {
+      if (sql.startsWith('SELECT 1 FROM sqlite_master')) throw new Error('Workspace initialization failed');
+      return local.db.prepare(sql);
+    } };
+    assert.equal((await review(third, 'approve')).status, 500); await Promise.all(jobs);
+    assert.equal(await local.db.prepare('SELECT status FROM members WHERE id=?').bind(third).first('status'), 'approved');
+    env.DB = local.db;
+    assert.equal((await review(third, 'approve')).status, 409);
+    assert.equal(jobs.length, 3); assert.equal(globalThis.__resetMailMessages[2].to, 'third@example.test');
   } finally {
     console.error = log;
     delete globalThis.__resetMailMessages; delete globalThis.__resetMailOptions; delete globalThis.__resetMailFailure; delete globalThis.__resetMailClosed;

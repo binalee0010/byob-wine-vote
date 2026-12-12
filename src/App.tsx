@@ -305,6 +305,8 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
     const dirty = useRef(false);
     const loadedParticipant = useRef<Participant | null>(null);
     const loading = useRef(false);
+    const retry = useRef({ at: 0, delay: 3000 });
+    const failedRanking = useRef<string[] | null>(null);
     const [saved, setSaved] = useState(false);
     const [participantChanged, setParticipantChanged] = useState(false);
     const [pendingConfirmation, setPendingConfirmation] = useState<Participant | null>(null);
@@ -328,8 +330,13 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
             }
             setDetail(next);
             setDetailError('');
+            retry.current = { at: 0, delay: 3000 };
             const candidates = next.candidates ?? [];
             const saved = next.mine?.ranking;
+            if (failedRanking.current && JSON.stringify(failedRanking.current) === JSON.stringify(saved)) {
+                failedRanking.current = null;
+                setError('');
+            }
             const method = next.activity.votingMethod ?? 'full';
             const count = next.selectionCount ?? (method === 'custom' ? next.activity.rankPoints?.length ?? 0 : method === 'winner' ? 1 : candidates.length);
             const initial = method === 'full' ? candidates.map(candidate => candidate.id) : [];
@@ -374,20 +381,24 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
             setRanking(currentRanking.current);
         }
         catch (e) {
-            if (epoch === loadEpoch.current)
+            if (epoch === loadEpoch.current) {
+                const delay = Math.min(30000, retry.current.delay * 2);
+                retry.current = { at: Date.now() + delay, delay };
                 setDetailError((e as Error).message);
+            }
         }
         finally {
             if (epoch === loadEpoch.current) loading.current = false;
         }
     }, [view, onRevisionChanged, draftKey]);
     useEffect(() => { if (canLoad) { waitsForSubmission.current = false; void load(); } return () => { ++loadEpoch.current; }; }, [load, canLoad]);
+    const previous = loadedParticipant.current;
+    const stale = !!previous && (participant.detailVersion !== previous.detailVersion || !!detailError
+        || (!previous.submitted?.byob && participant.submitted?.byob && !detail?.mine));
     useEffect(() => {
-        const previous = loadedParticipant.current;
-        if (!previous || loading.current || busy || submitting || participantChanged) return;
-        if (participant.detailVersion !== previous.detailVersion || (!previous.submitted?.byob && participant.submitted?.byob && !detail?.mine))
-            void load();
-    }, [participant, detail, busy, submitting, participantChanged, load]);
+        if (!stale || loading.current || busy || submitting || participantChanged || participant === pendingConfirmation) return;
+        if (Date.now() >= retry.current.at) void load();
+    }, [participant, stale, detail, busy, submitting, participantChanged, pendingConfirmation, load]);
     const candidates = detail?.candidates ?? [];
     const method = detail?.activity.votingMethod ?? activity.votingMethod ?? 'full';
     const rankPoints = detail?.activity.rankPoints ?? activity.rankPoints ?? [];
@@ -395,15 +406,15 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
     const ready = isCompleteRanking(ranking, candidates, selectionCount);
     const submitted = !!participant.submitted?.byob || !!detail?.mine?.ranking;
     const edited = !!detail?.mine?.ranking && JSON.stringify(ranking) !== JSON.stringify(detail.mine.ranking);
-    const unchanged = !!detail?.mine?.ranking && !edited;
+    const unchanged = !!detail?.mine?.ranking && !edited && !stale;
     const missingRank = rankPoints.findIndex((_, index) => !ranking[index]);
     const requirement = !ready && method === 'custom' && missingRank >= 0
         ? `${ranking.filter(Boolean).length}/${selectionCount}개 선택 · ${missingRank + 1}위 미선택`
         : !ready && method === 'winner' ? '와인을 한 병 선택하세요' : '';
     useEffect(() => {
-        if (pendingConfirmation && participant !== pendingConfirmation && participant.submitted?.byob)
+        if (pendingConfirmation && !stale && participant !== pendingConfirmation && participant.submitted?.byob)
             setPendingConfirmation(null);
-    }, [participant, pendingConfirmation]);
+    }, [participant, pendingConfirmation, stale]);
     function changeRanking(update: SetStateAction<string[]>) {
         const next = typeof update === 'function' ? update(currentRanking.current) : update;
         currentRanking.current = next;
@@ -418,9 +429,9 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
         changeRanking(selectCustomRank(current, id, place, selectionCount));
         if (place === null || !current[place] || current[place] === id) return;
         const before = current.indexOf(id);
-        const number = (id: string) => candidates.find(wine => wine.id === id)?.number;
-        const selected = `${place + 1}위 와인 ${number(id)}`;
-        const replaced = `와인 ${number(current[place])}`;
+        const label = (id: string) => rankWineLabel(candidates.find(wine => wine.id === id)!);
+        const selected = `${place + 1}위 ${label(id)}`;
+        const replaced = label(current[place]);
         setSelectionNotice(before < 0 ? `${selected} · ${replaced} 선택 해제` : `${selected} · ${before + 1}위 ${replaced}로 교환했습니다.`);
     }
     const moveRank = (id: string, place: number) => changeRanking(current => moveCandidateRank(current, id, place));
@@ -431,6 +442,7 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
         if (!detail || busy || submitting || participantChanged || !ready || activity.status !== 'open')
             return;
         const answer = { ranking };
+        failedRanking.current = null;
         ++loadEpoch.current;
         loading.current = false;
         setBusy(true);
@@ -442,6 +454,9 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
             clearBallotDraft(draftKey);
             setDetail(current => current && ({ ...current, mine: answer }));
             const confirmationAfter = currentParticipant.current;
+            // Never use the pre-submit version to confirm the new ranking, even if another device restores it.
+            loadedParticipant.current = { ...confirmationAfter, detailVersion: undefined };
+            retry.current = { at: 0, delay: 3000 };
             try {
                 if (await onSaved())
                     setSaved(true);
@@ -458,8 +473,10 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
             }
             else if (e instanceof ApiError && e.code === 'revision_changed')
                 onRevisionChanged(view);
-            else
+            else {
+                failedRanking.current = answer.ranking;
                 setError((e as Error).message);
+            }
         }
         finally {
             setBusy(false);
@@ -486,9 +503,9 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
         {detail && <div className="form-footer">
           <Notice error>{error}</Notice>
           <Notice error>{pendingConfirmation ? '투표는 저장됐지만 제출 상태를 확인하지 못했습니다. 연결을 확인해 주세요.' : ''}</Notice>
-          {saved && <Notice>투표를 저장했습니다.</Notice>}
+          {saved && !stale && <Notice>투표를 저장했습니다.</Notice>}
           {edited && <p className="submission editing">수정 중 · 아직 제출되지 않았습니다.</p>}
-          {unchanged && !saved && !pendingConfirmation && <p className="submission done">제출 완료</p>}
+          {unchanged && !saved && !pendingConfirmation && !error && <p className="submission done">제출 완료</p>}
           {!submitted && method !== 'full' && <p className="submission">미제출{requirement && ' · ' + requirement}</p>}
           {submitted && requirement && <p className="submission">{requirement}</p>}
           <button className={unchanged ? 'secondary' : 'primary'} disabled={disabled || !ready}>{busy ? '제출 확인 중…' : (submitted ? '수정 내용 제출' : method === 'winner' ? '투표 제출' : '순위 제출')}</button>
@@ -497,6 +514,7 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
       <PhotoDialog photo={photo} onClose={() => setPhoto(null)}/>
     </>;
 }
+function rankWineLabel(candidate: Candidate) { return wineNumber(candidate) || candidate.name; }
 function wineDisplay(candidate: Candidate, editor?: ReactNode) {
     const number = editor ? '와인 ' + candidate.number : wineNumber(candidate);
     return <>{number && <small>{number}</small>}{editor ?? <strong>{candidate.name}</strong>}</>;
@@ -545,7 +563,7 @@ export function CustomRankBallot({ candidates, ranking, rankPoints, disabled, se
         <div className="ranked-result-wine">{wineDisplay(candidate)}</div>
         <select className="activity-reveal-select" aria-label={wineControlName(candidate, candidates) + ' 순위'} disabled={disabled} value={ranking.includes(candidate.id) ? ranking.indexOf(candidate.id) : ''} onChange={event => onSelect(candidate.id, event.target.value === '' ? null : Number(event.target.value))}>
           <option value="">미선택</option>
-          {rankPoints.map((points, place) => <option key={place} value={place}>{place + 1}위 · {points.toLocaleString('ko-KR')}점{occupied[place] && occupied[place] !== candidate && ` · 와인 ${occupied[place].number} 선택 중`}</option>)}
+          {rankPoints.map((points, place) => <option key={place} value={place}>{place + 1}위 · {points.toLocaleString('ko-KR')}점{occupied[place] && occupied[place] !== candidate && ` · ${rankWineLabel(occupied[place])} 선택 중`}</option>)}
         </select>
       </li>)}
     </ul>

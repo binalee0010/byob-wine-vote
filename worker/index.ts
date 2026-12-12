@@ -82,6 +82,9 @@ function revisionNumber(value: unknown) {
   return value;
 }
 function requestRevision(value: unknown) { return revisionNumber(value === undefined ? 0 : value); }
+function requireConfirmationFields(...fields: unknown[]) {
+  if (fields.every(value => value === undefined)) fail(400, '투표 관리 화면이 변경되었습니다. 페이지를 새로고침한 뒤 다시 확인해 주세요.');
+}
 function resultVisibility(value: unknown) {
   if (value !== 'private' && value !== 'participants' && value !== 'public') fail(400, '결과 공개 범위를 확인해 주세요.', 'invalid_result_visibility');
   return value;
@@ -277,21 +280,21 @@ async function bootstrap(request: Request, env: Env) {
   let participant: (Participant & { submitted: { byob: boolean }; draftSessionKey: string; detailVersion?: string }) | null = null;
   const round = all.results[0];
   if (hash && round) {
-    const person = await env.DB.prepare(`SELECT p.id,p.name,a.payload,
+    const person = await env.DB.prepare(`SELECT p.id,p.name,a.payload,a.updated_at,
         EXISTS(SELECT 1 FROM participant_round_entries e WHERE e.participant_id=p.id AND e.revision=?) AS entered,
-        CASE WHEN ?='open' THEN (SELECT group_concat(object_key) FROM
-          (SELECT object_key FROM candidates WHERE instr(object_key,'/photos/')>0 ORDER BY number)) END AS photos
+        CASE WHEN ?='open' THEN (SELECT json_group_array(json_array(name,description,object_key)) FROM
+          (SELECT name,description,object_key FROM candidates ORDER BY number,id)) END AS wines
       ${participantJoin} LEFT JOIN answers a ON a.participant_id=p.id AND a.activity_id='byob' WHERE ${activePoll(env)}`)
       .bind(round.revision, round.status, hash, Date.now())
-      .first<Participant & { payload: string | null; entered: number; photos: string | null }>();
+      .first<Participant & { payload: string | null; updated_at: string | null; entered: number; wines: string | null }>();
     if (person) {
       if (!person.entered && round.status !== 'closed') await env.DB.prepare(`INSERT OR IGNORE INTO participant_round_entries(participant_id,revision)
         SELECT ?,revision FROM activities WHERE id='byob' AND revision=? AND status IN ('waiting','open') AND ${activeParticipant} AND ${activePoll(env)}`)
         .bind(person.id, round.revision, hash, person.id, Date.now()).run();
       // This domain-separated one-way value only binds local drafts; no endpoint accepts it as a credential.
       const draftSessionKey = await digest(JSON.stringify(['byob-local-draft:v1', new URL(request.url).origin, env.WORKSPACE?.namespace ?? env.WORKSPACE?.slug ?? 'standalone', 'byob', round.revision, hash]));
-      // Only replacements change photos while voting. Keep both the answer and storage keys out of bootstrap.
-      const detailVersion = round.status === 'open' ? await digest(JSON.stringify([hash, person.payload, person.photos])) : undefined;
+      // A hidden tab can miss closing, editing names and reopening the same round.
+      const detailVersion = round.status === 'open' ? await digest(JSON.stringify([hash, person.updated_at, person.payload, person.wines])) : undefined;
       participant = { id: person.id, name: person.name, submitted: { byob: person.payload !== null }, draftSessionKey, detailVersion };
     }
   }
@@ -486,6 +489,7 @@ async function updateSettings(request: Request, env: Env, admin: Session) {
     const id = activityId(entry.id);
     const settings = activitySettings(entry);
     const visibility = entry.resultVisibility === undefined ? null : resultVisibility(entry.resultVisibility);
+    if (visibility) requireConfirmationFields(entry.expectedStatus, entry.expectedResultVisibility);
     const expectedStatus = visibility ? entry.expectedStatus : null;
     if (visibility && expectedStatus !== 'waiting' && expectedStatus !== 'open' && expectedStatus !== 'closed') fail(400, '투표 진행 상태를 확인해 주세요.');
     if (!visibility && Object.values(settings).every(value => value === null)) fail(400, '저장할 이벤트 설정을 확인해 주세요.');
@@ -556,7 +560,10 @@ async function changeState(request: Request, env: Env, id: ActivityId, admin: Se
     sql = "UPDATE activities SET status='open',started_at=coalesce(started_at,?) WHERE id=? AND published=0 AND results_locked=0 AND status IN ('waiting','closed') AND EXISTS(SELECT 1 FROM candidates)";
     sql += " AND (voting_method<>'top2' OR (SELECT count(*) FROM candidates)>=json_array_length(rank_points))";
   }
-  else if (data.action === 'close') sql = "UPDATE activities SET status='closed',published=publish_on_close WHERE id=? AND published=0 AND status='open' AND result_visibility=?";
+  else if (data.action === 'close') {
+    requireConfirmationFields(data.expectedResultVisibility);
+    sql = "UPDATE activities SET status='closed',published=publish_on_close WHERE id=? AND published=0 AND status='open' AND result_visibility=?";
+  }
   else if (data.action === 'publish') sql = "UPDATE activities SET published=1,result_visibility='public' WHERE id=? AND status='closed' AND published=0";
   else return fail(400, '상태 변경을 확인해 주세요.');
   const startedAt = data.action === 'open' ? [new Date().toISOString()] : [];
@@ -579,6 +586,7 @@ async function resetActivities(request: Request, env: Env, admin: Session, id?: 
   const activityIds = id ? [id] : ids;
   const revisions = id ? { [id]: data.expectedRevision } : data.expectedRevisions;
   if (!revisions || typeof revisions !== 'object' || Array.isArray(revisions)) fail(400, '각 투표의 회차를 확인해 주세요.');
+  requireConfirmationFields(data.expectedRosterRevision, data.expectedSubmittedCount);
   const expected = revisions as Record<string, unknown>;
   const rounds = `WITH rounds AS MATERIALIZED (
     SELECT id,revision FROM activities WHERE ${activityIds.map(() => '(id=? AND revision=?)').join(' OR ')}
@@ -607,6 +615,7 @@ async function resetRankedVote(request: Request, env: Env, admin: Session) {
   const data = await body(request);
   if (data.confirm !== 'reset-all') fail(400, '현재 투표 전체 초기화를 확인해 주세요.');
   const revision = revisionNumber(data.expectedRevision), rosterRevision = revisionNumber(data.expectedRosterRevision);
+  requireConfirmationFields(data.expectedSubmittedCount, data.expectedCandidateCount);
   const rosterGuard = await sharedRosterGuard(env);
   const updated = await env.DB.prepare(`UPDATE activities SET status='waiting',published=0,publish_on_close=0,started_at=NULL,
     revision=revision+1,full_reset_revision=revision+1
@@ -859,6 +868,7 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
   const data = await body(request);
   if (data.confirm !== 'reset-wines') fail(400, '와인 초기화를 확인해 주세요.');
   const revision = revisionNumber(data.revision);
+  requireConfirmationFields(data.expectedCandidateCount);
   const expectedCount = revisionNumber(data.expectedCandidateCount);
   const waiting = "started_at IS NULL AND status='waiting' AND published=0";
   const attempt = async () => {

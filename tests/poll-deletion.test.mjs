@@ -26,7 +26,8 @@ test('confirmed owner permanently deletes exactly one namespace, ballots, live/a
     assert.equal((await remove(a,first.slug)).status,409,'a waiting confirmation cannot delete an open poll');
     const fences=()=>local.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND name GLOB ?").bind(`m_${first.slug}_deleted_*`).first('n');
     assert.equal(await fences(),0,'a stale confirmation does not install deletion triggers');
-    assert.equal((await a(`/api/members/polls/${first.slug}`,'DELETE',{confirm:'delete-poll'})).status,400);
+    const oldTab=await a(`/api/members/polls/${first.slug}`,'DELETE',{confirm:'delete-poll'});
+    assert.equal(oldTab.status,400);assert.match(oldTab.body.error,/새로고침/);
     assert.equal((await person(`${path(first.slug)}/session`,'POST',{name:'Sensitive person'})).status,200);
     assert.equal((await person(`${path(first.slug)}/activities/byob/answer`,'PUT',{ranking:[candidate.id],revision:0})).status,200);
     assert.equal((await a(`${path(first.slug)}/admin/activities/byob/state`,'POST',{action:'close',revision:0,expectedResultVisibility:'private'})).status,200);
@@ -188,6 +189,8 @@ test('opening between confirmation checks and the DELETE batch preserves the pol
     const auth=await authCookie(api,account.email),[worker]=await modules(),base=path(poll.slug);
     assert.equal((await api(base+'/admin/candidates','POST',photo())).status,200);
     assert.equal((await client(local.mf)(base+'/session','POST',{name:'Entrant'})).status,200);
+    const triggers=async()=>(await local.db.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").all()).results;
+    const before=await triggers();
     const DB={prepare:sql=>local.db.prepare(sql),async batch(statements){
       assert.equal((await api(base+'/admin/activities/byob/state','POST',{action:'open',revision:0})).status,200);
       return local.db.batch(statements);
@@ -195,9 +198,11 @@ test('opening between confirmation checks and the DELETE batch preserves the pol
     const bucket=await local.mf.getR2Bucket('PHOTOS');
     const response=await worker.default.fetch(request(poll.slug,auth),{...bindings,DB,PHOTOS:bucket});
     assert.equal(response.status,409);
+    assert.deepEqual(await triggers(),before);
     const kept=await state(api,poll.slug);assert.equal(kept.activities[0].status,'open');assert.equal(kept.participants.length,1);
     assert.equal(kept.candidates.length,1);assert.equal((await bucket.list()).objects.length,1);
     assert.equal((await remove(api,poll.slug,undefined,'open')).status,200);
+    assert.equal((await triggers()).some(row=>row.name.endsWith('_require_delete')),false);
     assert.equal((await bucket.list()).objects.length,0);
   }finally{await local.mf.dispose();}
 });
@@ -210,6 +215,7 @@ test('revoking membership immediately before DELETE batch prevents tombstone and
     const DB={prepare:sql=>local.db.prepare(sql),async batch(statements){revoked=true;await local.db.prepare('DELETE FROM member_sessions WHERE member_id=?').bind(account.id).run();return local.db.batch(statements);}};
     const response=await worker.default.fetch(request(poll.slug,auth),{...bindings,DB,PHOTOS:await local.mf.getR2Bucket('PHOTOS')});
     assert(revoked);assert.equal(response.status,401);assert.equal((await local.db.prepare('SELECT deleted_at FROM member_polls WHERE slug=?').bind(poll.slug).first()).deleted_at,null);
+    assert.equal(await local.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name GLOB ?").bind(`m_${poll.slug}_deleted_*`).first(),null);
     assert.equal((await local.db.prepare(`SELECT title FROM m_${poll.slug}_event`).first()).title,poll.title);
   }finally{await local.mf.dispose();}
 });

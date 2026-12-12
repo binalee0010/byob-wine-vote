@@ -23,8 +23,14 @@ test('closing and saving an audience both require the state the host confirmed',
     const close = expectedResultVisibility => admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0, expectedResultVisibility });
     const save = expectedResultVisibility => admin('/api/admin/settings', 'PATCH', { event: { memo: 'stale edit' },
       activities: [{ id: 'byob', revision: 0, resultVisibility: 'public', expectedStatus: 'open', expectedResultVisibility }] });
-    assert.equal((await close()).status, 400);
-    assert.equal((await save()).status, 400);
+    const oldClose = await close(), oldSave = await admin('/api/admin/settings', 'PATCH',
+      { activities: [{ id: 'byob', revision: 0, resultVisibility: 'public' }] });
+    for (const response of [oldClose, oldSave]) {
+      assert.equal(response.status, 400); assert.match(response.body.error, /새로고침/);
+    }
+    for (const response of [await close(null), await save()]) {
+      assert.equal(response.status, 400); assert.doesNotMatch(response.body.error, /새로고침/);
+    }
     assert.equal((await scope(admin, 'participants')).status, 200);
     const open = await state(admin);
     assert.equal((await close('private')).status, 409);

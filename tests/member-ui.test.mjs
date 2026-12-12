@@ -727,14 +727,43 @@ test('draft wine registrations and both name editors independently block startin
     const register = value => { nodes(candidates.render()).find(node => node.type === 'textarea').props.onChange({ target: { value } }); candidates.render(); };
     register('새 와인'); check(true);
     const input = named(candidates.render(), 'ServerTextInput');
-    candidateInput = mount(() => input.type(input.props));
+    let serverValue = wine.name;
+    candidateInput = mount(() => input.type({ ...input.props, serverValue }));
     type(candidateInput, ''); register(''); check(true);
     button(results.render(), '와인 이름 수정').props.onClick();
     const editor = named(results.render(), 'RankedResultList').props.nameEditor(state.byobResults[0]);
     resultInput = mount(() => editor.type(editor.props));
     type(resultInput, '다른 이름'); type(candidateInput, wine.name); check(true);
     button(results.render(), '수정 취소').props.onClick(); resultInput.close(); resultInput = undefined; check(false);
+    type(candidateInput, ' 리슬링 Ａ '); check(true);
+    for (serverValue of ['리슬링 A', '결과 탭에서 변경']) {
+      candidateInput.render(); assert.equal(candidateInput.render().props.value, serverValue); check(false);
+    }
+    type(candidateInput, '로컬 수정'); serverValue = '외부 수정'; candidateInput.render();
+    assert.equal(candidateInput.render().props.value, '로컬 수정'); check(true);
     type(candidateInput, '저장 전'); check(true); candidateInput.close(); candidateInput = undefined; check(false);
+    const requests = [];
+    globalThis.fetch = async (_, init) => {
+      if (init.method !== 'POST') return Response.json(state);
+      const { name, requestId } = JSON.parse(init.body); requests.push({ name, requestId });
+      return name === '이전 회차' || requests.length === 2 || requests.length === 3
+        ? Response.json({ error: '등록 실패' }, { status: 503 }) : Response.json({ candidate: { id: requestId, name } });
+    };
+    const submitNames = async names => {
+      register(names);
+      nodes(candidates.render()).find(node => node.props.className === 'wine-name-form').props.onSubmit({ preventDefault });
+      await settle(); candidates.render(); check(true);
+    };
+    await submitNames('성공\n폐기\n재시도');
+    const action = label => nodes(candidates.render()).find(node => node.props['aria-label'] === label);
+    action('폐기 등록 실패 목록에서 버리기').props.onClick(); candidates.render(); check(true);
+    assert.equal(action('폐기 다시 시도'), undefined);
+    action('재시도 다시 시도').props.onClick(); await settle(); candidates.render(); check(false);
+    assert.equal(requests.length, 4); assert.deepEqual(requests[3], requests[2]);
+    await submitNames('이전 회차');
+    state.activities[0].revision++;
+    await named(app.render(), 'Candidates').props.refresh(); candidates.render(); check(false);
+    assert.equal(action('이전 회차 다시 시도'), undefined);
   } finally { resultInput?.close(); candidateInput?.close(); results.close(); candidates.close(); progress.close(); app.close(); restore(); }
 });
 

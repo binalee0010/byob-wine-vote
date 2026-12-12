@@ -23,6 +23,8 @@ for(const legacy of [false,true])test(`closed candidate descriptions preserve vo
     assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'open',revision:0})).status,200);
     assert.equal((await admin(path,'PUT',edit('Forbidden during voting','Do not save'))).status,409);
     assert.equal((await person('/api/activities/byob/answer','PUT',{ranking:[id],revision:0})).status,200);
+    const version=async()=>(await person('/api/bootstrap')).body.participant.detailVersion;
+    const originalVersion=await version();
     assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0,expectedResultVisibility:'private'})).status,200);
     state=(await admin('/api/admin/state')).body;
     const before={candidates:(await local.db.prepare('SELECT * FROM candidates').all()).results,answers:(await local.db.prepare('SELECT * FROM answers').all()).results,participants:(await local.db.prepare('SELECT * FROM participants').all()).results,activities:(await local.db.prepare('SELECT * FROM activities ORDER BY id').all()).results};
@@ -40,6 +42,18 @@ for(const legacy of [false,true])test(`closed candidate descriptions preserve vo
     assert.deepEqual(Buffer.from(await (await bucket.get(before.candidates[0].object_key)).arrayBuffer()),PNG);
     assert.equal((await admin(path,'PUT',edit('Final correction',''))).status,200);
     assert.equal((await admin('/api/admin/state')).body.candidates[0].description,'');
+    const change=action=>admin('/api/admin/activities/byob/state','POST',{action,revision:0,expectedResultVisibility:'private'});
+    assert.equal((await change('open')).status,200);
+    let previous=await version();assert.notEqual(previous,originalVersion);
+    for(const names of [edit('New name'),edit('New name','New description')]){
+      assert.equal((await change('close')).status,200);
+      assert.equal((await admin(path,'PUT',names)).status,200);
+      assert.equal((await change('open')).status,200);
+      const current=await version();assert.notEqual(current,previous);assert.equal(await version(),current);
+      previous=current;
+    }
+    assert.equal((await person('/api/activities/byob/answer','PUT',{ranking:[id],revision:0})).status,200);
+    assert.notEqual(await version(),previous,'a resubmission changes the version even when the ranking is identical');
     assert.deepEqual((await local.db.prepare('PRAGMA foreign_key_check').all()).results,[]);
   }finally{await local.mf.dispose();}
 });

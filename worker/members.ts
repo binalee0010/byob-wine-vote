@@ -185,11 +185,11 @@ async function review(request:Request,env:Env,owner:MemberSession,id:string,deci
   // The member_reject_revoke trigger signs a rejected or suspended member out.
   const changed=await env.DB.prepare(`UPDATE members SET status=?,reviewed_at=? WHERE id=? AND role='member' AND status=? AND EXISTS(SELECT 1 FROM member_sessions s JOIN members o ON o.id=s.member_id JOIN admin_credentials a ON a.id=1 WHERE s.token_hash=? AND o.id='owner' AND o.role='owner' AND o.status='approved' AND o.email=? AND s.expires_at>? AND s.credential_version=a.version) RETURNING workspace_slug,namespace,email`).bind(decision,Date.now(),id,from,owner.tokenHash,ownerEmail(env),Date.now()).first<{workspace_slug:string;namespace:string;email:string}>();
   if(!changed)fail(409,'이미 처리되었거나 세션이 변경되었습니다. 화면을 새로 고쳐 주세요.','request_changed');
-  if(decision==='approved')await ensureWorkspace(env,{slug:changed.workspace_slug,namespace:changed.namespace});
   if(from==='pending' && env.SMTP_CONFIG) {
     const notice=sendSignupDecision(env,changed.email,decision).catch(()=>console.error('signup_decision_mail_failed'));
     if(ctx)ctx.waitUntil(notice);else await notice;
   }
+  if(decision==='approved')await ensureWorkspace(env,{slug:changed.workspace_slug,namespace:changed.namespace});
   return json({ok:true});
 }
 export async function handleMemberRequest(request:Request,env:Env,ctx?:ExecutionContext):Promise<Response|null> {

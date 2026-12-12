@@ -9,9 +9,9 @@ test('existing deploy requires every additive migration and a readable successfu
   const applied = files.filter(file => file.endsWith('.sql')).map(name => ({ name }));
   const history = (results, success = true) => ({ status: 0, stdout: JSON.stringify([{ results, success }]) });
   checkMigrationHistory(files, history([{ name: 'old.sql' }, ...applied]));
-  assert.throws(() => checkMigrationHistory(files, history(applied.slice(1))), error => error.message.includes(applied[0].name));
+  assert.throws(() => checkMigrationHistory(files, history(applied.slice(1))), error => error.message.includes(applied[0].name) && /manually applied SQL/.test(error.message));
   for (const child of [{ ...history(applied), status: 1 }, { status: 0, stdout: 'invalid' }, history(applied, false), history(null), history([{}])])
-    assert.throws(() => checkMigrationHistory(files, child), /Cannot verify/);
+    assert.throws(() => checkMigrationHistory(files, child), /Cannot verify.*build token.*wrangler d1 execute --remote/);
   assert.throws(() => checkMigrationHistory([], history(applied)), /Cannot verify/);
 });
 const settings = {

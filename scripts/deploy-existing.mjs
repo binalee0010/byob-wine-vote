@@ -29,7 +29,7 @@ export function existingConfig(input, base) {
 }
 
 export function checkMigrationHistory(files, child) {
-  const failed = 'Cannot verify D1 migration history. Deployment stopped.';
+  const failed = 'Cannot verify D1 migration history. Deployment stopped. Check the database and verify that the build token can read d1_migrations with wrangler d1 execute --remote. See README.md.';
   if (child.status !== 0 || child.error) throw new Error(failed);
   let result;
   try { result = JSON.parse(child.stdout); } catch { throw new Error(failed); }
@@ -39,7 +39,7 @@ export function checkMigrationHistory(files, child) {
   if (!required.length) throw new Error(failed);
   const applied = new Set(result[0].results.map(row => row.name));
   const missing = required.filter(file => !applied.has(file));
-  if (missing.length) throw new Error(`Pending migrations-existing: ${missing.join(', ')}. Deployment stopped.`);
+  if (missing.length) throw new Error(`Missing from d1_migrations: ${missing.join(', ')}. Deployment stopped. Compare the schema with migrations-existing and reconcile any manually applied SQL before migrating. See README.md.`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
