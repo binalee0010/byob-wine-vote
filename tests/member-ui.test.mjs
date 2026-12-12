@@ -631,7 +631,7 @@ test('selected poll deletion confirms its title, retries failures and returns to
     if (init.method === 'GET') { assert.equal(path, '/v/managed-poll/api/admin/state'); return Response.json(state); }
     assert.equal(path, '/api/members/polls/managed-poll'); assert.equal(init.method, 'DELETE');
     assert.equal(init.headers['X-Member-CSRF'], 'delete-csrf'); assert.equal(init.credentials, 'same-origin');
-    assert.deepEqual(JSON.parse(init.body), { confirm: 'delete-poll' });
+    assert.deepEqual(JSON.parse(init.body), { confirm: 'delete-poll', expectedRevision: 1, expectedStatus: 'waiting' });
     deletes++;
     return deletes === 1 ? Response.json({ error: '삭제 실패' }, { status: 503 }) : Response.json({ ok: true, slug: deletes === 2 ? 'other-poll' : 'managed-poll' });
   };
@@ -699,6 +699,43 @@ test('unsaved settings ask before leaving until they are saved, cancelled or the
     assert.equal(await deletion.props.action(deletion.props.request.path, 'DELETE', deletion.props.request.body, { error: message => assert.fail(message), success: '' }), true);
     assert.deepEqual(left, [['/admin', false]], 'the deleted poll is left without the browser asking about its unsaved settings');
   } finally { await settle(); progress.close(); app.close(); isolated.setMemberCsrfToken(null); restore(); }
+});
+
+test('draft wine registrations and both name editors independently block starting and leaving until clean', async () => {
+  const restore = environment(), guards = new Set();
+  window.addEventListener = (type, fn) => { if (type === 'beforeunload') guards.add(fn); };
+  window.removeEventListener = (type, fn) => { if (type === 'beforeunload') guards.delete(fn); };
+  const wine = { id: 'a', name: '와인 01', number: 1, photoUrl: null };
+  const state = { event: { title: '모임' }, activities: [{ id: 'byob', title: '투표', status: 'waiting', revision: 1, started: false, resultVisibility: 'private' }], candidates: [wine], byobResults: [{ ...wine, candidateId: 'a', points: 0, rank: 1 }], participants: [], submittedCount: 0 };
+  globalThis.fetch = async () => Response.json(state);
+  const app = mount(() => uploadApi.Admin()), child = name => {
+    let node;
+    const screen = mount(() => node.type(node.props));
+    return { render() { node = named(app.render(), name); return screen.render(); }, close: screen.close };
+  };
+  const progress = child('Progress'), candidates = child('Candidates'), results = child('RankedResponses');
+  const check = dirty => {
+    const control = named(progress.render(), 'ActivityControl');
+    const start = nodes(control.type(control.props)).find(node => node.type?.name === 'DestructiveAction' && node.props.label === '시작');
+    assert.equal(start.props.disabled, dirty); assert.equal(guards.size, Number(dirty));
+    if (dirty) assert.match(JSON.stringify(control.type(control.props)), /저장하지 않은 와인/);
+  };
+  let candidateInput, resultInput;
+  const type = (field, value) => { field.render().props.onChange({ target: { value } }); field.render(); };
+  try {
+    app.render(); await settle(); check(false);
+    const register = value => { nodes(candidates.render()).find(node => node.type === 'textarea').props.onChange({ target: { value } }); candidates.render(); };
+    register('새 와인'); check(true);
+    const input = named(candidates.render(), 'ServerTextInput');
+    candidateInput = mount(() => input.type(input.props));
+    type(candidateInput, ''); register(''); check(true);
+    button(results.render(), '와인 이름 수정').props.onClick();
+    const editor = named(results.render(), 'RankedResultList').props.nameEditor(state.byobResults[0]);
+    resultInput = mount(() => editor.type(editor.props));
+    type(resultInput, '다른 이름'); type(candidateInput, wine.name); check(true);
+    button(results.render(), '수정 취소').props.onClick(); resultInput.close(); resultInput = undefined; check(false);
+    type(candidateInput, '저장 전'); check(true); candidateInput.close(); candidateInput = undefined; check(false);
+  } finally { resultInput?.close(); candidateInput?.close(); results.close(); candidates.close(); progress.close(); app.close(); restore(); }
 });
 
 test('standalone poll administration does not offer member poll deletion', async () => {
@@ -966,7 +1003,7 @@ test('submission status is read-only and aggregate controls use server counts wi
       assert.ok(recordReset.props.request.description.includes('와인과 사진, 투표 정보와 참가 링크는 유지'));
       assert.ok(recordReset.props.request.description.includes('이름을 다시 입력'));
       assert.ok(recordReset.props.request.success.includes('투표 기록을 초기화'));
-      assert.deepEqual(recordReset.props.request.body, { confirm: 'reset', expectedRevision: 1 });
+      assert.deepEqual(recordReset.props.request.body, { confirm: 'reset', expectedRevision: 1, expectedRosterRevision: 7, expectedSubmittedCount: 1 });
       const reset = nodes(progressTree).find(node => node.type?.name === 'DestructiveAction' && node.props.label === '투표 전체 초기화'); assert.ok(reset.props.request.description.includes('이 투표의 제출·미제출 참가 기록과 참가 세션'));
       assert.equal(reset.props.request.phrase, '투표 전체 초기화');
       assert.equal(reset.props.request.body.expectedRosterRevision, 7);

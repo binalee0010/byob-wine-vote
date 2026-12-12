@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
 import type { Candidate } from './api';
+import { wineControlName, wineNumber } from './format';
 import CandidatePhoto, { candidatePhotoClass } from './CandidatePhoto';
 
 type Props = {
@@ -75,7 +76,10 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
     focusAfterMove.current = null;
     if (!button) return;
     const next = button.disabled ? button.parentElement?.querySelector<HTMLButtonElement>('button:not(:disabled)') : button;
-    next?.focus({ preventScroll: true });
+    if (!next) return;
+    next.focus({ preventScroll: true });
+    const bounds = next.getBoundingClientRect();
+    if (bounds.top < 0 || bounds.bottom > dragFloor(list.current, window.innerHeight)) next.scrollIntoView({ block: 'nearest' });
   }, [ranking]);
 
   const releaseDrag = useCallback(() => {
@@ -106,7 +110,7 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
   function move(candidate: Candidate, index: number, dragged = false) {
     if (dragged && onDragMove) onDragMove(candidate.id, index);
     else onMove(candidate.id, index);
-    setAnnouncement(`${candidate.name}, ${index + 1}위 ${(rankPoints?.[index] ?? ranking.length - index).toLocaleString('ko-KR')}점`);
+    setAnnouncement(`${wineControlName(candidate, candidates)}, ${index + 1}위 ${(rankPoints?.[index] ?? ranking.length - index).toLocaleString('ko-KR')}점`);
   }
 
   function moveWithButton(event: MouseEvent<HTMLButtonElement>, candidate: Candidate, index: number) {
@@ -119,7 +123,7 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
     const node = list.current;
     if (!node) return -1;
     const bounds = node.getBoundingClientRect();
-    if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return -1;
+    if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom || y >= dragFloor(node, window.innerHeight)) return -1;
     // Layout offsets stay fixed while the rows animate into their preview slots.
     return Array.from(node.children).findIndex(child => {
       const row = child as HTMLLIElement;
@@ -212,6 +216,8 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
       {ordered.map((id, index) => {
         const candidate = byId.get(id)!;
         const place = compact ? ranking.indexOf(id) : index;
+        const number = wineNumber(candidate);
+        const actionLabel = wineControlName(candidate, candidates) + (compact ? ` ${place + 1}위에서` : '');
         const movable = !disabled && ordered.length > 1;
         const shift = dragPreviewOffset(index, sourceIndex, dropIndex, rowOffsets);
         const shiftStyle = shift ? { transform: `translateY(${shift}px)` } : undefined;
@@ -220,13 +226,13 @@ export default function RankedBallot({ candidates, ranking, submitted, disabled,
           onPointerUp={e => endDrag(e, true)} onPointerCancel={e => endDrag(e)} onLostPointerCapture={e => endDrag(e)}>
           <div className={movable ? 'rank-grip can-drag' : 'rank-grip'}>
             {ordered.length > 1 && <span className="rank-grip-dots" aria-hidden="true">⠿</span>}
-            <div><strong>{place + 1}위</strong>{!compact && <small>{ranking.length - place}점</small>}</div>
+            <div><strong>{place + 1}위</strong><small>{(rankPoints?.[place] ?? ranking.length - place).toLocaleString('ko-KR')}점</small></div>
           </div>
           {!compact && <CandidatePhoto candidate={candidate} onPhoto={onPhoto} compact draggable={false} />}
-          <div className="rank-wine">{!compact && <small>와인 {candidate.number}</small>}<strong>{candidate.name}</strong></div>
+          <div className="rank-wine">{number && <small>{number}</small>}<strong>{candidate.name}</strong></div>
           {ranking.length > 1 && <div className="rank-actions">
-            <button type="button" aria-label={compact ? `${candidate.name} ${place + 1}위에서 위로 이동` : candidate.name + ' 위로 이동'} disabled={disabled || place === 0} onClick={e => moveWithButton(e, candidate, place - 1)}>↑</button>
-            <button type="button" aria-label={compact ? `${candidate.name} ${place + 1}위에서 아래로 이동` : candidate.name + ' 아래로 이동'} disabled={disabled || place === ranking.length - 1} onClick={e => moveWithButton(e, candidate, place + 1)}>↓</button>
+            <button type="button" aria-label={actionLabel + ' 위로 이동'} disabled={disabled || place === 0} onClick={e => moveWithButton(e, candidate, place - 1)}>↑</button>
+            <button type="button" aria-label={actionLabel + ' 아래로 이동'} disabled={disabled || place === ranking.length - 1} onClick={e => moveWithButton(e, candidate, place + 1)}>↓</button>
           </div>}
         </li>;
       })}

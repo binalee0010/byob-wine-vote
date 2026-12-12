@@ -16,7 +16,7 @@ for (const legacy of [false, true]) test(`private optional memo preserves exact 
     const wine = (await admin('/api/admin/candidates', 'POST', { name: 'Memo wine', requestId: 'memo-wine', revision: 0 })).body.candidate;
     assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'open', revision: 0 })).status, 200);
     assert.equal((await person('/api/activities/byob/answer', 'PUT', { ranking: [wine.id], revision: 0 })).status, 200);
-    assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0 })).status, 200);
+    assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0, expectedResultVisibility: 'private' })).status, 200);
     const tables = ['activities', 'participants', 'answers', 'candidates', 'vote_history'];
     const dump = async () => Object.fromEntries(await Promise.all(tables.map(async table => [table, (await local.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results])));
     const before = await dump(), scores = (await state()).byobResults;
@@ -32,7 +32,7 @@ for (const legacy of [false, true]) test(`private optional memo preserves exact 
       assert.equal((await state()).event.title, 'Title edit only');
       assert.equal((await state()).event.memo, memo);
     }
-    assert.equal((await admin('/api/admin/settings', 'PATCH', { event: { memo: 'Must not save' }, activities: [{ id: 'byob', revision: 1, resultVisibility: 'public' }] })).status, 409);
+    assert.equal((await admin('/api/admin/settings', 'PATCH', { event: { memo: 'Must not save' }, activities: [{ id: 'byob', revision: 1, resultVisibility: 'public', expectedStatus: 'closed', expectedResultVisibility: 'private' }] })).status, 409);
     assert.equal((await state()).event.memo, memo);
     assert.equal((await save({ memo: '😀'.repeat(1000) })).status, 200);
     assert.equal((await state()).event.memo.length, 2000);
@@ -42,7 +42,7 @@ for (const legacy of [false, true]) test(`private optional memo preserves exact 
     assert.equal((await save({ memo })).status, 200);
     assert.equal(Object.hasOwn((await anon('/api/bootstrap')).body.event, 'memo'), false);
     assert.equal(Object.hasOwn((await person('/api/bootstrap')).body.event, 'memo'), false);
-    assert.equal((await admin('/api/admin/settings', 'PATCH', { activities: [{ id: 'byob', revision: 0, resultVisibility: 'public' }] })).status, 200);
+    assert.equal((await admin('/api/admin/settings', 'PATCH', { activities: [{ id: 'byob', revision: 0, resultVisibility: 'public', expectedStatus: 'closed', expectedResultVisibility: 'private' }] })).status, 200);
     const results = await anon('/api/results/byob'); assert.equal(results.status, 200);
     assert.equal(JSON.stringify(results.body).includes(memo), false);
     assert.equal(Object.hasOwn(results.body, 'memo'), false);
@@ -90,7 +90,7 @@ test('older namespaces gain memo and audience schema on concurrent access withou
     const csrf = login.body.csrfToken;
     assert.equal((await member(`/v/${account.workspaceSlug}/api/admin/settings`, 'PATCH', { event: { memo: 'Upgraded\nprivate note' } }, { headers: { 'x-member-csrf': csrf } })).status, 200);
     assert.equal((await member(`/v/${account.workspaceSlug}/api/admin/state`)).body.event.memo, 'Upgraded\nprivate note');
-    assert.equal((await member(`/v/${account.workspaceSlug}/api/admin/settings`, 'PATCH', { activities: [{ id: 'byob', revision: 0, resultVisibility: 'participants' }] }, { headers: { 'x-member-csrf': csrf } })).status, 200);
+    assert.equal((await member(`/v/${account.workspaceSlug}/api/admin/settings`, 'PATCH', { activities: [{ id: 'byob', revision: 0, resultVisibility: 'participants', expectedStatus: 'closed', expectedResultVisibility: 'public' }] }, { headers: { 'x-member-csrf': csrf } })).status, 200);
     const nonvoter = client(local.mf);
     assert.equal((await nonvoter(`/v/${account.workspaceSlug}/api/session`, 'POST', { name: 'Existing nonvoter' })).status, 200);
     const privateResult = await nonvoter(`/v/${account.workspaceSlug}/api/results/byob`);

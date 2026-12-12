@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import { Notice } from './App';
 
 type SuccessMessage = string | ((result: unknown) => string);
-export type Action = (path: string, method: string, body?: unknown, feedback?: { error?: (message: string) => void; success: SuccessMessage }) => Promise<boolean>;
+export type Action = (path: string, method: string, body?: unknown, feedback?: { error?: (message: string) => void; success: SuccessMessage; local?: boolean }) => Promise<boolean>;
 
 type DestructiveRequest = {
   title: string;

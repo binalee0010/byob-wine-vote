@@ -18,16 +18,21 @@ test('photo-only changes work before, during and after voting and retain candida
     assert.equal(candidate.photoUrl,null);const identity=withoutPhoto((await rows(db))[0]);
     const attached=await admin(path(candidate),'PUT',replacement(candidate));assert.equal(attached.status,200,JSON.stringify(attached.body));candidate=attached.body.candidate;
     assert.match(candidate.photoUrl,/\?v=[a-f0-9]{32}$/);assert(!candidate.photoUrl.includes('/candidates/'));
-    assert.equal((await admin('/api/admin/settings','PATCH',{activities:[{id:'byob',revision:0,resultVisibility:'participants'}]})).status,200);
+    assert.equal((await admin('/api/admin/settings','PATCH',{activities:[{id:'byob',revision:0,resultVisibility:'participants',expectedStatus:'waiting',expectedResultVisibility:'private'}]})).status,200);
     assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'open',revision:0})).status,200);
     assert.equal((await person('/api/session','POST',{name:'Preserved voter'})).status,200);
+    const version=async()=>(await person('/api/bootstrap')).body.participant.detailVersion;
+    const first=await version();assert.match(first,/^[a-f0-9]{64}$/);assert.equal(await version(),first);
     assert.equal((await person('/api/activities/byob/answer','PUT',{ranking:[candidate.id],revision:0})).status,200);
+    const submitted=await version();assert.notEqual(submitted,first);
     const answers=(await db.prepare('SELECT * FROM answers').all()).results;
     for(const state of ['open','closed']){
-      if(state==='closed')assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0})).status,200);
+      if(state==='closed')assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0,expectedResultVisibility:'participants'})).status,200);
       const oldKey=(await rows(db))[0].object_key,oldUrl=candidate.photoUrl;
       const response=await admin(path(candidate),'PUT',replacement(candidate));assert.equal(response.status,200,JSON.stringify(response.body));candidate=response.body.candidate;
       assert.notEqual(candidate.photoUrl,oldUrl);assert.equal(await bucket.get(oldKey),null);
+      if(state==='open')assert.notEqual(await version(),submitted);
+      else assert.equal(await version(),undefined);
       assert.deepEqual(withoutPhoto((await rows(db))[0]),identity);assert.deepEqual((await db.prepare('SELECT * FROM answers').all()).results,answers);
       const currentState=(await admin('/api/admin/state')).body;assert.equal(currentState.submittedCount,1);assert.equal(currentState.byobResults[0].points,1);assert.equal(currentState.byobResults[0].photoUrl,candidate.photoUrl);
       assert.equal((await person(candidate.photoUrl)).status,200);
@@ -93,6 +98,32 @@ test('upload failures, stale auth or rounds and ambiguous committed writes prese
     await admin('/api/admin/candidates/cleanup','POST',{});assert.equal((await bucket.list()).objects.length,1);
     const revoked=await direct(replacement(candidate),{PHOTOS:{put:async(...args)=>{await bucket.put(...args);await db.prepare("DELETE FROM sessions WHERE role='admin'").run();},delete:keys=>bucket.delete(keys)}});assert.equal(revoked.status,401);assert.equal((await rows(db))[0].object_key,saved.object_key);assert.equal((await bucket.list()).objects.length,1);
   }finally{await local.mf.dispose();}
+});
+
+test('a failed initial upload response checks references and committed deletes report cleanup separately', async () => {
+  const local = await setup();
+  try {
+    const { admin, db, mf } = local, bucket = await mf.getR2Bucket('PHOTOS');
+    const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
+    const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
+    const headers = { Origin: 'https://vote.test', Cookie: local.auth.headers.get('set-cookie').split(';')[0] };
+    const env = { DB: db, PASSWORD_VERIFIER: await mf.getDurableObjectNamespace('PASSWORD_VERIFIER'), PHOTOS: {
+      async put(...args) { await bucket.put(...args); throw Error('response lost'); },
+      async delete() { throw Error('cleanup unavailable'); }
+    } };
+    const url = 'https://vote.test/api/admin/candidates';
+    const failed = await worker.fetch(new Request(url, { method: 'POST', headers, body: photo() }), env);
+    assert.equal(failed.status, 500);
+    assert.deepEqual(await rows(db), []);
+    assert.equal((await admin('/api/admin/state')).body.photoCleanupPending, 1);
+    const { candidate } = (await admin('/api/admin/candidates', 'POST', photo())).body;
+    const removed = await worker.fetch(new Request(url + '/' + candidate.id, { method: 'DELETE', headers }), env);
+    assert.equal(removed.status, 200);
+    assert.deepEqual(await removed.json(), { ok: true, cleanupPending: 2 });
+    assert.deepEqual(await rows(db), []);
+    assert.equal((await admin('/api/admin/candidates/cleanup', 'POST', {})).body.cleanupPending, 0);
+    assert.deepEqual((await bucket.list()).objects, []);
+  } finally { await local.mf.dispose(); }
 });
 
 test('opaque member poll photo replacement requires its current owner and member CSRF token',async()=>{

@@ -63,7 +63,36 @@ for (const legacy of [false, true]) test(`unnamed photos use their assigned numb
     const explicit = await admin('/api/admin/candidates', 'POST', photo('직접 정한 와인')); assert.equal(explicit.status, 200); assert.equal(explicit.body.candidate.name, '직접 정한 와인');
     assert.equal((await admin('/api/admin/candidates', 'POST', { revision: 0, requestId: crypto.randomUUID() })).status, 400);
     assert.equal((await admin('/api/admin/state')).body.candidates.length, 3); assert.equal((await (await local.mf.getR2Bucket('PHOTOS')).list()).objects.length, 3);
+    const [one, two, manual] = (await admin('/api/admin/state')).body.candidates;
+    assert.equal((await admin('/api/admin/candidates/' + manual.id, 'PATCH', { name: '와인 03', revision: 0 })).status, 200);
+    assert.equal((await admin('/api/admin/candidates/' + one.id, 'DELETE', { revision: 0 })).status, 200);
+    const names = async () => (await admin('/api/admin/state')).body.candidates.map(c => c.name);
+    assert.deepEqual(await names(), ['와인 01', '와인 03']);
+    assert.equal((await admin('/api/admin/candidates/order', 'PUT', { ids: [manual.id, two.id], revision: 0 })).status, 200);
+    assert.deepEqual(await names(), ['와인 03', '와인 02']);
+    assert.equal((await admin('/api/admin/candidates/' + manual.id, 'DELETE', { revision: 0 })).status, 200);
+    assert.equal((await admin('/api/admin/candidates', 'POST', unnamed(crypto.randomUUID()))).status, 200);
+    assert.deepEqual(await names(), ['와인 01', '와인 02']);
   } finally { await local.mf.dispose(); }
+});
+
+test('only one final candidate fits and a successful request can still be retried at the limit', async () => {
+  const { mf, db } = await createApp();
+  try {
+    const admin = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    await db.prepare(`INSERT INTO candidates(id,number,name,object_key,content_type,request_id)
+      SELECT 'id-'||value,value,'Wine '||value,'','','request-'||value FROM json_each(?)`)
+      .bind(JSON.stringify(Array.from({ length: 199 }, (_, i) => i + 1))).run();
+    const add = requestId => admin('/api/admin/candidates', 'POST', { name: 'Last', requestId, revision: 0 });
+    const requests = ['final-wine-a', 'final-wine-b'];
+    const responses = await Promise.all(requests.map(add));
+    assert.deepEqual(responses.map(r => r.status).sort(), [200, 409]);
+    assert.equal(responses.find(r => r.status === 409).body.code, 'candidate_limit');
+    const index = responses.findIndex(r => r.status === 200);
+    assert.deepEqual((await add(requests[index])).body.candidate, responses[index].body.candidate);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM candidates').first()).n, 200);
+  } finally { await mf.dispose(); }
 });
 
 test('full ranking awards eight through one and produces competition ties from complete ballots', async () => {

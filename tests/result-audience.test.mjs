@@ -6,8 +6,39 @@ import { build } from 'esbuild';
 import { createApp, client, TEST_PASSWORD, photo } from './harness.mjs';
 
 const state = async admin => (await admin('/api/admin/state')).body;
-const scope = (admin, resultVisibility, revision = 0) => admin('/api/admin/settings', 'PATCH', { activities: [{ id: 'byob', revision, resultVisibility }] });
-const change = (admin, action, revision = 0) => admin('/api/admin/activities/byob/state', 'POST', { action, revision });
+const scope = async (admin, resultVisibility, revision = 0) => {
+  const seen = (await state(admin)).activities[0];
+  return admin('/api/admin/settings', 'PATCH', { activities: [{ id: 'byob', revision, resultVisibility, expectedStatus: seen.status, expectedResultVisibility: seen.resultVisibility }] });
+};
+const change = async (admin, action, revision = 0) => admin('/api/admin/activities/byob/state', 'POST',
+  { action, revision, expectedResultVisibility: action === 'close' ? (await state(admin)).activities[0].resultVisibility : undefined });
+
+test('closing and saving an audience both require the state the host confirmed', async () => {
+  const { mf } = await createApp();
+  try {
+    const admin = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    await admin('/api/admin/candidates', 'POST', photo());
+    assert.equal((await change(admin, 'open')).status, 200);
+    const close = expectedResultVisibility => admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0, expectedResultVisibility });
+    const save = expectedResultVisibility => admin('/api/admin/settings', 'PATCH', { event: { memo: 'stale edit' },
+      activities: [{ id: 'byob', revision: 0, resultVisibility: 'public', expectedStatus: 'open', expectedResultVisibility }] });
+    assert.equal((await close()).status, 400);
+    assert.equal((await save()).status, 400);
+    assert.equal((await scope(admin, 'participants')).status, 200);
+    const open = await state(admin);
+    assert.equal((await close('private')).status, 409);
+    assert.equal((await save('private')).status, 409);
+    assert.deepEqual(await state(admin), open);
+    await scope(admin, 'private');
+    assert.equal((await close('private')).status, 200);
+    const closed = await state(admin);
+    assert.equal((await save('private')).status, 409);
+    assert.deepEqual(await state(admin), closed);
+    assert.equal((await client(mf)('/api/results/byob')).status, 403);
+    assert.equal((await change(admin, 'open')).status, 200);
+  } finally { await mf.dispose(); }
+});
 
 for (const legacy of [false, true]) test(`three result audiences enforce current-round entry, revocation, closed login and photo access (${legacy ? 'legacy' : 'fresh'})`, async () => {
   const local = await createApp({ legacy });
@@ -64,7 +95,7 @@ for (const legacy of [false, true]) test(`three result audiences enforce current
     assert.equal((await scope(admin, 'participants')).status, 200);
     assert.deepEqual((await state(admin)).byobResults, closed.byobResults);
     // Reset revokes old sessions; the next round requires explicitly entering a name again.
-    assert.equal((await admin('/api/admin/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: 0 })).status, 200);
+    assert.equal((await admin('/api/admin/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: 0, expectedRosterRevision: closed.rosterRevision, expectedSubmittedCount: closed.submittedCount })).status, 200);
     assert.equal((await state(admin)).activities[0].resultVisibility, 'private');
     assert.equal((await scope(admin, 'participants', 1)).status, 200);
     assert.equal((await change(admin, 'open', 1)).status, 200);
@@ -150,7 +181,7 @@ for (const legacy of [false, true]) test(`resetting wine registration keeps the 
     const admin = client(local.mf), guest = client(local.mf);
     assert.equal((await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD })).status, 200);
     const addWine = revision => admin('/api/admin/candidates', 'POST', { name: 'Draft wine', requestId: `draft-wine-${revision}`, revision });
-    const resetWines = revision => admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision });
+    const resetWines = revision => admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision, expectedCandidateCount: revision === 3 ? 0 : 1 });
     const stored = () => local.db.prepare("SELECT result_visibility,publish_on_close,published,results_locked,status FROM activities WHERE id='byob'").first();
     for (const [revision, visibility] of [[0, 'participants'], [1, 'public'], [2, 'private']]) {
       assert.equal((await addWine(revision)).status, 200);
@@ -168,17 +199,23 @@ for (const legacy of [false, true]) test(`resetting wine registration keeps the 
     assert.equal((await scope(admin, 'participants', 3)).status, 200);
     const empty = await change(admin, 'open', 3);
     assert.equal(empty.status, 409); assert.deepEqual(empty.body, { error: '등록된 와인이 없습니다. 와인을 먼저 등록해 주세요.', code: 'no_candidates' });
+    const voter = client(local.mf);
+    assert.equal((await guest('/api/session', 'POST', { name: 'Entrant' })).status, 200);
+    assert.equal((await voter('/api/session', 'POST', { name: 'Voter' })).status, 200);
     assert.equal((await resetWines(3)).status, 200);
     // The kept audience still applies at close, and a record reset still returns to host-only.
     assert.equal((await addWine(4)).status, 200);
-    assert.equal((await guest('/api/session', 'POST', { name: 'Entrant' })).status, 200);
     assert.equal((await change(admin, 'open', 4)).status, 200);
+    const current = await state(admin);
+    assert.equal((await voter('/api/activities/byob/answer', 'PUT', { ranking: [current.candidates[0].id], revision: 4 })).status, 200);
     assert.equal((await change(admin, 'open', 4)).body.code, 'state_conflict');
     assert.equal((await change(admin, 'close', 4)).status, 200);
     assert.deepEqual({ ...(await stored()) }, { result_visibility: 'participants', publish_on_close: 1, published: 1, results_locked: 1, status: 'closed' });
     assert.equal((await guest('/api/results/byob')).status, 200);
+    assert.equal((await voter('/api/results/byob')).status, 200);
+    assert.equal((await client(local.mf)('/api/session', 'POST', { name: 'Entrant' })).status, 200);
     assert.equal((await client(local.mf)('/api/results/byob')).body.code, 'participant_required');
-    assert.equal((await admin('/api/admin/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: 4 })).status, 200);
+    assert.equal((await admin('/api/admin/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: 4, expectedRosterRevision: current.rosterRevision, expectedSubmittedCount: 1 })).status, 200);
     assert.equal((await state(admin)).activities[0].resultVisibility, 'private');
   } finally { await local.mf.dispose(); }
 });
@@ -198,7 +235,7 @@ test('a wine registration reset keeps an audience saved while it runs, and a ref
       async batch(list) { const step = meanwhile.shift(); if (step) assert.equal((await step()).status, 200); return local.db.batch(list); } };
     const env = { DB, PHOTOS: await local.mf.getR2Bucket('PHOTOS'), PASSWORD_VERIFIER: await local.mf.getDurableObjectNamespace('PASSWORD_VERIFIER') };
     const reset = async revision => { attempts = 0; const response = await worker.fetch(new Request('https://vote.test/api/admin/candidates/reset', { method: 'POST',
-      headers: { Cookie: cookie, Origin: 'https://vote.test', 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: 'reset-wines', revision }) }), env, { waitUntil() {} });
+      headers: { Cookie: cookie, Origin: 'https://vote.test', 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: 'reset-wines', revision, expectedCandidateCount: revision === 0 ? 1 : 0 }) }), env, { waitUntil() {} });
       return { status: response.status, body: await response.json() }; };
     const stored = async () => ({ ...(await local.db.prepare("SELECT revision,result_visibility,publish_on_close FROM activities WHERE id='byob'").first()) });
 
@@ -210,7 +247,7 @@ test('a wine registration reset keeps an audience saved while it runs, and a ref
 
     // Another screen runs the same reset and then chooses host-only: the reset for the old round is refused and must not bring the wider audience back.
     assert.equal((await scope(admin, 'public', 1)).status, 200);
-    meanwhile = [async () => { assert.equal((await admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision: 1 })).status, 200); return scope(admin, 'private', 2); }];
+    meanwhile = [async () => { assert.equal((await admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision: 1, expectedCandidateCount: 0 })).status, 200); return scope(admin, 'private', 2); }];
     const refused = await reset(1);
     assert.equal(refused.status, 409); assert.equal(refused.body.code, 'revision_changed');
     assert.deepEqual(await stored(), { revision: 2, result_visibility: 'private', publish_on_close: 0 });

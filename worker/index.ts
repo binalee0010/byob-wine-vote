@@ -1,5 +1,5 @@
 import { PasswordVerifier } from './password-verifier';
-import { getMemberSession, getWorkspaceBySlug, handleMemberRequest, type MemberSession } from './members';
+import { getMemberSession, getWorkspaceBySlug, handleMemberRequest, MemberError, type MemberSession } from './members';
 import { ensureWorkspace, workspaceDeleted, workspaceEnv, workspacePhotoKey, type Workspace } from './workspaces';
 import { retryDeletedPollPhotos } from './poll-deletion';
 import { retryPendingNotices } from './signup-mail';
@@ -36,6 +36,7 @@ type Session = { role: 'admin' | 'participant'; participant_id: string | null; t
 const ids: ActivityId[] = ['byob'];
 const encoder = new TextEncoder();
 const MAX_PHOTO = 5 * 1024 * 1024;
+const MAX_CANDIDATES = 200;
 function memberAuthorization(env: Env) {
   const member = env.MEMBER_SESSION;
   if (!member || !/^[a-f0-9]{64}$/.test(member.tokenHash)) return '0';
@@ -81,6 +82,10 @@ function revisionNumber(value: unknown) {
   return value;
 }
 function requestRevision(value: unknown) { return revisionNumber(value === undefined ? 0 : value); }
+function resultVisibility(value: unknown) {
+  if (value !== 'private' && value !== 'participants' && value !== 'public') fail(400, '결과 공개 범위를 확인해 주세요.', 'invalid_result_visibility');
+  return value;
+}
 function checkParticipantIdentity(expected: unknown, participantId: string | null) {
   if (!participantId) fail(401, '이름을 먼저 확인해 주세요.', 'unauthorized');
   if (expected === undefined) return;
@@ -98,9 +103,12 @@ function activityPublic(a: Activity) {
     votingMethod: publicVotingMethod(a.voting_method), rankPoints: rankPoints(a), candidateOrder: a.candidate_order };
 }
 function apiPath(env: Env, path: string) { return `${env.WORKSPACE ? `/v/${env.WORKSPACE.publicAlias ?? env.WORKSPACE.publicSlug ?? env.WORKSPACE.slug}` : ''}/api${path}`; }
+function candidateName(c: Pick<Candidate, 'number' | 'name'>) {
+  return c.name || '와인 ' + String(c.number).padStart(2, '0');
+}
 function candidatePublic(c: Pick<Candidate, 'id' | 'number' | 'name' | 'description' | 'object_key'>, env: Env) {
   const version=/\/photos\/([a-f0-9]{32})\/[A-Za-z0-9_-]{8,80}$/.exec(c.object_key)?.[1];
-  return { id: c.id, number: c.number, name: c.name, description: c.description ?? '', photoUrl: c.object_key ? apiPath(env, `/photos/${c.id}`)+(version?`?v=${version}`:'') : null };
+  return { id: c.id, number: c.number, name: candidateName(c), description: c.description ?? '', photoUrl: c.object_key ? apiPath(env, `/photos/${c.id}`)+(version?`?v=${version}`:'') : null };
 }
 async function body(request: Request, max = 32768): Promise<Record<string, unknown>> {
   if (!request.headers.get('content-type')?.startsWith('application/json')) fail(415, 'JSON 요청이 필요합니다.');
@@ -126,6 +134,10 @@ function cookieName(env: Env, role: 'admin' | 'participant') {
   return name;
 }
 function sessionCookie(env: Env, role: 'admin' | 'participant', token: string, seconds: number) { return `${cookieName(env, role)}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${seconds}`; }
+async function sessionHash(request: Request, env: Env, role: 'admin' | 'participant') {
+  const token = readCookie(request, cookieName(env, role));
+  return /^[a-f0-9]{64}$/.test(token) ? digest(token) : null;
+}
 async function session(request: Request, env: Env, role: 'admin' | 'participant'): Promise<Session | null> {
   if (role === 'admin' && env.SUPERADMIN_EMAIL) {
     const member = env.MEMBER_SESSION ?? await getMemberSession(request, env);
@@ -133,10 +145,10 @@ async function session(request: Request, env: Env, role: 'admin' | 'participant'
     const valid = await env.DB.prepare(`SELECT 1 WHERE ${memberAuthorization({ ...env, MEMBER_SESSION: member })}`).first();
     return valid ? { role: 'admin', participant_id: null, token_hash: member.tokenHash } : null;
   }
-  const token = readCookie(request, cookieName(env, role)); if (!/^[a-f0-9]{64}$/.test(token)) return null;
+  const hash = await sessionHash(request, env, role); if (!hash) return null;
   const version=role==='admin'?await credentialVersion(env):null;
   const memberGuard = role === 'admin' && env.SUPERADMIN_EMAIL ? ` AND ${memberAuthorization(env)}` : '';
-  return env.DB.prepare(`SELECT role,participant_id,token_hash FROM sessions WHERE token_hash=? AND role=? AND expires_at>? AND(role='participant' OR credential_version=?)${memberGuard}`).bind(await digest(token), role, Date.now(),version).first<Session>();
+  return env.DB.prepare(`SELECT role,participant_id,token_hash FROM sessions WHERE token_hash=? AND role=? AND expires_at>? AND(role='participant' OR credential_version=?)${memberGuard}`).bind(hash, role, Date.now(),version).first<Session>();
 }
 async function requireAdmin(request: Request, env: Env) { return await session(request, env, 'admin') ?? fail(401, '관리자 로그인이 필요합니다.', 'unauthorized'); }
 async function requireParticipant(request: Request, env: Env) {
@@ -186,7 +198,7 @@ async function passwordService(env:Env,path:string,data?:unknown) {
   const stub = env.PASSWORD_VERIFIER.get(env.PASSWORD_VERIFIER.idFromName('admin-password'));
   return stub.fetch(url, init);
 }
-async function credentialVersion(env:Env) {
+export async function credentialVersion(env:Env) {
   if (env.SUPERADMIN_EMAIL && env.WORKSPACE?.namespace) {
     return (await env.DB.prepare('SELECT version FROM admin_credentials WHERE id=1').first<{version:string}>())?.version
       ?? fail(503, '회원 투표 세션 설정을 확인해 주세요.', 'admin_unconfigured');
@@ -199,12 +211,6 @@ async function verifyPassword(password: string, env: Env) {
   const response=await passwordService(env,'/verify',{password});
   if(!response.ok)fail(503,'관리자 비밀번호 설정을 확인해 주세요.','admin_unconfigured');
   return await response.json() as {valid:boolean;version:string};
-}
-export async function legacyAdminCredential(env: Env) {
-  const version = await credentialVersion({ ...env, WORKSPACE: undefined });
-  const credential = await env.DB.prepare('SELECT password_hash FROM admin_credentials WHERE id=1').first<{password_hash:string}>();
-  if (!credential) fail(503, '관리자 비밀번호 설정을 확인해 주세요.', 'admin_unconfigured');
-  return { passwordHash: credential.password_hash, version };
 }
 export async function memberAdminSession(request: Request, env: Env, workspace: Workspace) {
   if(await workspaceDeleted(env,workspace))return sessionCookie(workspaceEnv(env,workspace),'admin','',0);
@@ -263,23 +269,30 @@ function rankedResults(rows: RankedCandidate[], method: VotingMethod, env: Env) 
   const ranked = rankRows(rows, row => row.score, true);
   return ranked.map(c => ({ ...candidatePublic(c, env), candidateId: c.id, rank: c.rank, ...(method === 'winner' ? { votes: c.score } : { points: c.score }) }));
 }
+const participantJoin = "FROM sessions s JOIN participants p ON p.id=s.participant_id AND s.token_hash=? AND s.role='participant' AND s.expires_at>?";
 async function bootstrap(request: Request, env: Env) {
-  const [all, event, participantSession] = await Promise.all([
-    activityRows(env).all<Activity>(), eventInfo(env), session(request, env, 'participant')
+  const [all, event, hash] = await Promise.all([
+    activityRows(env).all<Activity>(), eventInfo(env), sessionHash(request, env, 'participant')
   ]);
-  if (participantSession?.participant_id) await env.DB.prepare(`INSERT OR IGNORE INTO participant_round_entries(participant_id,revision)
-    SELECT ?,revision FROM activities WHERE id='byob' AND status IN ('waiting','open') AND ${activeParticipant} AND ${activePoll(env)}`)
-    .bind(participantSession.participant_id, participantSession.token_hash, participantSession.participant_id, Date.now()).run();
-  let participant: (Participant & { submitted: { byob: boolean }; draftSessionKey: string }) | null = null;
-  if (participantSession?.participant_id) {
-    const person = await env.DB.prepare('SELECT id,name FROM participants WHERE id=?')
-      .bind(participantSession.participant_id).first<Participant>();
+  let participant: (Participant & { submitted: { byob: boolean }; draftSessionKey: string; detailVersion?: string }) | null = null;
+  const round = all.results[0];
+  if (hash && round) {
+    const person = await env.DB.prepare(`SELECT p.id,p.name,a.payload,
+        EXISTS(SELECT 1 FROM participant_round_entries e WHERE e.participant_id=p.id AND e.revision=?) AS entered,
+        CASE WHEN ?='open' THEN (SELECT group_concat(object_key) FROM
+          (SELECT object_key FROM candidates WHERE instr(object_key,'/photos/')>0 ORDER BY number)) END AS photos
+      ${participantJoin} LEFT JOIN answers a ON a.participant_id=p.id AND a.activity_id='byob' WHERE ${activePoll(env)}`)
+      .bind(round.revision, round.status, hash, Date.now())
+      .first<Participant & { payload: string | null; entered: number; photos: string | null }>();
     if (person) {
-      const submitted = await env.DB.prepare("SELECT 1 FROM answers WHERE activity_id='byob' AND participant_id=?")
-        .bind(person.id).first();
+      if (!person.entered && round.status !== 'closed') await env.DB.prepare(`INSERT OR IGNORE INTO participant_round_entries(participant_id,revision)
+        SELECT ?,revision FROM activities WHERE id='byob' AND revision=? AND status IN ('waiting','open') AND ${activeParticipant} AND ${activePoll(env)}`)
+        .bind(person.id, round.revision, hash, person.id, Date.now()).run();
       // This domain-separated one-way value only binds local drafts; no endpoint accepts it as a credential.
-      const draftSessionKey = await digest(JSON.stringify(['byob-local-draft:v1', new URL(request.url).origin, env.WORKSPACE?.namespace ?? env.WORKSPACE?.slug ?? 'standalone', 'byob', all.results.find(row => row.id === 'byob')?.revision, participantSession.token_hash]));
-      participant = { ...person, submitted: { byob: Boolean(submitted) }, draftSessionKey };
+      const draftSessionKey = await digest(JSON.stringify(['byob-local-draft:v1', new URL(request.url).origin, env.WORKSPACE?.namespace ?? env.WORKSPACE?.slug ?? 'standalone', 'byob', round.revision, hash]));
+      // Only replacements change photos while voting. Keep both the answer and storage keys out of bootstrap.
+      const detailVersion = round.status === 'open' ? await digest(JSON.stringify([hash, person.payload, person.photos])) : undefined;
+      participant = { id: person.id, name: person.name, submitted: { byob: person.payload !== null }, draftSessionKey, detailVersion };
     }
   }
   return json({ event, activities: all.results.map(activityPublic), participant, admin: false, mode: 'ranked-byob' });
@@ -339,15 +352,13 @@ async function submit(request: Request, env: Env, id: ActivityId) {
 async function resultAccess(request: Request, env: Env, a: Activity): Promise<string | null> {
   if (a.status !== 'closed' || !a.published || a.result_visibility === 'private') fail(403, '결과가 아직 공개되지 않았습니다.', 'results_unpublished');
   if (a.result_visibility === 'public') return null;
-  const participant = await session(request, env, 'participant');
-  if (!participant?.participant_id || !await env.DB.prepare(`SELECT 1 FROM participant_round_entries e
-    JOIN participants p ON p.id=e.participant_id JOIN activities a ON a.id='byob' AND a.revision=e.revision
-    WHERE e.participant_id=? AND a.revision=? AND a.status='closed' AND a.published=1 AND a.result_visibility='participants'
-      AND ${activeParticipant} AND ${activePoll(env)}`)
-    .bind(participant.participant_id, a.revision, participant.token_hash, participant.participant_id, Date.now()).first()) {
-    fail(403, '이 투표에 참여한 이름으로 입장해 주세요.', 'participant_required');
-  }
-  return participant.participant_id;
+  const hash = await sessionHash(request, env, 'participant');
+  const person = hash && await env.DB.prepare(`SELECT p.id ${participantJoin}
+    JOIN participant_round_entries e ON e.participant_id=p.id JOIN activities a ON a.id='byob' AND a.revision=e.revision
+    WHERE a.revision=? AND a.status='closed' AND a.published=1 AND a.result_visibility='participants' AND ${activePoll(env)}`)
+    .bind(hash, Date.now(), a.revision).first<{id:string}>();
+  if (!person) fail(403, '이 투표에 참여한 이름으로 입장해 주세요.', 'participant_required');
+  return person.id;
 }
 async function results(request: Request, env: Env, id: ActivityId) {
   const initial = await activity(env, id);
@@ -474,13 +485,12 @@ async function updateSettings(request: Request, env: Env, admin: Session) {
     if (typeof entry.id !== 'string') fail(400, '이벤트를 확인해 주세요.');
     const id = activityId(entry.id);
     const settings = activitySettings(entry);
-    const visibility = entry.resultVisibility;
-    if (visibility !== undefined && visibility !== 'private' && visibility !== 'participants' && visibility !== 'public') {
-      fail(400, '결과 공개 범위를 확인해 주세요.', 'invalid_result_visibility');
-    }
-    const publishOnClose = visibility === undefined ? null : Number(visibility !== 'private');
-    if (publishOnClose === null && Object.values(settings).every(value => value === null)) fail(400, '저장할 이벤트 설정을 확인해 주세요.');
-    return { id, revision: revisionNumber(entry.revision), publishOnClose, resultVisibility: visibility ?? null, ...settings };
+    const visibility = entry.resultVisibility === undefined ? null : resultVisibility(entry.resultVisibility);
+    const expectedStatus = visibility ? entry.expectedStatus : null;
+    if (visibility && expectedStatus !== 'waiting' && expectedStatus !== 'open' && expectedStatus !== 'closed') fail(400, '투표 진행 상태를 확인해 주세요.');
+    if (!visibility && Object.values(settings).every(value => value === null)) fail(400, '저장할 이벤트 설정을 확인해 주세요.');
+    return { id, revision: revisionNumber(entry.revision), publishOnClose: visibility ? Number(visibility !== 'private') : null,
+      resultVisibility: visibility, expectedStatus, expectedResultVisibility: visibility ? resultVisibility(entry.expectedResultVisibility) : null, ...settings };
   });
   if (new Set(edits.map(edit => edit.id)).size !== edits.length) fail(400, '같은 이벤트가 두 번 포함되어 있습니다.');
   const saveEvent = title !== null || startsAt !== null || memo !== null;
@@ -491,12 +501,14 @@ async function updateSettings(request: Request, env: Env, admin: Session) {
     SELECT json_extract(value,'$.id') AS id,json_extract(value,'$.revision') AS revision,
       json_extract(value,'$.title') AS title,json_extract(value,'$.votingMethod') AS voting_method,
       json_extract(value,'$.rankPoints') AS rank_points,json_extract(value,'$.publishOnClose') AS publish_on_close,json_extract(value,'$.resultVisibility') AS result_visibility,
+      json_extract(value,'$.expectedStatus') AS expected_status,json_extract(value,'$.expectedResultVisibility') AS expected_visibility,
       json_extract(value,'$.candidateOrder') AS candidate_order FROM json_each(?)
   )`;
-  // Each statement uses the same guard. Accepted updates cannot change any of its conditions.
+  // Save the event first so the audience guard sees the same state in both statements.
   const guard = `${activeAdmin(env)} AND EXISTS(SELECT 1 FROM event WHERE id=1) AND NOT EXISTS (
     SELECT 1 FROM edits e LEFT JOIN activities a ON a.id=e.id
     WHERE a.id IS NULL OR a.revision<>e.revision
+    OR (e.result_visibility IS NOT NULL AND (a.status IS NOT e.expected_status OR a.result_visibility IS NOT e.expected_visibility))
     OR (e.rank_points IS NOT NULL AND coalesce(e.voting_method,a.voting_method)<>'top2')
     OR (a.started_at IS NOT NULL AND (
       (e.voting_method IS NOT NULL AND e.voting_method IS NOT a.voting_method)
@@ -544,15 +556,18 @@ async function changeState(request: Request, env: Env, id: ActivityId, admin: Se
     sql = "UPDATE activities SET status='open',started_at=coalesce(started_at,?) WHERE id=? AND published=0 AND results_locked=0 AND status IN ('waiting','closed') AND EXISTS(SELECT 1 FROM candidates)";
     sql += " AND (voting_method<>'top2' OR (SELECT count(*) FROM candidates)>=json_array_length(rank_points))";
   }
-  else if (data.action === 'close') sql = "UPDATE activities SET status='closed',published=publish_on_close WHERE id=? AND published=0 AND status='open'";
+  else if (data.action === 'close') sql = "UPDATE activities SET status='closed',published=publish_on_close WHERE id=? AND published=0 AND status='open' AND result_visibility=?";
   else if (data.action === 'publish') sql = "UPDATE activities SET published=1,result_visibility='public' WHERE id=? AND status='closed' AND published=0";
   else return fail(400, '상태 변경을 확인해 주세요.');
   const startedAt = data.action === 'open' ? [new Date().toISOString()] : [];
+  const audience = data.action === 'close' ? [resultVisibility(data.expectedResultVisibility)] : [];
   const result = await env.DB.prepare(`${sql} AND revision=? AND ${activeAdmin(env)}`)
-    .bind(...startedAt, id, revision, admin.token_hash, Date.now()).run();
+    .bind(...startedAt, id, ...audience, revision, admin.token_hash, Date.now()).run();
   if (!result.meta.changes) {
     await requireAdmin(request, env);
-    sameRevision(await activity(env, id), revision);
+    const current = await activity(env, id);
+    sameRevision(current, revision);
+    if (data.action === 'close' && current.result_visibility !== data.expectedResultVisibility) fail(409, '결과 공개 범위가 바뀌었습니다. 다시 확인한 뒤 마감해 주세요.', 'settings_conflict');
     if (data.action === 'open' && !await env.DB.prepare('SELECT 1 FROM candidates').first()) fail(409, '등록된 와인이 없습니다. 와인을 먼저 등록해 주세요.', 'no_candidates');
     fail(409, '현재 상태에서는 변경할 수 없습니다. 등록된 와인과 투표 방식을 확인해 주세요.', 'state_conflict');
   }
@@ -568,8 +583,9 @@ async function resetActivities(request: Request, env: Env, admin: Session, id?: 
   const rounds = `WITH rounds AS MATERIALIZED (
     SELECT id,revision FROM activities WHERE ${activityIds.map(() => '(id=? AND revision=?)').join(' OR ')}
   )`;
-  const guard = `(SELECT count(*) FROM rounds)=? AND ${activeAdmin(env)}`;
-  const values = [...activityIds.flatMap(key => [key, revisionNumber(expected[key])]), activityIds.length, admin.token_hash, Date.now()];
+  const guard = `(SELECT count(*) FROM rounds)=? AND ${resetParticipationGuard} AND ${activeAdmin(env)}`;
+  const values = [...activityIds.flatMap(key => [key, revisionNumber(expected[key])]), activityIds.length,
+    revisionNumber(data.expectedRosterRevision), revisionNumber(data.expectedSubmittedCount), admin.token_hash, Date.now()];
   // Keep the round unchanged until the last statement so every deletion has the same atomic guard.
   const changed = await env.DB.batch([
     env.DB.prepare(`${rounds} DELETE FROM sessions WHERE role='participant' AND ${guard}`).bind(...values),
@@ -580,10 +596,13 @@ async function resetActivities(request: Request, env: Env, admin: Session, id?: 
   ]);
   if (changed[3].results.length !== activityIds.length) {
     await requireAdmin(request, env);
-    fail(409, '이벤트 회차가 바뀌었습니다. 화면을 새로 고쳐 주세요.', 'revision_changed');
+    sameRevision(await activity(env, 'byob'), revisionNumber(expected.byob));
+    fail(409, '참여 현황이 바뀌었습니다. 다시 확인해 주세요.', 'roster_changed');
   }
   return ok();
 }
+const resetParticipationGuard = `EXISTS(SELECT 1 FROM event WHERE id=1 AND roster_revision=?)
+  AND (SELECT count(*) FROM answers WHERE activity_id='byob')=?`;
 async function resetRankedVote(request: Request, env: Env, admin: Session) {
   const data = await body(request);
   if (data.confirm !== 'reset-all') fail(400, '현재 투표 전체 초기화를 확인해 주세요.');
@@ -591,14 +610,14 @@ async function resetRankedVote(request: Request, env: Env, admin: Session) {
   const rosterGuard = await sharedRosterGuard(env);
   const updated = await env.DB.prepare(`UPDATE activities SET status='waiting',published=0,publish_on_close=0,started_at=NULL,
     revision=revision+1,full_reset_revision=revision+1
-    WHERE id='byob' AND revision=? AND EXISTS(SELECT 1 FROM event WHERE id=1 AND roster_revision=?)
+    WHERE id='byob' AND revision=? AND ${resetParticipationGuard} AND (SELECT count(*) FROM candidates)=?
     AND ${rosterGuard} AND ${activeAdmin(env)} RETURNING revision`)
-    .bind(revision, rosterRevision, admin.token_hash, Date.now()).first<{ revision: number }>();
+    .bind(revision, rosterRevision, revisionNumber(data.expectedSubmittedCount), revisionNumber(data.expectedCandidateCount), admin.token_hash, Date.now()).first<{ revision: number }>();
   if (!updated) {
     await requireAdmin(request, env);
     sameRevision(await activity(env, 'byob'), revision);
     await requireExclusiveRoster(env, rosterGuard);
-    fail(409, '참여 현황이 바뀌었습니다. 다시 확인해 주세요.', 'roster_changed');
+    fail(409, '참여 현황이나 와인 목록이 바뀌었습니다. 다시 확인해 주세요.', 'roster_changed');
   }
   return json({ ok: true, revision: updated.revision, cleanupPending: await retryCandidatePhotoCleanup(env) });
 }
@@ -635,7 +654,8 @@ async function addCandidate(request: Request, env: Env, admin: Session) {
   } else {
     return fail(415, '와인 등록 요청의 형식을 확인해 주세요.');
   }
-  const name = form && data.name === null ? null : text(data.name, '와인 이름', 160), requestId = text(data.requestId, '요청 ID', 80);
+  // Only an omitted photo name is automatic. Previously stored names cannot be distinguished from typed names.
+  const name = form && data.name === null ? '' : text(data.name, '와인 이름', 160), requestId = text(data.requestId, '요청 ID', 80);
   const description = text(data.description ?? '', '와인 설명', 2000, false);
   if (!/^[A-Za-z0-9_-]{8,80}$/.test(requestId)) fail(400, '요청 ID를 확인해 주세요.');
   const revision = revisionNumber(data.revision);
@@ -649,42 +669,33 @@ async function addCandidate(request: Request, env: Env, admin: Session) {
   if (a.started_at) fail(409, '투표 시작 후 와인을 변경할 수 없습니다.', 'candidates_locked');
   const id = crypto.randomUUID();
   let key = '', photoType = '';
-  if (form) {
-    const file = form.get('file');
-    if (!(file instanceof File) || !file.size || file.size > MAX_PHOTO) fail(413, '사진은 5MB 이하로 등록해 주세요.');
-    const content = new Uint8Array(await file.arrayBuffer());
-    photoType = imageType(content);
-    if (file.type !== photoType) fail(415, '사진 내용과 형식이 일치하지 않습니다.');
-    key = workspacePhotoKey(env.WORKSPACE, `candidates/${id}`);
-    await env.PHOTOS.put(key, content, { httpMetadata: { contentType: photoType } });
-  }
   try {
+    if (form) {
+      const file = form.get('file');
+      if (!(file instanceof File) || !file.size || file.size > MAX_PHOTO) fail(413, '사진은 5MB 이하로 등록해 주세요.');
+      const content = new Uint8Array(await file.arrayBuffer());
+      photoType = imageType(content);
+      if (file.type !== photoType) fail(415, '사진 내용과 형식이 일치하지 않습니다.');
+      key = workspacePhotoKey(env.WORKSPACE, `candidates/${id}`);
+      await env.PHOTOS.put(key, content, { httpMetadata: { contentType: photoType } });
+    }
     await env.DB.prepare(`INSERT INTO candidates(id,number,name,description,object_key,content_type,request_id)
-      SELECT ?,next_number,coalesce(?,'와인 ' || printf('%02d',next_number)),?,?,?,?
-      FROM (SELECT coalesce(max(number),0)+1 AS next_number FROM candidates)
-      WHERE EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND started_at IS NULL) AND ${activeAdmin(env)}
+      SELECT ?,next_number,?,?,?,?,?
+      FROM (SELECT coalesce(max(number),0)+1 AS next_number,count(*) AS total FROM candidates)
+      WHERE total<${MAX_CANDIDATES} AND EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND started_at IS NULL) AND ${activeAdmin(env)}
       ON CONFLICT(request_id) DO NOTHING`).bind(id, name, description, key, photoType, requestId, revision, admin.token_hash, Date.now()).run();
     const saved = await lookup().first<Candidate>();
     if (!saved) {
       await requireAdmin(request, env);
       sameRevision(await activity(env, 'byob'), revision);
+      if (await env.DB.prepare(`SELECT 1 FROM candidates LIMIT 1 OFFSET ${MAX_CANDIDATES - 1}`).first())
+        fail(409, `와인은 최대 ${MAX_CANDIDATES}개까지 등록할 수 있습니다.`, 'candidate_limit');
       fail(409, '투표가 시작되어 와인을 추가할 수 없습니다.', 'candidates_locked');
     }
-    if (key && saved.id !== id) await env.PHOTOS.delete(key);
-    return json({ candidate: candidatePublic(saved, env), reused: saved.id !== id });
+    const cleanupPending = key && saved.id !== id ? await discardUpload(env, key) : 0;
+    return json({ candidate: candidatePublic(saved, env), reused: saved.id !== id, cleanupPending });
   } catch (error) {
-    // A failed response can follow a committed INSERT; preserve its object on ambiguous DB failures.
-    if (key) {
-      try {
-        const committed = await env.DB.prepare('SELECT 1 FROM candidates WHERE object_key=?').bind(key).first();
-        if (!committed) {
-          try { await env.PHOTOS.delete(key); }
-          catch {
-            await env.DB.prepare('INSERT OR IGNORE INTO candidate_photo_cleanup(object_key) VALUES(?)').bind(key).run();
-          }
-        }
-      } catch { /* Preserve the object until reconciliation is possible. */ }
-    }
+    if (key) await discardUpload(env, key);
     throw error;
   }
 }
@@ -718,23 +729,19 @@ async function replaceCandidatePhoto(request:Request,env:Env,id:string,admin:Ses
     if(!saved){
       await requireAdmin(request,env);sameRevision(await activity(env,'byob'),revision);
       const current=await env.DB.prepare('SELECT * FROM candidates WHERE id=?').bind(id).first<Candidate>();
-      if(current && reused(current)){await removeCandidatePhotos(env,[key]);return json({ok:true,candidate:candidatePublic(current,env),reused:true});}
+      if(current && reused(current))return json({ok:true,candidate:candidatePublic(current,env),reused:true,cleanupPending:await discardUpload(env,key)});
       fail(409,'사진이 변경되었습니다. 화면을 새로 고쳐 주세요.','photo_changed');
     }
     return json({ok:true,candidate:candidatePublic(saved,env),cleanupPending:await retryCandidatePhotoCleanup(env)});
   }catch(error){
-    // The UPDATE may have committed even when its response failed; referenced objects must survive.
-    try{await removeCandidatePhotos(env,[key]);}
-    catch{try{await env.DB.prepare(`INSERT OR IGNORE INTO candidate_photo_cleanup(object_key) SELECT ?
-      WHERE NOT EXISTS(SELECT 1 FROM candidates WHERE object_key=?)
-      AND NOT EXISTS(SELECT 1 FROM vote_history h CROSS JOIN json_each(h.snapshot,'$.rows') c WHERE json_extract(c.value,'$.object_key')=?)`).bind(key,key,key).run();}catch{/* Preserve the object if reference checks are unavailable. */}}
+    await discardUpload(env,key);
     throw error;
   }
 }
 async function changeCandidate(request: Request, env: Env, id: string, admin: Session) {
   const data = await body(request), revision = requestRevision(data.revision);
-  const original = await env.DB.prepare('SELECT name,description FROM candidates WHERE id=?').bind(id).first<Candidate>();
-  const name = original && data.name === original.name ? original.name : text(data.name, '와인 이름', 160);
+  const original = await env.DB.prepare('SELECT number,name,description FROM candidates WHERE id=?').bind(id).first<Candidate>();
+  const name = original && data.name === candidateName(original) ? original.name : text(data.name, '와인 이름', 160);
   const description = data.description === undefined ? null : original && data.description === original.description ? original.description! : text(data.description, '와인 설명', 2000, false);
   const result = await env.DB.prepare(`UPDATE candidates SET name=?,description=coalesce(?,description) WHERE id=?
     AND EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND (started_at IS NULL OR status='closed')) AND ${activeAdmin(env)}`)
@@ -756,7 +763,7 @@ async function renameCandidates(request: Request, env: Env, admin: Session) {
     const edit = value as Record<string, unknown>;
     if (typeof edit.id !== 'string' || !edit.id.length || edit.id.length > 80 || edit.id.trim() !== edit.id) fail(400, '와인 ID를 확인해 주세요.');
     const original = originals.get(edit.id);
-    return { id: edit.id, name: original && edit.name === original.name ? original.name : text(edit.name, '와인 이름', 160), ...(edit.description === undefined ? {} : {description:original && edit.description === original.description ? original.description : text(edit.description, '와인 설명', 2000, false)}) };
+    return { id: edit.id, name: original && edit.name === candidateName(original) ? original.name : text(edit.name, '와인 이름', 160), ...(edit.description === undefined ? {} : {description:original && edit.description === original.description ? original.description : text(edit.description, '와인 설명', 2000, false)}) };
   });
   if (new Set(names.map(edit => edit.id)).size !== names.length) fail(400, '같은 와인이 두 번 포함되어 있습니다.');
   const updated = await env.DB.prepare(`WITH edits AS MATERIALIZED (
@@ -778,7 +785,7 @@ async function renameCandidates(request: Request, env: Env, admin: Session) {
   return ok();
 }
 async function reorderCandidates(request: Request, env: Env, admin: Session) {
-  const data = await body(request); if (!Array.isArray(data.ids) || data.ids.length > 200 || data.ids.some(id => typeof id !== 'string') || new Set(data.ids).size !== data.ids.length) fail(400, '와인 순서를 확인해 주세요.');
+  const data = await body(request); if (!Array.isArray(data.ids) || data.ids.length > MAX_CANDIDATES || data.ids.some(id => typeof id !== 'string') || new Set(data.ids).size !== data.ids.length) fail(400, '와인 순서를 확인해 주세요.');
   const list = data.ids as string[];
   const revision = requestRevision(data.revision);
   const encoded = JSON.stringify(list);
@@ -811,11 +818,19 @@ async function deleteCandidate(request: Request, env: Env, id: string, admin: Se
     sameRevision(await activity(env, 'byob'), revision);
     fail(409, '와인이 없거나 투표가 이미 시작되었습니다.', 'candidates_locked');
   }
-  if (removed.object_key) {
-    const pending = await env.DB.prepare('SELECT object_key FROM candidate_photo_cleanup WHERE object_key=?').bind(removed.object_key).first();
-    if (pending) await removeCandidatePhotos(env, [removed.object_key]);
+  return json({ ok: true, cleanupPending: removed.object_key ? await retryCandidatePhotoCleanup(env) : 0 });
+}
+// A failed upload response can follow a committed write. Check live and archived references before cleanup.
+async function discardUpload(env: Env, key: string) {
+  try { await removeCandidatePhotos(env, [key]); return 0; }
+  catch {
+    try {
+      await env.DB.prepare(`INSERT OR IGNORE INTO candidate_photo_cleanup(object_key) SELECT ?
+        WHERE NOT EXISTS(SELECT 1 FROM candidates WHERE object_key=?)
+        AND NOT EXISTS(SELECT 1 FROM vote_history h CROSS JOIN json_each(h.snapshot,'$.rows') c WHERE json_extract(c.value,'$.object_key')=?)`).bind(key,key,key).run();
+    } catch { console.error('photo_cleanup_unavailable'); }
+    return 1;
   }
-  return ok();
 }
 async function removeCandidatePhotos(env: Env, keys: string[]) {
   if (!keys.length) return;
@@ -830,15 +845,21 @@ function candidatePhotoCleanupCount(env: Env) {
   return env.DB.prepare('SELECT count(*) AS count FROM candidate_photo_cleanup');
 }
 async function retryCandidatePhotoCleanup(env: Env) {
-  const pending = await env.DB.prepare('SELECT object_key FROM candidate_photo_cleanup ORDER BY object_key LIMIT 1000').all<{ object_key: string }>();
-  try { await removeCandidatePhotos(env, pending.results.map(row => row.object_key)); }
-  catch { /* Keep the deletion keys available for retry. */ }
-  return (await candidatePhotoCleanupCount(env).first<number>('count')) ?? 0;
+  try {
+    const pending = await env.DB.prepare('SELECT object_key FROM candidate_photo_cleanup ORDER BY object_key LIMIT 1000').all<{ object_key: string }>();
+    try { await removeCandidatePhotos(env, pending.results.map(row => row.object_key)); }
+    catch { /* Keep the deletion keys available for retry. */ }
+    return (await candidatePhotoCleanupCount(env).first<number>('count')) ?? 0;
+  } catch {
+    console.error('photo_cleanup_unavailable');
+    return 1;
+  }
 }
 async function resetCandidates(request: Request, env: Env, admin: Session) {
   const data = await body(request);
   if (data.confirm !== 'reset-wines') fail(400, '와인 초기화를 확인해 주세요.');
   const revision = revisionNumber(data.revision);
+  const expectedCount = revisionNumber(data.expectedCandidateCount);
   const waiting = "started_at IS NULL AND status='waiting' AND published=0";
   const attempt = async () => {
     // The revision trigger hides results as it does for a new round. No vote existed here, so the host's audience choice returns
@@ -847,13 +868,15 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
     const audience = [kept?.result_visibility ?? 'private', kept?.publish_on_close ?? 0];
     const guard = `${activeAdmin(env)}
       AND EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND ${waiting} AND result_visibility=? AND publish_on_close=?)
-      AND NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob')`;
-    const now = Date.now(), bindings = [admin.token_hash, now, revision, ...audience];
-    const [removed, updated] = await env.DB.batch([
-      env.DB.prepare(`DELETE FROM candidates WHERE ${guard} RETURNING object_key`).bind(...bindings),
+      AND NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob') AND (SELECT count(*) FROM candidates)=?`;
+    const bindings = [admin.token_hash, Date.now(), revision, ...audience, expectedCount];
+    const [, updated, , removed] = await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO participant_round_entries(participant_id,revision)
+        SELECT participant_id,revision+1 FROM participant_round_entries WHERE revision=? AND ${guard}`).bind(revision, ...bindings),
       env.DB.prepare(`UPDATE activities SET revision=revision+1 WHERE id='byob' AND ${guard} RETURNING revision`).bind(...bindings),
-      // changes() counts the statement just above without its trigger: the audience returns only when this batch opened the round, so a refused reset writes nothing.
-      env.DB.prepare("UPDATE activities SET result_visibility=?,publish_on_close=? WHERE id='byob' AND changes()=1").bind(...audience)
+      // changes() follows each single-row UPDATE, excluding triggers. Never recheck the count after deleting.
+      env.DB.prepare("UPDATE activities SET result_visibility=?,publish_on_close=? WHERE id='byob' AND changes()=1").bind(...audience),
+      env.DB.prepare('DELETE FROM candidates WHERE changes()=1 RETURNING object_key')
     ]);
     return { deleted: removed.results.length, revision: (updated.results[0] as { revision: number } | undefined)?.revision };
   };
@@ -864,6 +887,8 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
     await requireAdmin(request, env);
     const current = await activity(env, 'byob');
     sameRevision(current, revision);
+    if (await env.DB.prepare('SELECT count(*) AS n FROM candidates').first<number>('n') !== expectedCount)
+      fail(409, '와인 수가 바뀌었습니다. 다시 확인해 주세요.', 'candidate_list_changed');
     // Nothing is locked when settings were saved before both tries, and the same reset works a moment later.
     if (!current.started_at && current.status === 'waiting' && !current.published)
       fail(409, '다른 화면에서 설정을 저장하고 있어 초기화하지 못했습니다. 다시 시도해 주세요.', 'state_conflict');
@@ -916,7 +941,7 @@ async function participantLogin(request: Request, env: Env) {
   return json({ participant }, 200, { 'Set-Cookie': sessionCookie(env, 'participant', token, seconds) });
 }
 async function renameParticipant(request: Request, env: Env) {
-  await rateLimit(request, env, 'participant', 120);
+  await rateLimit(request, env, 'participant-rename', 120);
   const participant = await requireParticipant(request, env), data = await body(request);
   // A name form left open while another tab entered as someone else must not rename that other participant.
   checkParticipantIdentity(data.expectedParticipantId, participant.id);
@@ -1120,11 +1145,16 @@ async function memberRoute(request: Request, env: Env, ctx?: ExecutionContext): 
   }
   return route(request, env);
 }
-function errorResponse(error: unknown) {
-  if (error instanceof ApiError) return json({ error: error.message, code: error.code }, error.status);
+function errorResponse(error: unknown, path: string) {
+  if (error instanceof ApiError || error instanceof MemberError) return json({ error: error.message, code: error.code }, error.status);
   const message = error instanceof Error ? error.message : '';
   if(/poll_deleted/.test(message))return json({error:'투표 주소가 없습니다.',code:'not_found'},404);
   const conflict = /UNIQUE constraint|candidates_locked|activity_closed|candidate_missing|credential_changed/.test(message);
+  if (!conflict) {
+    const route = /^(?:\/v\/[^/]+)?(\/api\/(?:admin|members|session|bootstrap|activities|results|photos))(?:\/|$)/.exec(path)?.[1] ?? 'other';
+    const kind = /D1_ERROR|SQLITE_/.test(message) ? 'database' : error instanceof TypeError ? 'type' : 'unexpected';
+    console.error('request_failed', { route, kind });
+  }
   return json({ error: conflict ? '현재 상태와 충돌합니다. 화면을 새로 고쳐 주세요.' : '요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.', code: conflict ? 'conflict' : 'server_error' }, conflict ? 409 : 500);
 }
 
@@ -1139,7 +1169,7 @@ export default {
         response = await (env.SUPERADMIN_EMAIL ? memberRoute(request, env, ctx) : route(request, env));
       }
     }
-    catch (error) { response = errorResponse(error); }
+    catch (error) { response = errorResponse(error, path); }
     const headers = new Headers(response.headers);
     headers.set('X-Content-Type-Options', 'nosniff');
     headers.set('Referrer-Policy', 'no-referrer');

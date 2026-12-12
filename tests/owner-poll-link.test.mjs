@@ -10,6 +10,22 @@ function memberClient(mf){const request=client(mf);let csrf='';return async(path
 const login=owner=>owner('/api/members/login','POST',{email:bindings.SUPERADMIN_EMAIL,password:TEST_PASSWORD});
 async function workerModule(){const bundle=await build({entryPoints:['worker/index.ts'],bundle:true,write:false,format:'esm',platform:'node',external:['node:*'],loader:{'.sql':'text'}});return (await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`)).default;}
 
+test('route errors preserve known statuses and only log safe categories for unexpected failures', async () => {
+  const worker = await workerModule();
+  const request = new Request('https://vote.test/v/' + 'a'.repeat(32) + '/api/bootstrap?email=private@example.test');
+  const logs = [], previous = console.error;
+  console.error = (...args) => logs.push(args);
+  try {
+    const missing = await worker.fetch(request, { ...bindings, DB: { prepare: () => ({ first: async () => null }) } });
+    assert.equal(missing.status, 503);
+    assert.equal((await missing.json()).code, 'members_unconfigured');
+    const failed = await worker.fetch(request, { ...bindings, DB: { prepare() { throw Error('D1_ERROR: private@example.test'); } } });
+    assert.equal(failed.status, 500);
+    assert.equal((await failed.json()).code, 'server_error');
+    assert.deepEqual(logs, [['request_failed', { route: '/api/bootstrap', kind: 'database' }]]);
+  } finally { console.error = previous; }
+});
+
 test('owner public mapping is additive, random per install and preserves all internal identities and tombstones',async()=>{
   const sql=await readFile(new URL('../migrations/0010_owner_poll_link.sql',import.meta.url),'utf8');
   assert.equal(sql,await readFile(new URL('../migrations-existing/0021_owner_poll_link.sql',import.meta.url),'utf8'));
@@ -81,11 +97,11 @@ test('opaque owner address is stable for sessions, poll lists, photos, ballots a
     assert.equal((await owner('/api/members/session')).body.member.workspaceSlug,slug);
     const added=await owner(base+'/admin/candidates','POST',photo('Preserved wine'));assert.equal(added.status,200);const wine=added.body.candidate;
     assert.equal(wine.photoUrl,base+'/photos/'+wine.id);
-    assert.equal((await owner(base+'/admin/settings','PATCH',{event:{title:'Existing owner gathering'},activities:[{id:'byob',revision:0,votingMethod:'winner',resultVisibility:'public'}]})).status,200);
+    assert.equal((await owner(base+'/admin/settings','PATCH',{event:{title:'Existing owner gathering'},activities:[{id:'byob',revision:0,votingMethod:'winner',resultVisibility:'public',expectedStatus:'waiting',expectedResultVisibility:'private'}]})).status,200);
     assert.equal((await owner(base+'/admin/activities/byob/state','POST',{action:'open',revision:0})).status,200);
     const joined=await person(base+'/session','POST',{name:'Original person'});assert.equal(joined.status,200);const id=joined.body.participant.id;
     assert.equal((await person(base+'/activities/byob/answer','PUT',{ranking:[wine.id],revision:0})).status,200);
-    assert.equal((await owner(base+'/admin/activities/byob/state','POST',{action:'close',revision:0})).status,200);
+    assert.equal((await owner(base+'/admin/activities/byob/state','POST',{action:'close',revision:0,expectedResultVisibility:'public'})).status,200);
     const before=(await local.db.prepare('SELECT * FROM answers').all()).results;
     const listed=await owner('/api/members/polls');assert.deepEqual(listed.body.polls,[{slug,title:'Existing owner gathering',status:'closed'}]);
     const internal=await local.db.prepare("SELECT * FROM member_polls WHERE slug='owner'").first();assert.equal(internal.namespace,null);assert.equal(internal.member_id,'owner');
@@ -111,7 +127,7 @@ test('opaque owner address is stable for sessions, poll lists, photos, ballots a
     assert.equal((await local.db.prepare('SELECT slug FROM owner_poll_link WHERE id=1').first()).slug,slug);
     assert.equal((await anon('/api/mode')).body.ownerUrl,undefined);assert(!JSON.stringify((await anon('/api/members/session')).body).includes(slug));
     const credentials=await local.db.prepare('SELECT * FROM admin_credentials').first();
-    const removed=await owner('/api/members/polls/'+slug,'DELETE',{confirm:'delete-poll'});assert.deepEqual(removed.body,{ok:true,slug});
+    const removed=await owner('/api/members/polls/'+slug,'DELETE',{confirm:'delete-poll',expectedRevision:0,expectedStatus:'closed'});assert.deepEqual(removed.body,{ok:true,slug});
     assert.equal((await owner('/api/members/polls/'+slug,'DELETE',{confirm:'delete-poll'})).status,200);
     assert.equal((await owner(base+'/admin/state')).status,404);assert.equal((await person(base+'/bootstrap')).status,404);assert.equal((await owner('/api/admin/state')).status,404);
     assert.equal((await person(shortBase+'/bootstrap')).status,404);assert.equal((await owner(shortBase+'/admin/state')).status,404);
@@ -144,7 +160,7 @@ test('missing and deleted poll addresses open the app shell with 404 while API c
     const env={...bindings,DB:local.db,PHOTOS:await local.mf.getR2Bucket('PHOTOS'),ASSETS:shell};
     const open=(path,init,assets=shell)=>worker.fetch(new Request('https://vote.test'+path,init),{...env,ASSETS:assets});
     const live=await open(alias);assert.equal(live.status,200);assert.match(await live.text(),/<title>Vote/);
-    assert.equal((await owner('/api/members/polls/'+poll.slug,'DELETE',{confirm:'delete-poll'})).status,200);
+    assert.equal((await owner('/api/members/polls/'+poll.slug,'DELETE',{confirm:'delete-poll',expectedRevision:0,expectedStatus:'waiting'})).status,200);
     const missing={error:'투표 주소가 없습니다.',code:'not_found'};
     for(const path of [alias,alias+'/',`/v/${poll.slug}`,'/v/'+'a'.repeat(32),'/v/2345abcd','/v/owner','/v/Not-A-Poll','/v/2345abcd/extra']){
       const response=await open(path);assert.equal(response.status,404,path);

@@ -157,7 +157,8 @@ export function progressSettingsUpdate(state: SettingsState, server: Record<stri
     if (title === undefined && votingMethod === undefined && candidateOrder === undefined && rankPoints === undefined && resultVisibility === undefined) return [];
     return [{
       id: activity.id, revision: activity.revision, title,
-      votingMethod, ...(candidateOrder ? { candidateOrder } : {}), ...(rankPoints ? { rankPoints } : {}), ...(resultVisibility ? { resultVisibility } : {}),
+      votingMethod, ...(candidateOrder ? { candidateOrder } : {}), ...(rankPoints ? { rankPoints } : {}),
+      ...(resultVisibility ? { resultVisibility, expectedStatus: activity.status, expectedResultVisibility: activity.resultVisibility } : {}),
     }];
   });
   if (activities.length) patch.activities = activities;

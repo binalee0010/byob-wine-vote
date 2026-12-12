@@ -7,8 +7,11 @@ import { client, createApp, photo, PNG, TEST_PASSWORD } from './harness.mjs';
 
 const state = async (api, base = '/api') => (await api(`${base}/admin/state`)).body;
 const settings = (api, patch, revision = 0, base = '/api', event) => api(`${base}/admin/settings`, 'PATCH', { event, activities: [{ id: 'byob', revision, ...patch }] });
-const control = (api, action, revision = 0, base = '/api') => api(`${base}/admin/activities/byob/state`, 'POST', { action, revision });
-const reset = (api, expectedRevision = 0, base = '/api') => api(`${base}/admin/activities/byob/reset`, 'POST', { confirm: 'reset', expectedRevision });
+const control = (api, action, revision = 0, base = '/api') => api(`${base}/admin/activities/byob/state`, 'POST', { action, revision, expectedResultVisibility: 'public' });
+const reset = async (api, expectedRevision = 0, base = '/api') => {
+  const seen = await state(api, base);
+  return api(`${base}/admin/activities/byob/reset`, 'POST', { confirm: 'reset', expectedRevision, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: seen.submittedCount });
+};
 const ids = candidates => candidates.map(candidate => candidate.id);
 const dump = async (db, prefix = '') => Object.fromEntries(await Promise.all(['event', 'activities', 'participants', 'sessions', 'participant_entries', 'participant_round_entries', 'candidates', 'answers', 'vote_history', 'candidate_photo_cleanup']
   .map(async table => [table, (await db.prepare(`SELECT * FROM ${prefix}${table} ORDER BY rowid`).all()).results])));
@@ -36,7 +39,7 @@ for (const method of ['winner', 'custom', 'full']) test(`registered and stable p
     assert.equal((await anon('/api/activities/byob')).status, 401);
     assert.deepEqual((await people[0]('/api/activities/byob')).body.candidates, canonical);
     assert.equal((await reset(admin)).status, 200);
-    assert.equal((await settings(admin, { candidateOrder: 'random', resultVisibility: 'public' }, 1)).status, 200);
+    assert.equal((await settings(admin, { candidateOrder: 'random', resultVisibility: 'public', expectedStatus: 'waiting', expectedResultVisibility: 'private' }, 1)).status, 200);
     assert.equal((await control(admin, 'open', 1)).status, 200);
     const orders = [];
     for (const [index, person] of people.entries()) {
@@ -102,7 +105,7 @@ for (const legacy of [false, true]) test(`candidate order settings validate, pre
     assert.equal((await configure({ candidateOrder: 'registered', title: 'Must not save', revision: 0 })).body.code, 'candidate_order_locked');
     assert.deepEqual(await dump(local.db), opened);
     await assert.rejects(local.db.prepare("UPDATE activities SET candidate_order='registered' WHERE id='byob'").run(), /candidate_order_locked/);
-    assert.equal((await settings(admin, { candidateOrder: 'random', votingMethod: 'full', resultVisibility: 'public' }, 0, '/api', { memo: 'Allowed note' })).status, 200);
+    assert.equal((await settings(admin, { candidateOrder: 'random', votingMethod: 'full', resultVisibility: 'public', expectedStatus: 'open', expectedResultVisibility: 'private' }, 0, '/api', { memo: 'Allowed note' })).status, 200);
     assert.equal((await configure({ candidateOrder: 'random', title: 'Allowed title', revision: 0 })).status, 200);
     assert.equal((await control(admin, 'close')).status, 200);
     assert.equal((await settings(admin, { candidateOrder: 'registered' })).body.code, 'candidate_order_locked');
@@ -168,8 +171,8 @@ test('closing or resetting during random ordering is rejected by the final activ
         if (!intercepted && new TextDecoder().decode(bytes).startsWith('["owner","byob",0,')) {
           intercepted = true;
           const response = action === 'close'
-            ? await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0 })
-            : await admin('/api/admin/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: 0 });
+            ? await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0, expectedResultVisibility: 'private' })
+            : await admin('/api/admin/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: 0, expectedRosterRevision: 1, expectedSubmittedCount: 0 });
           assert.equal(response.status, 200);
         }
         return originalDigest.call(this, algorithm, bytes);

@@ -28,7 +28,7 @@ function environment(method = 'winner', saved = null) {
   const previous = Object.fromEntries(['window', 'document', 'fetch', 'location', 'sessionStorage', 'clearTimeout', 'participantHooks'].map(key => [key, globalThis[key]]));
   const polls = [], timers = new Map(), storage = new Map(), requests = []; let nextTimer = 0;
   globalThis.sessionStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
-  globalThis.window = { setTimeout(fn, delay) { const id = ++nextTimer; if (delay === 3000) { polls.push(id); timers.set(id, fn); } return id; }, clearTimeout(id) { timers.delete(id); }, requestAnimationFrame() {} };
+  globalThis.window = { setTimeout(fn, delay) { const id = ++nextTimer; if ([3000, 6000, 12000, 24000, 30000].includes(delay)) { polls.push(id); timers.set(id, fn); } return id; }, clearTimeout(id) { timers.delete(id); }, requestAnimationFrame() {} };
   globalThis.clearTimeout = window.clearTimeout;
   globalThis.document = { getElementById: () => null, addEventListener() {}, removeEventListener() {} };
   globalThis.location = { pathname: '/v/poll' };
@@ -38,6 +38,7 @@ function environment(method = 'winner', saved = null) {
     saved, bootstrapFailure: false, saveFailure: false,
   };
   const candidates = ['a', 'b', 'c'].map((id, index) => ({ id, name: id, number: index + 1, photoUrl: null }));
+  state.candidates = candidates;
   globalThis.fetch = async (path, init) => {
     requests.push([path, init.method, init.body && JSON.parse(init.body)]);
     if (path.endsWith('/bootstrap')) return state.missing ? Response.json({ error: '투표 주소가 없습니다.', code: 'not_found' }, { status: 404 }) : state.bootstrapFailure ? Response.json({ error: '연결 오류' }, { status: 503 }) : Response.json({ event: { title: '모임' }, activities: [state.activity], participant: state.participant, admin: false });
@@ -110,6 +111,34 @@ for (const method of ['winner', 'full', 'custom']) for (const submitted of [fals
     assert.equal(env.requests.filter(([path]) => path.endsWith('/activities/byob')).length, 1);
     assert.deepEqual(env.state.saved, saved);
     assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('another device updates the saved ballot and a replacement photo without overwriting an active draft', async () => {
+  const env = environment(); let app;
+  try {
+    app = await open();
+    const details = () => env.requests.filter(([path]) => path.endsWith('/activities/byob')).length;
+    const refresh = async () => { await env.poll(); app.render(); await settle(); app.render(); };
+    env.state.saved = ['a']; env.state.participant.submitted.byob = true;
+    await refresh(); assert.deepEqual(ranking(app, 'winner'), ['a']); assert.equal(details(), 2);
+    await refresh(); assert.equal(details(), 2);
+    choose(app, 'winner');
+    env.state.saved = ['c']; env.state.participant.detailVersion = 'changed';
+    await refresh(); assert.equal(details(), 3); assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'));
+    assert.deepEqual(JSON.parse([...env.storage.values()][0]).submittedRanking, ['c']);
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['b']);
+    const ballot = () => named(app.render().tree, 'SingleWineBallot').props;
+    ballot().onPhoto(ballot().candidates[0]);
+    env.state.candidates[0].photoUrl = 'replacement'; env.state.participant.detailVersion = 'photo';
+    await refresh(); assert.equal(ballot().candidates[0].photoUrl, 'replacement');
+    assert.equal(named(app.render().tree,'PhotoDialog').props.photo.photoUrl, 'replacement');
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    env.state.saved = ['b']; env.state.participant.detailVersion = 'matched';
+    await refresh(); assert.equal(env.storage.size, 0); assert(hasText(app, '제출 완료'));
+    env.state.saved = ['a']; env.state.participant.detailVersion = 'again';
+    await refresh(); assert.deepEqual(ranking(app, 'winner'), ['a']);
   } finally { app?.close(); env.restore(); }
 });
 
@@ -687,6 +716,8 @@ test('confirmation recovery preserves a newer unsaved draft and never presents i
   try {
     app = await open(); choose(app, 'winner'); env.state.bootstrapFailure = true; await submit(app); app.render();
     named(app.render().tree, 'SingleWineBallot').props.onSelect('c'); app.render();
+    assert.equal(hasText(app, '투표는 저장됐지만'), true);
+    assert.equal(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'), true);
     env.state.bootstrapFailure = false; env.state.participant = { ...env.state.participant, submitted: { byob: false } };
     await env.poll(); app.render(); assert.equal(hasText(app, '투표는 저장됐지만'), true);
     env.state.participant = { ...env.state.participant, submitted: { byob: true } };

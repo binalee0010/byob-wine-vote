@@ -16,6 +16,19 @@ function assertHostPrivacy(value){
   }
 }
 
+test('entry and name change attempts use separate limits on the same network', async () => {
+  const { mf, db } = await createApp();
+  try {
+    const guest = client(mf);
+    assert.equal((await guest('/api/session', 'POST', { name: 'Guest' })).status, 200);
+    await db.prepare('UPDATE login_attempts SET attempts=120').run();
+    assert.equal((await guest('/api/session', 'POST', { name: 'Guest' })).status, 429);
+    assert.equal((await guest('/api/session', 'PATCH', { name: 'New name' })).status, 200);
+    const rows = (await db.prepare('SELECT attempts FROM login_attempts ORDER BY attempts').all()).results;
+    assert.deepEqual(rows.map(row => row.attempts), [1, 121]);
+  } finally { await mf.dispose(); }
+});
+
 test('free entry records joined names and submitted flags, preserves duplicate identity, hides choices and retires roster writes',async()=>{
   const local=await createApp();
   try{
@@ -50,13 +63,13 @@ test('free entry records joined names and submitted flags, preserves duplicate i
     await local.db.prepare("UPDATE sessions SET expires_at=0 WHERE role='participant'").run();
     assert.equal((await anon('/api/session','POST',{name:'Third person'})).status,200);
     assert.equal((await state(admin)).participants.length,3);assert.equal((await state(admin)).submittedCount,1);
-    assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0})).status,200);
+    assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0,expectedResultVisibility:'private'})).status,200);
     current=await state(admin);
     assertHostPrivacy(current.byobResults);
     assert.equal((await admin('/api/admin/history','POST',{expectedRevision:0,expectedRosterRevision:current.rosterRevision})).status,404);
-    assert.equal((await admin('/api/admin/activities/byob/reset','POST',{confirm:'reset',expectedRevision:0})).status,200);
+    assert.equal((await admin('/api/admin/activities/byob/reset','POST',{confirm:'reset',expectedRevision:0,expectedRosterRevision:current.rosterRevision,expectedSubmittedCount:current.submittedCount})).status,200);
     current=await state(admin);assert.deepEqual(current.participants,[]);assert.equal(current.submittedCount,0);
-    assert.equal((await admin('/api/admin/reset-all','POST',{confirm:'reset-all',expectedRevision:1,expectedRosterRevision:current.rosterRevision})).status,200);
+    assert.equal((await admin('/api/admin/reset-all','POST',{confirm:'reset-all',expectedRevision:1,expectedRosterRevision:current.rosterRevision,expectedCandidateCount:current.candidates.length,expectedSubmittedCount:current.submittedCount})).status,200);
     assert.equal((await local.db.prepare('SELECT count(*) AS n FROM participant_entries').first()).n,0);
     assert.deepEqual((await state(admin)).participants,[]);
     assert.equal((await admin('/api/admin/history')).status,404);
@@ -149,7 +162,8 @@ for(const legacy of [false,true])test(`a participant renames in place and keeps 
     assert.deepEqual(after.participants.map(row=>row.name).sort(),['New name','Taken name']);
     assert.deepEqual(after.participants.find(row=>row.id===id),{id,name:'New name',submitted:{byob:true}});
     assert.deepEqual(await dump(),{...stored,participants:stored.participants.map(row=>row.id===id?{...row,name:'New name',name_key:'new name'}:row)});
-    const {draftSessionKey,...bootstrapped}=(await person('/api/bootstrap')).body.participant;
+    const {draftSessionKey,detailVersion,...bootstrapped}=(await person('/api/bootstrap')).body.participant;
+    assert.match(detailVersion,/^[a-f0-9]{64}$/);
     assert.match(draftSessionKey,/^[a-f0-9]{64}$/);assert.deepEqual(bootstrapped,{id,name:'New name',submitted:{byob:true}});
     assert.deepEqual((await person('/api/activities/byob')).body.mine,{ranking:[wine]});
     // The same normalized name only updates how it is written.
@@ -157,7 +171,7 @@ for(const legacy of [false,true])test(`a participant renames in place and keeps 
     assert.equal((await state(admin)).participants.length,2);
     // Another device still shares the participant by entering the current name.
     assert.equal((await client(local.mf)('/api/session','POST',{name:'new name'})).body.participant.id,id);
-    assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0})).status,200);
+    assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0,expectedResultVisibility:'private'})).status,200);
     assert.equal((await person('/api/session','PATCH',{name:'After close'})).status,200);
     const closed=await state(admin);assert.equal(closed.submittedCount,1);assert.deepEqual(closed.byobResults,before.byobResults);
     // After closing, only people who entered this round may act, exactly as when entering a name.
@@ -190,7 +204,7 @@ for(const mode of ['fresh','legacy','member poll'])test(`renaming to a name an e
     const rows=async(table,where='1=1')=>(await local.db.prepare(`SELECT * FROM ${prefix}${table} WHERE ${where} ORDER BY rowid`).all()).results;
     const enter=async name=>{const api=client(local.mf),response=await api(base+'/session','POST',{name});assert.equal(response.status,200,JSON.stringify(response.body));return {api,id:response.body.participant.id};};
     const rename=(person,name)=>person.api(base+'/session','PATCH',{name});
-    const act=async(action,revision)=>assert.equal((await host('/activities/byob/state','POST',{action,revision})).status,200);
+    const act=async(action,revision)=>assert.equal((await host('/activities/byob/state','POST',{action,revision,expectedResultVisibility:'private'})).status,200);
     const addWine=async revision=>{const response=await host('/candidates','POST',{name:'Wine',requestId:`wine-request-${revision}`,revision});assert.equal(response.status,200,JSON.stringify(response.body));return response.body.candidate.id;};
     const vote=(person,wine,expectedParticipantId)=>person.api(base+'/activities/byob/answer','PUT',{ranking:[wine],revision:2,...(expectedParticipantId?{expectedParticipantId}:{})});
     const held=async id=>Object.fromEntries(await Promise.all(['sessions','participant_entries','participant_round_entries','answers'].map(async table=>[table,(await rows(table,`participant_id='${id}'`)).length])));
@@ -198,11 +212,11 @@ for(const mode of ['fresh','legacy','member poll'])test(`renaming to a name an e
     // Earlier rounds: the names enter, a wine reset keeps their revision 0 entries, then a round is voted, closed and its records reset.
     await addWine(0);
     const minsu=await enter('Minsu'),typo=await enter('Minsyu'),spare=await enter('Spare');
-    assert.equal((await host('/candidates/reset','POST',{confirm:'reset-wines',revision:0})).status,200);
+    assert.equal((await host('/candidates/reset','POST',{confirm:'reset-wines',revision:0,expectedCandidateCount:1})).status,200);
     const wine=await addWine(1);await act('open',1);
     assert.equal((await minsu.api(base+'/activities/byob/answer','PUT',{ranking:[wine],revision:1})).status,200);
     await act('close',1);
-    assert.equal((await host('/activities/byob/reset','POST',{confirm:'reset',expectedRevision:1})).status,200);
+    assert.equal((await host('/activities/byob/reset','POST',{confirm:'reset',expectedRevision:1,expectedRosterRevision:(await roster()).rosterRevision,expectedSubmittedCount:1})).status,200);
     assert.deepEqual((await roster()).participants,[]);
 
     // This round the same person enters with a typo on two devices, votes, and corrects the name.
@@ -229,7 +243,8 @@ for(const mode of ['fresh','legacy','member poll'])test(`renaming to a name an e
     assert.deepEqual(await held(typo.id),{sessions:0,participant_entries:0,participant_round_entries:1,answers:0});
     assert.deepEqual(await held(minsu.id),{sessions:2,participant_entries:1,participant_round_entries:2,answers:1});
     for(const [index,device] of [guest,tablet].entries()){
-      const {draftSessionKey,...bootstrapped}=(await device.api(base+'/bootstrap')).body.participant;
+      const {draftSessionKey,detailVersion,...bootstrapped}=(await device.api(base+'/bootstrap')).body.participant;
+      assert.match(detailVersion,/^[a-f0-9]{64}$/);
       assert.match(draftSessionKey,/^[a-f0-9]{64}$/);assert.equal(draftSessionKey,draftKeys[index]);
       assert.deepEqual(bootstrapped,{id:minsu.id,name:'MINSU',submitted:{byob:true}});
     }
@@ -257,10 +272,10 @@ test('after closing, a voter asking for a name an earlier round left behind is t
   const local=await createApp();
   try{
     const admin=client(local.mf);await login(admin);const wine=await addWine(admin);
-    const act=async(action,revision)=>assert.equal((await admin('/api/admin/activities/byob/state','POST',{action,revision})).status,200);
+    const act=async(action,revision)=>assert.equal((await admin('/api/admin/activities/byob/state','POST',{action,revision,expectedResultVisibility:'private'})).status,200);
     const enter=async name=>{const api=client(local.mf);assert.equal((await api('/api/session','POST',{name})).status,200);return api;};
     await enter('Earlier');await act('open',0);await act('close',0);
-    assert.equal((await admin('/api/admin/activities/byob/reset','POST',{confirm:'reset',expectedRevision:0})).status,200);
+    assert.equal((await admin('/api/admin/activities/byob/reset','POST',{confirm:'reset',expectedRevision:0,expectedRosterRevision:1,expectedSubmittedCount:0})).status,200);
     const voter=await enter('Voter');await enter('Present');await act('open',1);
     assert.equal((await voter('/api/activities/byob/answer','PUT',{ranking:[wine],revision:1})).status,200);
     await act('close',1);

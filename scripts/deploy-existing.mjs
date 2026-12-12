@@ -1,4 +1,4 @@
-import { readFile, writeFile, unlink } from 'node:fs/promises';
+import { readFile, readdir, writeFile, unlink } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
@@ -28,6 +28,20 @@ export function existingConfig(input, base) {
   };
 }
 
+export function checkMigrationHistory(files, child) {
+  const failed = 'Cannot verify D1 migration history. Deployment stopped.';
+  if (child.status !== 0 || child.error) throw new Error(failed);
+  let result;
+  try { result = JSON.parse(child.stdout); } catch { throw new Error(failed); }
+  if (!Array.isArray(result) || result.length !== 1 || result[0]?.success !== true || !Array.isArray(result[0].results)
+    || result[0].results.some(row => typeof row?.name !== 'string')) throw new Error(failed);
+  const required = files.filter(file => file.endsWith('.sql'));
+  if (!required.length) throw new Error(failed);
+  const applied = new Set(result[0].results.map(row => row.name));
+  const missing = required.filter(file => !applied.has(file));
+  if (missing.length) throw new Error(`Pending migrations-existing: ${missing.join(', ')}. Deployment stopped.`);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const target = resolve(root, `wrangler.existing.${crypto.randomUUID()}.local.jsonc`);
@@ -40,8 +54,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     await writeFile(target, JSON.stringify(config, null, 2), { flag: 'wx', mode: 0o600 });
     const args = process.argv.slice(2);
     if (args.length > 1 || args.some(arg => !['--dry-run', '--migrate'].includes(arg))) throw new Error('Use --dry-run or --migrate.');
+    const wrangler = resolve(root, 'node_modules/wrangler/bin/wrangler.js');
+    if (!args.length) {
+      const files = await readdir(resolve(root, config.d1_databases[0].migrations_dir));
+      const history = spawnSync(process.execPath, [wrangler, 'd1', 'execute', 'DB', '--remote', '--config', target,
+        '--command', 'SELECT name FROM d1_migrations', '--json'], { cwd: root, encoding: 'utf8' });
+      checkMigrationHistory(files, history);
+    }
     const command = args[0] === '--migrate' ? ['d1', 'migrations', 'apply', 'DB', '--remote'] : ['deploy', ...args];
-    const child = spawnSync(process.execPath, [resolve(root, 'node_modules/wrangler/bin/wrangler.js'), ...command, '--config', target], { cwd: root, stdio: 'inherit' });
+    const child = spawnSync(process.execPath, [wrangler, ...command, '--config', target], { cwd: root, stdio: 'inherit' });
     if (child.error) throw child.error;
     process.exitCode = child.status ?? 1;
   } catch (error) {

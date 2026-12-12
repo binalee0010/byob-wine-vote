@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import { client, createApp, photo, PNG, TEST_PASSWORD } from './harness.mjs';
 
 const state = async admin => (await admin('/api/admin/state')).body;
-const reset = (admin, revision, aggregate = false) => admin(aggregate ? '/api/admin/reset' : '/api/admin/activities/byob/reset', 'POST',
-  { confirm: 'reset', ...(aggregate ? { expectedRevisions: { byob: revision } } : { expectedRevision: revision }) });
+const reset = async (admin, revision, aggregate = false) => {
+  const { rosterRevision, submittedCount } = await state(admin);
+  return admin(aggregate ? '/api/admin/reset' : '/api/admin/activities/byob/reset', 'POST',
+    { confirm: 'reset', expectedRosterRevision: rosterRevision, expectedSubmittedCount: submittedCount,
+      ...(aggregate ? { expectedRevisions: { byob: revision } } : { expectedRevision: revision }) });
+};
 const dump = async db => Object.fromEntries(await Promise.all(['event', 'activities', 'participants', 'sessions', 'participant_entries', 'participant_round_entries', 'answers', 'candidates', 'vote_history']
   .map(async table => [table, (await db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results])));
 
@@ -19,10 +23,10 @@ for (const legacy of [false, true]) test(`record reset clears submitted and unsu
     const uploaded = await admin('/api/admin/candidates', 'POST', photo('Preserved wine')); assert.equal(uploaded.status, 200);
     const wine = uploaded.body.candidate;
     assert.equal((await admin('/api/admin/settings', 'PATCH', { event: { title: 'Preserved poll', memo: 'Preserved memo' },
-      activities: [{ id: 'byob', revision: 0, title: 'Preserved question', votingMethod: 'custom', rankPoints: [7], resultVisibility: 'participants' }] })).status, 200);
+      activities: [{ id: 'byob', revision: 0, title: 'Preserved question', votingMethod: 'custom', rankPoints: [7], resultVisibility: 'participants', expectedStatus: 'waiting', expectedResultVisibility: 'private' }] })).status, 200);
     assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'open', revision: 0 })).status, 200);
     assert.equal((await voter('/api/activities/byob/answer', 'PUT', { ranking: [wine.id], revision: 0 })).status, 200);
-    assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0 })).status, 200);
+    assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0, expectedResultVisibility: 'participants' })).status, 200);
     const archivedWine = await local.db.prepare('SELECT * FROM candidates WHERE id=?').bind(wine.id).first();
     await local.db.prepare("INSERT INTO vote_history(id,revision,saved_at,snapshot) VALUES('preserved-history',0,'2026-11-01',?)")
       .bind(JSON.stringify({ title: 'Archived poll', rows: [{ ...archivedWine, points: 7 }] })).run();
@@ -57,7 +61,7 @@ for (const legacy of [false, true]) test(`record reset clears submitted and unsu
     assert.equal(rejoinedDuplicate.status, 200); assert.deepEqual(rejoinedDuplicate.body.participant, joined.body.participant);
     assert.equal((await state(admin)).rosterRevision, cleared.rosterRevision + 1);
     const afterRejoin = await dump(local.db);
-    const staleFullReset = await admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: 1, expectedRosterRevision: cleared.rosterRevision });
+    const staleFullReset = await admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: 1, expectedRosterRevision: cleared.rosterRevision, expectedCandidateCount: cleared.candidates.length, expectedSubmittedCount: cleared.submittedCount });
     assert.equal(staleFullReset.status, 409); assert.equal(staleFullReset.body.code, 'roster_changed');
     assert.deepEqual(await dump(local.db), afterRejoin);
     assert.deepEqual((await bucket.list()).objects.map(row => row.key), photos);
@@ -88,4 +92,33 @@ test('record reset rolls back entries, sessions and ballots when its final revis
     assert.deepEqual(raced.map(row => row.status).sort(), [200, 409]);
     assert.equal((await state(admin)).activities[0].revision, 1); assert.deepEqual((await state(admin)).participants, []);
   } finally { await local.mf.dispose(); }
+});
+
+test('stale counts refuse the entire reset including entries, photos and sessions', async () => {
+  const { db, mf } = await createApp({ legacy: true });
+  try {
+    const admin = client(mf), person = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    await person('/api/session', 'POST', { name: 'First guest' });
+    const wine = (await admin('/api/admin/candidates', 'POST', photo())).body.candidate;
+    const seen = await state(admin);
+    const record = { expectedRevision: 0, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: 0 };
+    const full = { ...record, confirm: 'reset-all', expectedCandidateCount: 1 };
+    const reject = async (path, confirmation) => {
+      const before = await dump(db);
+      assert.equal((await admin('/api/admin/' + path, 'POST', confirmation)).status, 409);
+      assert.deepEqual(await dump(db), before);
+      assert.equal((await (await mf.getR2Bucket('PHOTOS')).list()).objects.length, 1);
+    };
+    await admin('/api/admin/candidates', 'POST', { name: 'Late wine', requestId: 'late-wine', revision: 0 });
+    await reject('candidates/reset', { confirm: 'reset-wines', revision: 0, expectedCandidateCount: 1 });
+    await reject('reset-all', full);
+    await admin('/api/admin/activities/byob/state', 'POST', { action: 'open', revision: 0 });
+    const ranking = [wine.id, (await state(admin)).candidates[1].id];
+    assert.equal((await person('/api/activities/byob/answer', 'PUT', { ranking, revision: 0 })).status, 200);
+    await reject('activities/byob/reset', { ...record, confirm: 'reset' });
+    await reject('reset-all', { ...full, expectedCandidateCount: 2 });
+    await client(mf)('/api/session', 'POST', { name: 'Late guest' });
+    await reject('reset', { confirm: 'reset', expectedRevisions: { byob: 0 }, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: 1 });
+  } finally { await mf.dispose(); }
 });

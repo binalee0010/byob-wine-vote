@@ -6,7 +6,11 @@ import { createApp, client, TEST_PASSWORD, photo } from './harness.mjs';
 const config = '/api/admin/activities/byob';
 const detail = '/api/activities/byob';
 const results = '/api/results/byob';
-const control = (admin, action, revision) => admin(`${config}/state`, 'POST', { action, revision });
+const control = (admin, action, revision) => admin(`${config}/state`, 'POST', { action, revision, expectedResultVisibility: 'private' });
+async function participation(admin) {
+  const { rosterRevision, submittedCount } = await getAdmin(admin);
+  return { expectedRosterRevision: rosterRevision, expectedSubmittedCount: submittedCount };
+}
 const vote = (participant, ranking, revision) => participant(`${detail}/answer`, 'PUT', { ranking, revision });
 const getAdmin = async admin => {
   const response = await admin('/api/admin/state');
@@ -114,7 +118,7 @@ test('winner and top-two voting validate ballots, share the correct totals, and 
     assert.deepEqual(winnerResult.body.rows, winnerState.byobResults);
     assert(!JSON.stringify(winnerResult.body).includes(names[0]));
 
-    assert.equal((await admin(`${config}/reset`, 'POST', { confirm: 'reset', expectedRevision: 0 })).status, 200);
+    assert.equal((await admin(`${config}/reset`, 'POST', { confirm: 'reset', expectedRevision: 0, ...await participation(admin) })).status, 200);
     const reset = await getAdmin(admin);
     assert.equal(reset.activities[0].votingMethod, 'winner');
     assert.deepEqual(reset.participants, []);
@@ -229,7 +233,7 @@ test('custom rank points are validated, locked, and totaled in order; full award
     assert.deepEqual(published.body.rows.filter(row => row.photoUrl === null).map(row => row.id), [a, d]);
     assert.deepEqual((await getAdmin(admin)).byobResults, published.body.rows);
 
-    assert.equal((await admin(`${config}/reset`, 'POST', { confirm: 'reset', expectedRevision: 0 })).status, 200);
+    assert.equal((await admin(`${config}/reset`, 'POST', { confirm: 'reset', expectedRevision: 0, ...await participation(admin) })).status, 200);
     const reset = (await getAdmin(admin)).activities[0];
     assert.deepEqual([reset.votingMethod, reset.rankPoints], ['custom', [5, 2, 0]]);
     assert.equal((await first('/api/session', 'POST', { name: '배점 검증 1' })).status, 200);
@@ -275,7 +279,7 @@ test('ranked names join freely and concurrent normalized names share one ballot 
     const publicBootstrap = await client(local.mf)('/api/bootstrap');
     assert.equal(publicBootstrap.body.participant, null);
     assert(!JSON.stringify(publicBootstrap.body).includes(one.body.participant.name));
-    assert.equal((await admin(`${config}/reset`, 'POST', { confirm: 'reset', expectedRevision: 0 })).status, 200);
+    assert.equal((await admin(`${config}/reset`, 'POST', { confirm: 'reset', expectedRevision: 0, ...await participation(admin) })).status, 200);
     const rejoined = await client(local.mf)('/api/session', 'POST', { name: 'ALICE 테스트' });
     assert.deepEqual(rejoined.body.participant, one.body.participant);
     assert.equal((await getAdmin(admin)).rosterRevision, 2);

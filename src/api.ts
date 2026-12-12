@@ -8,9 +8,9 @@ export type EventInfo = { title: string };
 export type AdminEventInfo = EventInfo & { memo: string };
 export type AdminSettingsPatch = {
   event?: Partial<AdminEventInfo>;
-  activities?: (Pick<Activity, 'id' | 'revision'> & { title?: string; votingMethod?: VotingMethod; candidateOrder?: CandidateOrder; rankPoints?: number[]; resultVisibility?: ResultVisibility })[];
+  activities?: (Pick<Activity, 'id' | 'revision'> & { title?: string; votingMethod?: VotingMethod; candidateOrder?: CandidateOrder; rankPoints?: number[]; resultVisibility?: ResultVisibility; expectedStatus?: Activity['status']; expectedResultVisibility?: ResultVisibility })[];
 };
-export type Participant = { id: string; name: string; submitted?: Record<Id, boolean>; draftSessionKey?: string };
+export type Participant = { id: string; name: string; submitted?: Record<Id, boolean>; draftSessionKey?: string; detailVersion?: string };
 export type Bootstrap = { mode?: 'ranked-byob'; event: EventInfo; activities: Activity[]; participant: Participant | null; admin: boolean };
 export type Candidate = { id: string; number: number; name: string; description?: string; photoUrl: string | null };
 export type ByobResult = Candidate & { candidateId: string; rank: number } & ({ votes: number } | { points: number });
@@ -69,14 +69,16 @@ export async function api<T>(path: string, method = 'GET', data?: unknown): Prom
 export const statusText = { waiting: '대기 중', open: '진행 중', closed: '마감' };
 // Polls only while the page is visible; coming back to the page refreshes once right away.
 export function pollWhileVisible(load: () => Promise<unknown>, delay = 3000) {
-  let stopped = false, running = false, timer = 0;
+  let stopped = false, running = false, timer = 0, interval = delay;
   const run = async (first = false) => {
     window.clearTimeout(timer);
     if (stopped || running || (document.hidden && !first)) return;
     running = true;
-    try { await load(); } catch { /* Each caller reports its own load error. */ }
+    let failed = false;
+    try { failed = (await load()) === false; } catch { failed = true; }
+    interval = failed ? Math.min(interval * 2, 30000) : delay;
     running = false;
-    if (!stopped && !document.hidden) timer = window.setTimeout(run, delay);
+    if (!stopped && !document.hidden) timer = window.setTimeout(run, interval);
   };
   const resume = () => { void run(); };
   document.addEventListener('visibilitychange', resume);

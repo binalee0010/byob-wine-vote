@@ -3,7 +3,7 @@ import { api, apiPath, ApiError, getMemberCsrfToken, pollWhileVisible, statusTex
 import { Notice, PhotoDialog, RankedResultList, ResultScoring, Status } from './App';
 import CandidatePhoto from './CandidatePhoto';
 import { preparePhoto } from './image';
-import { questionHeading, submissionStatusText, votingMethodInfo } from './format';
+import { questionHeading, resultsCsv, submissionStatusText, votingMethodInfo } from './format';
 import { candidateNameChanges, customRankCount, keepProgressEdits, leave, maxRankCount, progressDraftChanges, passwordChangeError, progressFieldKey, progressServerFields, progressSettingsUpdate, protectUnsaved, useServerDraft } from './forms';
 import DestructiveAction, { type Action } from './DestructiveAction';
 import ParticipantShare from './ParticipantShare';
@@ -16,10 +16,14 @@ type SettingField = (key: string, fallback?: string) => {
     value: string;
     onChange: (event: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => void;
 };
-function ServerTextInput({ serverValue, wrap, ...props }: {
+type MarkWineDirty = () => () => void;
+function ServerTextInput({ serverValue, wrap, markWineDirty, ...props }: {
+    markWineDirty?: MarkWineDirty;
     serverValue: string; wrap?: boolean; form?: string; name: string; 'aria-label': string; required?: boolean; maxLength?: number; disabled?: boolean;
 }) {
     const [value, setValue] = useServerDraft(serverValue);
+    const dirty = value !== serverValue && value.normalize('NFKC').trim() !== serverValue;
+    useEffect(() => dirty ? markWineDirty?.() : undefined, [dirty, markWineDirty]);
     // A long wine name wraps instead of being cut off; it stays one line of text and Enter still saves.
     if (wrap) return <textarea {...props} rows={2} value={value} onChange={e => setValue(e.target.value.replace(/[\r\n]+/g, ' '))} onKeyDown={e => {
         if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
@@ -58,6 +62,12 @@ export default function Admin({ member, pollSlug, onSettings, onLogout, loggingO
     const [connectionError, setConnectionError] = useState('');
     const [uploadBusy, setUploadBusy] = useState(false);
     const [registrationDraftVersion, setRegistrationDraftVersion] = useState(0);
+    // Each edited field releases its own guard on save, cancellation or unmount, even in a hidden tab.
+    const [dirtyWines, setDirtyWines] = useState(0);
+    const markWineDirty = useCallback(() => {
+        setDirtyWines(count => count + 1);
+        return () => setDirtyWines(count => count - 1);
+    }, []);
     const [legacyChecking, setLegacyChecking] = useState(true);
     const [password, setPassword] = useState('');
     const loginInput = useRef<HTMLInputElement>(null);
@@ -91,6 +101,7 @@ export default function Admin({ member, pollSlug, onSettings, onLogout, loggingO
                 if (e instanceof ApiError && (e.status === 404 || e.status === 410)) setState(null);
                 setConnectionError((e as Error).message);
             }
+            return false;
         }
     }, [onSessionEnded]);
     useEffect(() => { if (!member && !legacyChecking && !state) loginInput.current?.focus(); }, [member, legacyChecking, state]);
@@ -107,7 +118,7 @@ export default function Admin({ member, pollSlug, onSettings, onLogout, loggingO
             const result = await api(path, method, body);
             await refresh();
             const success = feedback?.success;
-            setMessage(typeof success === 'function' ? success(result) : success || '저장했습니다.');
+            if (!feedback?.local) setMessage(typeof success === 'function' ? success(result) : success || '저장했습니다.');
             return true;
         }
         catch (e) {
@@ -179,15 +190,16 @@ export default function Admin({ member, pollSlug, onSettings, onLogout, loggingO
             : !state
             ? connectionError ? <button type="button" onClick={() => { setConnectionError(''); void refresh(); }}>다시 불러오기</button> : <p role="status">내 투표를 불러오고 있습니다…</p>
             : <><ParticipantShare url={state.participantUrl ?? new URL('/', location.origin).href}/><nav ref={tabs} className="admin-tabs blind-admin-tabs" aria-label="관리 메뉴">{voteTabs.map((title, index) => <button key={title} aria-current={tab === index ? 'page' : undefined} className={tab === index ? 'active' : ''} onClick={() => changeTab(index)}>{title}</button>)}</nav>
-    <div ref={tab === 0 ? tabContent : undefined} hidden={tab !== 0}><Progress state={state} action={action} busy={busy || uploadBusy || !!loggingOut} changePassword={member ? undefined : legacyChangePassword} onResetAll={() => setRegistrationDraftVersion(value => value + 1)} pollSlug={member ? pollSlug : undefined} removePoll={member && pollSlug ? removePoll : undefined}/></div>
-    <div ref={tab === 1 ? tabContent : undefined} hidden={tab !== 1}><Candidates key={registrationDraftVersion} state={state} action={action} busy={busy} refresh={refresh} onUploadBusy={setUploadBusy}/></div>
-    <div ref={tab === 2 ? tabContent : undefined} hidden={tab !== 2}><RankedResponses key={state.activities[0].revision} state={state} action={action} busy={busy || uploadBusy}/></div>
+    <div ref={tab === 0 ? tabContent : undefined} hidden={tab !== 0}><Progress wineDirty={dirtyWines > 0} state={state} action={action} busy={busy || uploadBusy || !!loggingOut} changePassword={member ? undefined : legacyChangePassword} onResetAll={() => setRegistrationDraftVersion(value => value + 1)} pollSlug={member ? pollSlug : undefined} removePoll={member && pollSlug ? removePoll : undefined}/></div>
+    <div ref={tab === 1 ? tabContent : undefined} hidden={tab !== 1}><Candidates markWineDirty={markWineDirty} key={registrationDraftVersion} state={state} action={action} busy={busy} refresh={refresh} onUploadBusy={setUploadBusy}/></div>
+    <div ref={tab === 2 ? tabContent : undefined} hidden={tab !== 2}><RankedResponses markWineDirty={markWineDirty} key={state.activities[0].revision} state={state} action={action} busy={busy || uploadBusy}/></div>
   </>}</main></div>;
 }
-export function Progress({ state, action, busy, changePassword, onResetAll, pollSlug, removePoll }: {
+export function Progress({ state, action, busy, wineDirty = false, changePassword, onResetAll, pollSlug, removePoll }: {
     state: AdminState;
     action: Action;
     busy: boolean;
+    wineDirty?: boolean;
     changePassword?: ChangePassword;
     onResetAll?: () => void;
     pollSlug?: string;
@@ -195,22 +207,23 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
 }) {
     const [edits, setEdits] = useState<Record<string, string>>({});
     const [saveError, setSaveError] = useState('');
+    const [saveFeedback, setSaveFeedback] = useState('');
     const serverFields = useMemo(() => progressServerFields(state), [state]);
     useEffect(() => { setEdits(current => keepProgressEdits(current, serverFields)); }, [serverFields]);
     const changes = progressDraftChanges(state, serverFields, edits);
     const dirty = Object.keys(changes).length > 0;
     // Same guard as the blind app: the browser asks before leaving with unsaved settings.
     useEffect(() => {
-        if (!dirty) return;
+        if (!dirty && !wineDirty) return;
         window.addEventListener('beforeunload', protectUnsaved);
         return () => window.removeEventListener('beforeunload', protectUnsaved);
-    }, [dirty]);
+    }, [dirty, wineDirty]);
     const field: SettingField = (key, fallback = '') => ({
         form: 'progress-settings',
         value: serverFields[key] === undefined ? fallback : edits[key] ?? serverFields[key],
         onChange: event => {
             const value = event.target.value;
-            setSaveError('');
+            setSaveError(''); setSaveFeedback('');
             setEdits(current => {
                 const next = { ...current, [key]: value };
                 return keepProgressEdits(next, serverFields);
@@ -225,16 +238,18 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
         event?.preventDefault();
         if (busy || !dirty || (event && publishing))
             return false;
-        setSaveError('');
+        setSaveError(''); setSaveFeedback('');
         try {
             const update = progressSettingsUpdate(state, serverFields, changes);
             if (!Object.keys(update.patch).length) {
                 setEdits({});
                 return true;
             }
-            if (!await action('/admin/settings', 'PATCH', update.patch, { error: report, success: '설정을 저장했습니다.' }))
+            const success = '설정을 저장했습니다.';
+            if (!await action('/admin/settings', 'PATCH', update.patch, { error: report, success, local: true }))
                 return false;
             setEdits(update.changes);
+            setSaveFeedback(success);
             return true;
         }
         catch (error) {
@@ -243,17 +258,18 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
         }
     }
     const responseCount = state.submittedCount;
-    const expectedRevisions = Object.fromEntries(state.activities.map(activity => [activity.id, activity.revision]));
+    const byob = state.activities[0];
+    const participation = { expectedRosterRevision: state.rosterRevision, expectedSubmittedCount: responseCount };
     const resetAll: Action = async (path, method, body, feedback) => {
         if (!await action(path, method, body, feedback))
             return false;
         setEdits({});
-        setSaveError('');
+        setSaveError(''); setSaveFeedback('');
         onResetAll?.();
         return true;
     };
     return <div className="admin-grid progress-layout">
-    <div className="progress-controls">{state.activities.map(activity => <ActivityControl key={activity.id + ':' + activity.revision} activity={activity} count={state.submittedCount} total={state.participants.length} action={action} busy={busy} field={field} startBlocked={dirty} candidateCount={state.candidates.length}/>)}</div>
+    <div className="progress-controls">{state.activities.map(activity => <ActivityControl key={activity.id + ':' + activity.revision} activity={activity} count={state.submittedCount} total={state.participants.length} action={action} busy={busy} field={field} startBlocked={dirty || wineDirty} wineDirty={wineDirty} candidateCount={state.candidates.length}/>)}</div>
     <section className="panel progress-settings">
       <h2 id="progress-settings-heading" tabIndex={-1}>투표 정보</h2>
       <form id="progress-settings" onSubmit={saveSettings}><div className="progress-fields">
@@ -262,18 +278,18 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
         <label>메모<textarea {...field('event:memo')} maxLength={2000} rows={4} disabled={busy}/></label>
         {state.activities.map(activity => <ActivitySettings key={activity.id + ':' + activity.revision} activity={activity} busy={busy} field={field} candidateCount={state.candidates.length}/>)}
       </div></form>
-      <Notice error>{saveError}</Notice>
+      <Notice error>{saveError}</Notice><Notice>{saveFeedback}</Notice>
       {/* The buttons sit outside the form because the confirmation dialog brings its own form. */}
       <div className="row">
         {/* The dialog only confirms: saveSettings sends the real PATCH, and the dialog stays open with the error when it fails. */}
-        {publishing ? <DestructiveAction label="설정 모두 저장" busy={busy} focusFallback="progress-settings-heading" action={(_path, _method, _body, feedback) => saveSettings(undefined, feedback?.error)} request={{
+        {publishing ? <DestructiveAction key={publishing.revision + ':' + publishing.resultVisibility} label="설정 모두 저장" busy={busy} focusFallback="progress-settings-heading" action={(_path, _method, _body, feedback) => saveSettings(undefined, feedback?.error)} request={{
           title: '결과 공개 범위를 넓혀 저장할까요?',
           description: (changes[progressFieldKey(publishing, 'resultVisibility')] === 'public' ? '저장하면 바로 링크가 있는 누구나 결과를 볼 수 있습니다.' : '저장하면 바로 이 투표에 참여했던 이름으로 로그인한 참가자가 결과를 볼 수 있습니다.')
             + (publishing.resultsLocked || publishing.published ? ' 이 투표는 이미 결과가 공개된 적이 있어 다시 시작할 수 없습니다.' : ' 결과를 한 번 공개하면 나중에 ‘호스트만 보기’로 되돌려도 다시 시작할 수 없고, 투표 기록을 초기화해야 새로 시작할 수 있습니다.'),
           path: '/admin/settings', method: 'POST', body: undefined, success: '설정을 저장했습니다.',
         }}/> : <button form="progress-settings" disabled={busy || !dirty}>설정 모두 저장</button>}
         {dirty && <button type="button" disabled={busy} onClick={() => {
-          setEdits({}); setSaveError('');
+          setEdits({}); setSaveError(''); setSaveFeedback('');
           window.requestAnimationFrame(() => document.getElementById('progress-settings-heading')?.focus());
         }}>설정 변경 취소</button>}
       </div>
@@ -288,7 +304,7 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
         title: '‘' + activity.title + '’ 투표 기록을 초기화할까요?',
         description: `제출·미제출 참가자 ${state.participants.length}명의 입장 기록과 참가 세션, 투표 ${responseCount}건과 현재 결과를 삭제합니다. 대기 상태로 돌아가며 결과 공개는 ‘호스트만 보기’로 바뀌고 잠금이 풀립니다. 와인과 사진, 투표 정보와 참가 링크는 유지됩니다. 참가자는 같은 링크에서 이름을 다시 입력해 입장할 수 있습니다. 이 작업은 되돌릴 수 없습니다.`,
         path: '/admin/activities/' + activity.id + '/reset', method: 'POST',
-        body: { confirm: 'reset', expectedRevision: activity.revision }, success: '투표 기록을 초기화했습니다. 참가자는 같은 링크에서 이름을 다시 입력해 입장할 수 있습니다.',
+        body: { confirm: 'reset', expectedRevision: activity.revision, ...participation }, success: '투표 기록을 초기화했습니다. 참가자는 같은 링크에서 이름을 다시 입력해 입장할 수 있습니다.',
       }}/>)}
     </section>
     {<section className="panel destructive-panel">
@@ -297,7 +313,7 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
       <DestructiveAction label="투표 전체 초기화" action={resetAll} busy={busy} request={{
                 title: '현재 투표를 전체 초기화할까요?',
                 description: `이 투표의 제출·미제출 참가 기록과 참가 세션, 와인 ${state.candidates?.length ?? 0}개와 사진, 투표 ${responseCount}건과 현재 결과를 삭제합니다. 투표 제목·메모·방식·배점과 참가 링크, 호스트 로그인은 유지됩니다. 결과 공개는 ‘호스트만 보기’로 바뀝니다. 참가자는 같은 링크에서 이름을 다시 입력해 입장할 수 있습니다. 이 작업은 되돌릴 수 없습니다.`,
-                path: '/admin/reset-all', method: 'POST', body: { confirm: 'reset-all', expectedRevision: expectedRevisions.byob, expectedRosterRevision: state.rosterRevision },
+                path: '/admin/reset-all', method: 'POST', body: { confirm: 'reset-all', expectedRevision: byob.revision, ...participation, expectedCandidateCount: state.candidates.length },
                 phrase: '투표 전체 초기화', success: result => photoCleanupPending(result)
                     ? '투표 전체를 초기화했습니다. 후보 등록 화면에서 남은 사진을 정리할 수 있습니다.'
                     : '투표 전체를 초기화했습니다.',
@@ -310,7 +326,7 @@ export function Progress({ state, action, busy, changePassword, onResetAll, poll
         title: '‘' + state.event.title + '’ 투표를 삭제할까요?',
         description: (state.activities.some(activity => activity.status === 'open') ? '지금 진행 중인 투표입니다. 삭제하면 참가자가 더 이상 투표할 수 없습니다. ' : '')
           + '삭제하면 이 투표의 참가 링크가 닫히고 응답과 결과를 다시 볼 수 없습니다. 이 작업은 되돌릴 수 없습니다.',
-        path: '/members/polls/' + encodeURIComponent(pollSlug), method: 'DELETE', body: { confirm: 'delete-poll' }, phrase: '투표 삭제', success: '투표를 삭제했습니다.',
+        path: '/members/polls/' + encodeURIComponent(pollSlug), method: 'DELETE', body: { confirm: 'delete-poll', expectedRevision: byob.revision, expectedStatus: byob.status }, phrase: '투표 삭제', success: '투표를 삭제했습니다.',
       }}/>
     </section>}</div></div>;
 }
@@ -416,7 +432,7 @@ export function ActivitySettings({ activity, busy, field, candidateCount }: { ac
       </div>}
     </div></>;
 }
-function ActivityControl({ activity, count, total, action, busy, field, startBlocked, candidateCount }: {
+function ActivityControl({ activity, count, total, action, busy, field, startBlocked, wineDirty, candidateCount }: {
     activity: AdminActivity;
     count: number;
     total: number;
@@ -424,6 +440,7 @@ function ActivityControl({ activity, count, total, action, busy, field, startBlo
     busy: boolean;
     field: SettingField;
     startBlocked: boolean;
+    wineDirty: boolean;
     candidateCount: number;
 }) {
     const visibility = field(progressFieldKey(activity, 'resultVisibility'));
@@ -434,6 +451,7 @@ function ActivityControl({ activity, count, total, action, busy, field, startBlo
     const reason = activity.status === 'open'
         ? visibilityChanged ? '결과 공개 설정을 저장한 뒤 마감할 수 있습니다.' : ''
         : resultsLocked ? '결과를 공개한 투표는 다시 시작할 수 없습니다. 투표 기록을 초기화하면 새로 시작할 수 있습니다.'
+        : wineDirty ? '‘후보 등록’ 또는 ‘투표 결과’에 저장하지 않은 와인 정보가 있습니다. 저장하거나 입력을 취소한 뒤 시작해 주세요.'
         : startBlocked ? '설정을 모두 저장한 뒤 시작할 수 있습니다.'
         : !candidateCount ? '와인을 등록해야 시작할 수 있습니다. ‘후보 등록’에서 와인을 추가해 주세요.'
         : candidateCount < winesNeeded ? `와인을 ${winesNeeded}개 이상 등록해야 시작할 수 있습니다. 지금은 ${candidateCount}개입니다.` : '';
@@ -454,8 +472,8 @@ function ActivityControl({ activity, count, total, action, busy, field, startBlo
         description: activity.resultVisibility === 'participants' ? '마감하면 참여했던 이름으로 로그인한 참가자만 결과를 볼 수 있습니다. 공개 후에는 다시 시작할 수 없습니다.'
           : activity.resultVisibility === 'public' ? '마감하면 링크가 있는 누구나 결과를 볼 수 있습니다. 공개 후에는 다시 시작할 수 없습니다.'
           : '마감하면 참가자가 투표를 제출하거나 수정할 수 없습니다. 결과는 호스트만 볼 수 있고, 결과를 공개하기 전에는 다시 시작할 수 있습니다.',
-        path: '/admin/activities/' + activity.id + '/state', method: 'POST', body: { action: 'close', revision: activity.revision }, success: '투표를 마감했습니다.',
-      }}/>
+        path: '/admin/activities/' + activity.id + '/state', method: 'POST', body: { action: 'close', revision: activity.revision, expectedResultVisibility: activity.resultVisibility }, success: '투표를 마감했습니다.',
+      }}><p>{count}/{total}명 제출 · {Math.max(0, total - count)}명 미제출</p></DestructiveAction>
     </div>
   </article>;
 }
@@ -491,7 +509,7 @@ else
     reject(new Error(data?.error || '업로드하지 못했습니다. 다시 시도해 주세요.')); }; xhr.onerror = xhr.ontimeout = () => reject(new Error('연결이 끊겼습니다. 다시 시도하면 같은 사진이 중복 등록되지 않습니다.')); const form = new FormData(); form.set('file', file); if (replacement) form.set('expectedPhotoUrl', replacement.expectedPhotoUrl); else if (upload.name) form.set('name', upload.name); form.set('requestId', upload.id); form.set('revision', String(upload.revision)); xhr.send(form); }); }
 export function CandidatePhotoEditor({ candidate, revision, busy, onStart, onFinish, refresh, onPhoto }: {
     candidate: Candidate; revision: number; busy: boolean; onStart: () => boolean; onFinish: () => void;
-    refresh: () => Promise<void>; onPhoto: (candidate: Candidate) => void;
+    refresh: () => Promise<unknown>; onPhoto: (candidate: Candidate) => void;
 }) {
     const [upload, setUpload] = useState<(Upload & { expectedPhotoUrl: string }) | null>(null);
     const [saved, setSaved] = useState<{ previousPhotoUrl: string | null; photoUrl: string } | null>(null);
@@ -530,7 +548,7 @@ export function CandidatePhotoEditor({ candidate, revision, busy, onStart, onFin
       </div>}
     </div></>;
 }
-export async function submitCandidateUploads(uploads: Upload[], revision: number, update: (id: string, patch: Partial<Upload>) => void, refresh: () => Promise<void>) {
+export async function submitCandidateUploads(uploads: Upload[], revision: number, update: (id: string, patch: Partial<Upload>) => void, refresh: () => Promise<unknown>) {
     for (const upload of uploads) {
         if (upload.revision !== revision || (upload.state !== 'ready' && upload.state !== 'error'))
             continue;
@@ -577,13 +595,16 @@ async function saveCandidateNames(event: FormEvent<HTMLFormElement>, state: Admi
         return false;
     }
     const success = `와인 정보 ${names.length}개를 저장했습니다.`;
-    return await action('/admin/candidates/names', 'PUT', { names, revision: state.activities.find(row => row.id === 'byob')!.revision }, { error: setError, success }) && success;
+    if (!await action('/admin/candidates/names', 'PUT', { names, revision: state.activities.find(row => row.id === 'byob')!.revision }, { error: setError, success, local: true })) return false;
+    setFeedback(success);
+    return true;
 }
-export function Candidates({ state, action, busy, refresh, onUploadBusy }: {
+export function Candidates({ state, action, busy, refresh, onUploadBusy, markWineDirty }: {
+    markWineDirty?: MarkWineDirty;
     state: AdminState;
     action: Action;
     busy: boolean;
-    refresh: () => Promise<void>;
+    refresh: () => Promise<unknown>;
     onUploadBusy: (busy: boolean) => void;
 }) {
     const [uploads, setUploads] = useState<Upload[]>([]);
@@ -603,6 +624,8 @@ export function Candidates({ state, action, busy, refresh, onUploadBusy }: {
     const metadataLocked = locked && byob.status !== 'closed';
     const failedUploads = uploads.filter(row => row.revision === byob.revision && row.state === 'error');
     const staleNames = namesDraft !== null && namesDraft.revision !== byob.revision;
+    const registering = !locked && !staleNames && !!namesDraft?.text.trim();
+    useEffect(() => registering ? markWineDirty?.() : undefined, [registering, markWineDirty]);
     // The bar's save message describes the list as it was, so it goes once a wine is added, removed or moved.
     const wineOrder = state.candidates.map(c => c.id).join();
     useEffect(() => { setNameFeedback(''); }, [wineOrder]);
@@ -699,9 +722,7 @@ export function Candidates({ state, action, busy, refresh, onUploadBusy }: {
         event.preventDefault();
         if (metadataLocked || busy || uploading)
             return;
-        // The page-top message is out of sight from the sticky bar, so the bar repeats it.
-        const saved = await saveCandidateNames(event, state, action, setNameError, setNameFeedback);
-        if (saved) setNameFeedback(saved);
+        await saveCandidateNames(event, state, action, setNameError, setNameFeedback);
     }
     return <>{(!locked || metadataLocked || uploads.length > 0) && <section className="panel">{locked ? metadataLocked && <Notice>진행 중에는 사진만 변경할 수 있습니다.</Notice> : <><label className={'file-picker' + (draggingPhotos && !uploading && !busy ? ' is-dragging' : '')} onDragOverCapture={dragPhotos} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDraggingPhotos(false); }} onDropCapture={dropPhotos}>와인 사진 등록<span className="file-button">사진 선택<input type="file" accept="image/jpeg,image/png,image/webp" multiple aria-label="와인 사진 등록" aria-describedby="candidate-photo-drop-help" disabled={uploading || busy} onChange={selectPhotos}/></span><small id="candidate-photo-drop-help">사진을 여기에 끌어다 놓거나 파일을 선택하면 바로 등록됩니다.</small></label><small>JPEG·PNG·WebP · HEIC는 JPEG·PNG로 변환해 주세요.</small>
     <form className="wine-name-form" onSubmit={registerNames}>
@@ -715,10 +736,11 @@ export function Candidates({ state, action, busy, refresh, onUploadBusy }: {
       {staleNames
                 ? <><Notice>투표가 초기화되어 이전에 입력한 이름은 등록할 수 없습니다.</Notice><button type="button" disabled={uploading || busy} onClick={() => { setNamesDraft(null); setRegistrationError(''); }}>이전 입력 지우기</button></>
                 : <button type="submit" className="secondary" disabled={uploading || busy || !namesDraft?.text.trim()}>이름만 등록</button>}
-    </form></>}{uploads.length > 0 && <div className="upload-list">{uploads.map(upload => <div className={'upload-row ' + upload.state} key={upload.id}><div><small className="filename">{upload.fileName ?? upload.file?.name ?? "사진 없이 등록"}</small>{upload.name && <span>{upload.name}</span>}</div><div className="upload-status"><strong>{upload.state === 'done' ? '✓ 등록 완료' : upload.state === 'compressing' ? '사진 처리 중…' : upload.state === 'uploading' ? (upload.file ? `업로드 ${upload.progress}%` : '등록 중…') : upload.state === 'error' ? '등록 실패' : '등록 대기'}</strong>{upload.state === 'uploading' && upload.file && <progress max={100} value={upload.progress} aria-label={upload.file.name + ' 업로드 진행률'}/>}{upload.revision !== byob.revision && upload.state !== 'done' ? <p>{upload.file ? "투표가 초기화되었습니다. 이 사진은 다시 선택해 주세요." : "투표가 초기화되었습니다. 이 이름은 다시 입력해 주세요."}</p> : upload.error && <p role="alert">{upload.error}</p>}{upload.state === 'error' && upload.revision === byob.revision && !locked && <button type="button" disabled={uploading || busy} aria-label={(upload.file?.name ?? upload.name) + ' 다시 시도'} onClick={() => void uploadAll([upload])}>다시 시도</button>}</div></div>)}</div>}{!locked && failedUploads.length > 1 && <button type="button" className="secondary" disabled={uploading || busy} onClick={() => void uploadAll(failedUploads)}>실패한 와인 다시 시도</button>}</section>}<div className="section-heading"><h2 id="registered-wines-heading" tabIndex={-1}>등록된 와인 {state.candidates.length}개</h2></div>{/* The name fields join the save form by its id: each card's delete confirmation brings its own form, and forms cannot nest. */}<div className="candidate-names-form" onChange={() => { setNameError(''); setNameFeedback(''); }}><div className="candidate-grid admin-candidates">{state.candidates.map((candidate, index) => <section className="candidate-card" key={candidate.id + ":" + byob.revision}><CandidatePhotoEditor candidate={candidate} revision={byob.revision} busy={busy || uploading} onStart={beginPhotoUpload} onFinish={finishPhotoUpload} refresh={refresh} onPhoto={setPhoto}/><div className="candidate-editor"><p className="eyebrow">와인 {String(candidate.number).padStart(2, '0')}</p><label>표시 이름<ServerTextInput wrap form="candidate-names" name={candidate.id} aria-label={'와인 ' + candidate.number + ' 표시 이름'} serverValue={candidate.name} required maxLength={maxWineNameLength} disabled={metadataLocked || uploading || busy}/></label>{!locked && <><div className="row"><button type="button" aria-label={candidate.name + ' 위로 이동'} disabled={busy || uploading || index === 0} onClick={() => move(index, -1)}>↑ 위로</button><button type="button" aria-label={candidate.name + ' 아래로 이동'} disabled={busy || uploading || index === state.candidates.length - 1} onClick={() => move(index, 1)}>↓ 아래로</button><DestructiveAction label="삭제" accessibleLabel={candidate.name + ' 삭제'} action={action} busy={busy || uploading} focusFallback="registered-wines-heading" request={{
+    </form></>}{uploads.length > 0 && <div className="upload-list">{uploads.map(upload => <div className={'upload-row ' + upload.state} key={upload.id}><div><small className="filename">{upload.fileName ?? upload.file?.name ?? "사진 없이 등록"}</small>{upload.name && <span>{upload.name}</span>}</div><div className="upload-status"><strong>{upload.state === 'done' ? '✓ 등록 완료' : upload.state === 'compressing' ? '사진 처리 중…' : upload.state === 'uploading' ? (upload.file ? `업로드 ${upload.progress}%` : '등록 중…') : upload.state === 'error' ? '등록 실패' : '등록 대기'}</strong>{upload.state === 'uploading' && upload.file && <progress max={100} value={upload.progress} aria-label={upload.file.name + ' 업로드 진행률'}/>}{upload.revision !== byob.revision && upload.state !== 'done' ? <p>{upload.file ? "투표가 초기화되었습니다. 이 사진은 다시 선택해 주세요." : "투표가 초기화되었습니다. 이 이름은 다시 입력해 주세요."}</p> : upload.error && <p role="alert">{upload.error}</p>}{upload.state === 'error' && upload.revision === byob.revision && !locked && <button type="button" disabled={uploading || busy} aria-label={(upload.file?.name ?? upload.name) + ' 다시 시도'} onClick={() => void uploadAll([upload])}>다시 시도</button>}</div></div>)}</div>}{!locked && failedUploads.length > 1 && <button type="button" className="secondary" disabled={uploading || busy} onClick={() => void uploadAll(failedUploads)}>실패한 와인 다시 시도</button>}</section>}<div className="section-heading"><h2 id="registered-wines-heading" tabIndex={-1}>등록된 와인 {state.candidates.length}개</h2></div>{/* The name fields join the save form by its id: each card's delete confirmation brings its own form, and forms cannot nest. */}<div className="candidate-names-form" onChange={() => { setNameError(''); setNameFeedback(''); }}><div className="candidate-grid admin-candidates">{state.candidates.map((candidate, index) => <section className="candidate-card" key={candidate.id + ":" + byob.revision}><CandidatePhotoEditor candidate={candidate} revision={byob.revision} busy={busy || uploading} onStart={beginPhotoUpload} onFinish={finishPhotoUpload} refresh={refresh} onPhoto={setPhoto}/><div className="candidate-editor"><p className="eyebrow">와인 {String(candidate.number).padStart(2, '0')}</p><label>표시 이름<ServerTextInput markWineDirty={markWineDirty} wrap form="candidate-names" name={candidate.id} aria-label={'와인 ' + candidate.number + ' 표시 이름'} serverValue={candidate.name} required maxLength={maxWineNameLength} disabled={metadataLocked || uploading || busy}/></label>{!locked && <><div className="row"><button type="button" aria-label={candidate.name + ' 위로 이동'} disabled={busy || uploading || index === 0} onClick={() => move(index, -1)}>↑ 위로</button><button type="button" aria-label={candidate.name + ' 아래로 이동'} disabled={busy || uploading || index === state.candidates.length - 1} onClick={() => move(index, 1)}>↓ 아래로</button><DestructiveAction label="삭제" accessibleLabel={candidate.name + ' 삭제'} action={action} busy={busy || uploading} focusFallback="registered-wines-heading" request={{
           title: '‘' + candidate.name + '’ 와인을 삭제할까요?',
           description: '이 와인과 사진을 삭제하고 남은 와인의 번호를 다시 매깁니다. 이 작업은 되돌릴 수 없습니다.',
-          path: '/admin/candidates/' + candidate.id, method: 'DELETE', body: { revision: byob.revision }, success: '와인을 삭제했습니다.',
+          path: '/admin/candidates/' + candidate.id, method: 'DELETE', body: { revision: byob.revision }, success: result => photoCleanupPending(result)
+            ? '와인을 삭제했습니다. 일부 사진은 삭제 대기 중입니다.' : '와인을 삭제했습니다.',
         }}/></div></>}</div></section>)}</div>{!metadataLocked && !!state.candidates.length && <form id="candidate-names" className="candidate-save-bar" onSubmit={saveNames}><Notice error>{nameError}</Notice><Notice>{nameFeedback}</Notice><button className="primary" disabled={busy || uploading}>와인 정보 저장</button></form>}</div>
     <section className="panel destructive-panel">
       <h2>와인 등록 초기화</h2>
@@ -727,8 +749,8 @@ export function Candidates({ state, action, busy, refresh, onUploadBusy }: {
             : '등록된 와인을 모두 삭제합니다. 참여 정보는 유지됩니다.'}</p>
       <DestructiveAction label="와인 등록 초기화" action={resetWines} busy={busy || uploading} disabled={locked} focusFallback="registered-wines-heading" request={{
             title: '와인 등록을 초기화할까요?',
-            description: '등록된 와인과 첨부 사진을 모두 삭제합니다. 다음 와인은 01번부터 등록됩니다. 참여 정보는 유지됩니다.',
-            path: '/admin/candidates/reset', method: 'POST', body: { confirm: 'reset-wines', revision: byob.revision },
+            description: `등록된 와인 ${state.candidates.length}개와 첨부 사진을 모두 삭제합니다. 다음 와인은 01번부터 등록됩니다. 참여 정보는 유지됩니다.`,
+            path: '/admin/candidates/reset', method: 'POST', body: { confirm: 'reset-wines', revision: byob.revision, expectedCandidateCount: state.candidates.length },
             success: result => photoCleanupPending(result)
                 ? '와인 등록을 초기화했습니다. 일부 사진은 삭제 대기 중입니다.'
                 : '와인 등록을 초기화했습니다. 다음 와인은 01번부터 등록됩니다.',
@@ -740,7 +762,8 @@ export function Candidates({ state, action, busy, refresh, onUploadBusy }: {
     </section>
     <PhotoDialog photo={photo} onClose={() => setPhoto(null)}/></>;
 }
-export function RankedResponses({ state, action, busy }: {
+export function RankedResponses({ state, action, busy, markWineDirty }: {
+    markWineDirty?: MarkWineDirty;
     state: AdminState;
     action: Action;
     busy: boolean;
@@ -761,6 +784,11 @@ export function RankedResponses({ state, action, busy }: {
     const activity = state.activities.find(row => row.id === 'byob')!;
     const rows = state.byobResults ?? [];
     const metadataLocked = activity.started && activity.status !== 'closed';
+    async function copyResults() {
+        setNameError(''); setNameFeedback('');
+        try { await navigator.clipboard.writeText(resultsCsv(rows)); setNameFeedback('결과를 CSV로 복사했습니다.'); }
+        catch { setNameError('복사하지 못했습니다. 클립보드 권한을 확인해 주세요.'); }
+    }
     async function saveNames(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
         if (busy || metadataLocked || saving.current) return;
@@ -774,10 +802,11 @@ export function RankedResponses({ state, action, busy }: {
     <ResultScoring method={activity.votingMethod ?? 'full'} candidateCount={rows.length} rankPoints={activity.rankPoints}/>
     <p className="muted">투표 {state.submittedCount}건</p>
     {rows.length ? <form ref={form} onSubmit={saveNames} onChange={() => { setNameError(''); setNameFeedback(''); }}>
-      <RankedResultList rows={rows} onPhoto={setPhoto} method={activity.votingMethod} nameEditor={editing ? row => <ServerTextInput name={row.candidateId} aria-label={'와인 ' + row.number + ' 표시 이름'} serverValue={row.name} required maxLength={maxWineNameLength} disabled={busy || metadataLocked}/> : undefined}/>
+      <RankedResultList rows={rows} onPhoto={setPhoto} method={activity.votingMethod} nameEditor={editing ? row => <ServerTextInput markWineDirty={markWineDirty} name={row.candidateId} aria-label={'와인 ' + row.number + ' 표시 이름'} serverValue={row.name} required maxLength={maxWineNameLength} disabled={busy || metadataLocked}/> : undefined}/>
       <Notice error>{nameError}</Notice><Notice>{nameFeedback}</Notice>
       {editing ? <div className="row"><button className="primary" disabled={busy || metadataLocked}>와인 이름 저장</button><button type="button" disabled={busy} onClick={() => { setEditing(false); setNameError(''); setNameFeedback(''); }}>수정 취소</button></div>
-        : !metadataLocked && <button ref={editButton} type="button" disabled={busy} onClick={() => setEditing(true)}>와인 이름 수정</button>}
+        : !metadataLocked && <div className="row"><button ref={editButton} type="button" disabled={busy} onClick={() => { setNameError(''); setNameFeedback(''); setEditing(true); }}>와인 이름 수정</button>
+          {activity.status === 'closed' && <button type="button" disabled={busy} onClick={copyResults}>결과 복사 (CSV)</button>}</div>}
     </form> : <p className="muted">아직 등록된 와인이 없습니다.</p>}
     <PhotoDialog photo={photo} onClose={() => setPhoto(null)}/>
   </section>;

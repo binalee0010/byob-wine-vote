@@ -109,8 +109,9 @@ main .panel > .notice:last-child { margin-bottom: 0; }
 .badge { color: var(--muted); font-size: 13px; font-weight: 700; white-space: nowrap; }
 .badge.open, .submitted-text { color: var(--wine); }
 .submission { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
-.submission.done, .rank-draft { color: var(--wine); font-weight: 700; }
+.submission.done, .submission.editing, .rank-draft { color: var(--wine); font-weight: 700; }
 .loading { padding: 24px 0; color: var(--muted); }
+.ballot-retry { justify-self: start; }
 
 .participant-shell { --ballot-gutter: 20px; max-width: 640px; margin: 0 auto; padding: 40px 32px 24px; overflow: visible; }
 .site-header { padding-bottom: 12px; border-bottom: 1px solid var(--ink); }
@@ -163,8 +164,8 @@ main .panel > .notice:last-child { margin-bottom: 0; }
   padding: 3px 0;
   border-bottom: 1px solid var(--line);
 }
-/* Inside a frame the last row ends on the frame line; selection and drag boxes keep all four sides. */
-:is(.rank-list, .ranked-result-list) > li:last-child:not(.selected, .rank-placeholder), .upload-row:last-child { border-bottom: 0; }
+/* Inside a frame the last row ends on the frame line; drag boxes keep all four sides. */
+:is(.rank-list, .ranked-result-list) > li:last-child:not(.rank-placeholder), .upload-row:last-child { border-bottom: 0; }
 .rank-row { grid-template-columns: 60px var(--rank-photo-width) minmax(0, 1fr) auto; min-height: var(--rank-row-height); }
 .rank-movable, .rank-grip.can-drag { cursor: grab; user-select: none; }
 .rank-grip.can-drag { touch-action: none; }
@@ -186,6 +187,7 @@ main .panel > .notice:last-child { margin-bottom: 0; }
 .rank-grip { display: flex; align-items: center; justify-content: center; gap: 3px; min-width: 44px; min-height: 48px; color: var(--wine); text-align: center; }
 .rank-grip strong { display: block; color: var(--ink); font-size: 18px; line-height: 1.1; white-space: nowrap; }
 .rank-grip small, .rank-wine small, .ranked-result-wine small { font-size: 12px; line-height: 1.35; }
+.rank-grip small { overflow-wrap: anywhere; }
 .rank-grip-dots { font-size: 14px; line-height: 1; }
 .rank-wine, .ranked-result-wine { min-width: 0; overflow-wrap: anywhere; }
 .rank-wine strong, .ranked-result-wine strong {
@@ -249,7 +251,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
   grid-template-columns: var(--rank-photo-width) minmax(0, 1fr);
   min-height: calc(var(--rank-photo-height) + 8px);
 }
-.single-choice-row.selected { padding-inline: 6px; border: 1px solid var(--wine); border-radius: 3px; background: var(--soft); }
+.single-choice-row.selected { outline: 1px solid var(--wine); outline-offset: -1px; border-radius: 3px; background: var(--soft); }
 .single-choice-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; cursor: pointer; }
 .single-choice-label .ranked-result-wine { flex: 1; }
 .custom-rank-row { grid-template-columns: var(--rank-photo-width) minmax(0, 1fr) minmax(0, 132px); }

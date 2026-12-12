@@ -26,7 +26,7 @@ function mount(render) {
 }
 function environment() {
   const previous = Object.fromEntries(['window', 'document', 'fetch', 'location', 'visibilityHooks'].map(key => [key, globalThis[key]]));
-  const polls = []; globalThis.window = { setTimeout(fn, delay) { if (delay === 3000) polls.push(fn); return polls.length; }, clearTimeout() {}, requestAnimationFrame(fn) { fn(); }, addEventListener() {}, removeEventListener() {} };
+  const polls = []; globalThis.window = { setTimeout(fn, delay) { if ([3000, 15000, 30000].includes(delay)) polls.push(fn); return polls.length; }, clearTimeout() {}, requestAnimationFrame(fn) { fn(); }, addEventListener() {}, removeEventListener() {} };
   globalThis.document = { getElementById: () => null, addEventListener() {}, removeEventListener() {} }; globalThis.location = { origin: 'https://vote.test', pathname: '/v/poll' };
   return { polls, restore() { Object.assign(globalThis, previous); } };
 }
@@ -46,6 +46,7 @@ test('only an identical event title replaces the question in participant status 
         assert.equal(h2.props.children, title === '모임' ? heading : title);
         assert.equal(h2.props.id, 'ranked-vote-heading'); assert.equal(h2.props.tabIndex, -1);
         assert.equal(named(tree, 'Status').props.activity, current);
+        if (status === 'waiting') assert.match(JSON.stringify(tree), /자동으로 바뀝니다/);
       } finally { app.close(); }
     }
   }
@@ -128,6 +129,10 @@ test('large result totals request a wider layout and retain exact localized scor
     assert.deepEqual(nodes(list).filter(node => node.props?.className === 'ranked-result-points').map(node => node.props.children), ['1,000,000', '1,000,000', '9,999', '0'].map(value => value + (method === 'winner' ? '표' : '점')));
     assert.deepEqual(nodes(list).filter(node => node.props?.className === 'ranked-result-rank').map(node => node.props.children), ['공동 1위', '공동 1위', '3위', '4위']);
     assert.deepEqual(list.props.children.map(node => node.props['data-rank']), [1, 1, 3, 4]);
+    const empty = RankedResultList({ rows: rows.map(row => ({ ...row, rank: 1, ...(method === 'winner' ? { votes: 0 } : { points: 0 }) })), method, onPhoto() {} });
+    assert.match(JSON.stringify(empty), /아직 집계된 표가 없습니다/);
+    assert.ok(nodes(empty).filter(node => node.type === 'li').every(node => node.props['data-rank'] === undefined));
+    assert.deepEqual(nodes(empty).filter(node => node.props?.className === 'ranked-result-rank').map(node => node.props.children), Array(4).fill('–'));
     const small = rows.slice(2); assert.equal(RankedResultList({ rows: small, method, onPhoto() {} }).props['data-wide-scores'], undefined);
     const boundary = [{ ...rows[0], ...(method === 'winner' ? { votes: 10000 } : { points: 10000 }) }];
     assert.equal(RankedResultList({ rows: boundary, method, onPhoto() {} }).props['data-wide-scores'], true);
@@ -142,10 +147,12 @@ test('public results combine points only with matching activity metadata and cle
       let current = { ...activity(scope), title, votingMethod: 'custom', rankPoints: [0, 3, 1] };
       const response = { id: 'byob', title, revision: 2, votingMethod: 'custom', ...(scope === 'participants' ? { participantId: participant.id } : {}), rows };
       globalThis.fetch = async () => Response.json(response);
-      const entry = mount(() => RankedVote({ activity: current, eventTitle: '모임', participant: scope === 'participants' ? participant : null, refresh: async () => {}, onRevisionChanged() {} }));
+      const entry = mount(() => RankedVote({ activity: current, eventTitle: '모임', participant: scope === 'participants' ? participant : { ...participant, submitted: { byob: true } }, refresh: async () => {}, onRevisionChanged() {} }));
       const shown = named(entry.render(), 'PublicResults'); let props = shown.props; const results = mount(() => shown.type(props));
       try {
-        results.render(); await settle(); let tree = results.render();
+        assert.match(JSON.stringify(results.render()), /투표 결과를 불러오고/); await settle(); let tree = results.render();
+        assert.equal(JSON.stringify(tree).includes('내 투표 제출 완료'), scope === 'public');
+        assert.equal(JSON.stringify(tree).includes('내 투표 미제출'), false);
         const heading = nodes(tree).find(node => node.type === 'h2'); assert.equal(heading.props.children, title === '모임' ? '최종 순위' : title); assert.equal(heading.props.id, 'ranked-vote-heading'); assert.equal(heading.props.tabIndex, -1);
         assert.deepEqual(named(tree, 'ResultScoring').props.rankPoints, [0, 3, 1]); assert.equal(named(tree, 'ResultScoring').props.method, 'custom');
         props = { ...props, activity: { ...current, votingMethod: 'winner' } }; assert.equal(named(results.render(), 'ResultScoring').props.rankPoints, undefined);
@@ -216,6 +223,52 @@ test('photo slots follow the whole list through photo additions and removals, in
       compact = false;
     }
   } finally { app.close(); globalThis.cancelAnimationFrame = previousCancel; env.restore(); }
+});
+
+test('rank controls distinguish duplicate wine names and keep the actual number and points across an empty rank', () => {
+  const env = environment();
+  const candidates = ['와인 01', '와인 01', '같은 이름', '같은 이름'].map((name, i) => ({ id: String(i), number: i+1, name, photoUrl: null }));
+  const props = { candidates, ranking: ['0', '', '1', '2', '3'], rankPoints: [5, 4, 0, 2, 1], disabled: false, compact: true };
+  const app = mount(() => RankedBallot(props));
+  try {
+    const selects = nodes(CustomRankBallot(props)).filter(node => node.type === 'select');
+    assert.deepEqual(selects.map(node => node.props['aria-label']), ['와인 01 순위', '투표 번호 2, 와인 01 순위', '와인 3, 같은 이름 순위', '와인 4, 같은 이름 순위']);
+    const rows = nodes(app.render()).filter(node => node.type === 'li');
+    const small = row => nodes(row).filter(node => node.type === 'small').map(node => [node.props.children].flat().join(''));
+    assert.deepEqual(small(rows[0]), ['5점']);
+    assert.deepEqual(small(rows[1]), ['0점', '투표 번호 2']);
+    assert.match(nodes(rows[2]).find(node => node.type === 'button').props['aria-label'], /와인 3, 같은 이름 4위에서/);
+  } finally { app.close(); env.restore(); }
+});
+
+test('the sticky footer excludes hidden drops and scrolls only a covered arrow into view', () => {
+  const env = environment(), previous = { getComputedStyle: globalThis.getComputedStyle, cancelAnimationFrame: globalThis.cancelAnimationFrame };
+  const candidates = ['a', 'b'].map((id, i) => ({ id, number: i+1, name: id, photoUrl: null }));
+  let ranking = ['a', 'b'], bottom = 120;
+  const moves = [], scrolls = [];
+  const app = mount(() => RankedBallot({ candidates, ranking, onMove: (...args) => moves.push(args) }));
+  try {
+    window.innerHeight = 200; globalThis.getComputedStyle = () => ({ position: 'sticky' }); globalThis.cancelAnimationFrame = () => {};
+    document.createElement = () => ({ style: {}, setAttribute() {}, remove() {} }); document.body = { appendChild() {} };
+    const tree = app.render(), row = nodes(tree).find(node => node.type === 'li');
+    nodes(tree).find(node => node.type === 'ol').props.ref.current = {
+      getBoundingClientRect: () => ({ left: 0, right: 100, top: 0, bottom: 200 }),
+      closest: () => ({ querySelector: () => ({ getBoundingClientRect: () => ({ top: 140 }) }) }),
+      children: [0,100].map(offsetTop => ({ offsetTop, offsetHeight: 100 })),
+    };
+    const target = { closest: selector => selector === '.rank-grip', setPointerCapture() {}, hasPointerCapture: () => false };
+    for (const clientY of [175, 140, 139]) {
+      row.props.onPointerDown({ currentTarget: { children: [], getBoundingClientRect: () => ({ top: 0, left: 0, width: 100, height: 100 }) }, target, clientX: 10, clientY: 20, pointerId: 1, button: 0, isPrimary: true, pointerType: 'touch' });
+      row.props.onPointerUp({ pointerId: 1, clientX: 10, clientY });
+    }
+    assert.deepEqual(moves, [['a', 1]]);
+    document.activeElement = { focus() {}, getBoundingClientRect: () => ({ top: 90, bottom }), scrollIntoView: options => scrolls.push(options) };
+    for (bottom of [120, 160]) {
+      nodes(row).filter(node => node.type === 'button')[1].props.onClick({ currentTarget: document.activeElement });
+      ranking = [...ranking].reverse(); app.render();
+    }
+    assert.deepEqual(scrolls, [{ block: 'nearest' }]);
+  } finally { app.close(); Object.assign(globalThis,previous); env.restore(); }
 });
 
 test('three result scopes save before or after closing and show the requested labels', async () => {
@@ -300,6 +353,7 @@ test('one nearby settings form preserves save retries and start-close guards wit
     change(nodes(method.type(method.props)).find(node => node.type === 'select'), 'winner');
     change(nodes(activitySettings).find(node => node.type === 'select'), 'participants');
     tree = render(); control = mount(() => controlNode.type(controlNode.props));
+    assert.equal(confirming(control.render(), '마감').props.children.props.children.join(''), '12/200명 제출 · 188명 미제출');
     assert.equal(confirming(control.render(), '시작').props.disabled, true); assert.ok(JSON.stringify(control.render()).includes('설정을 모두 저장한 뒤 시작할 수 있습니다.'));
     assert.ok([...nodes(form(tree)), ...nodes(settings(tree))].filter(node => ['input', 'textarea', 'select'].includes(node.type)).every(node => node.props.form === 'progress-settings'));
     assert.ok(button(panel(tree), '설정 변경 취소'));
@@ -307,9 +361,11 @@ test('one nearby settings form preserves save retries and start-close guards wit
     assert.ok(JSON.stringify(panel(tree)).includes('설정 저장 실패'));
     assert.deepEqual(nodes(form(tree)).filter(node => node.type === 'input' || node.type === 'textarea').map(node => node.props.value), ['새 모임', '첫 줄\n둘째 줄']);
     fail = false; await form(tree).props.onSubmit({ preventDefault() {} }); tree = render();
-    assert.deepEqual(requests[0], ['/admin/settings', 'PATCH', { event: { title: '새 모임', memo: '첫 줄\n둘째 줄' }, activities: [{ id: 'byob', revision: 2, title: '새 질문', votingMethod: 'winner', resultVisibility: 'participants' }] }]);
+    assert.match(JSON.stringify(panel(tree)), /설정을 저장했습니다/);
+    assert.deepEqual(requests[0], ['/admin/settings', 'PATCH', { event: { title: '새 모임', memo: '첫 줄\n둘째 줄' }, activities: [{ id: 'byob', revision: 2, title: '새 질문', votingMethod: 'winner', resultVisibility: 'participants', expectedStatus: 'waiting', expectedResultVisibility: 'private' }] }]);
     assert.deepEqual(requests[1], requests[0]); assert.equal(button(panel(tree), '설정 모두 저장').props.disabled, true);
     change(nodes(form(tree)).find(node => node.type === 'input'), '취소할 제목'); tree = render();
+    assert.doesNotMatch(JSON.stringify(panel(tree)), /설정을 저장했습니다/);
     button(panel(tree), '설정 변경 취소').props.onClick(); tree = render();
     assert.equal(nodes(form(tree)).find(node => node.type === 'input').props.value, '새 모임'); assert.equal(button(panel(tree), '설정 변경 취소'), undefined); assert.equal(requests.length, 2);
     let controls = control.render(); const startNode = confirming(controls, '시작'); assert.equal(startNode.props.disabled, false); assert.equal(startNode.props.className, 'primary');
@@ -327,7 +383,7 @@ test('one nearby settings form preserves save retries and start-close guards wit
     button(dialog.render(), '마감').props.onClick();
     assert.deepEqual(nodes(dialog.render()).filter(node => node.type === 'button').map(node => node.props.children), ['마감', '취소', '마감 확인'], 'cancel comes before the confirming button');
     await nodes(dialog.render()).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
-    assert.deepEqual(requests.at(-1), ['/admin/activities/byob/state', 'POST', { action: 'close', revision: 2 }]);
+    assert.deepEqual(requests.at(-1), ['/admin/activities/byob/state', 'POST', { action: 'close', revision: 2, expectedResultVisibility: 'public' }]);
   } finally { await settle(); dialog?.close(); startDialog?.close(); control?.close(); app.close(); env.restore(); }
 });
 
@@ -453,10 +509,16 @@ test('custom rank selects replace an unselected wine, swap selected wines and sa
   try {
     answer.render(); await settle(); let tree = render(); ballot = mount(() => ballotNode.type(ballotNode.props));
     for (const candidate of candidates) assert.deepEqual(nodes(select(candidate.id)).filter(node => node.type === 'option').map(node => node.props.value), ['', 0, 1]);
-    choose('a', 0); choose('b', 0); assert.deepEqual(readback(), ['', 0, '']);
+    choose('a', 0);
+    assert.match(JSON.stringify(select('b')), /와인 1 선택 중/);
+    choose('b', 0); assert.deepEqual(readback(), ['', 0, '']);
+    const status = () => nodes(ballot.render()).find(node => node.props?.role === 'status').props.children.join('');
+    assert.match(status(), /1위 와인 2 · 와인 1 선택 해제/);
     choose('a', 1); choose('b', 1); assert.deepEqual(readback(), [0, 1, '']);
+    assert.match(status(), /2위 와인 2 · 1위 와인 1로 교환/);
     choose('b', null); choose('a', 1); assert.deepEqual(readback(), [1, '', '']);
     tree = render(); assert.equal(nodes(tree).find(node => node.type === 'button' && node.props.children === '순위 제출').props.disabled, true);
+    assert.match(JSON.stringify(tree), /1\/2개 선택 · 1위 미선택/);
     choose('a', 0); choose('b', 1); choose('c', 0); choose('b', 0); assert.deepEqual(readback(), ['', 0, 1]);
     const summary = named(ballot.render(), 'RankedBallot'); assert.equal(summary.props.compact, true); assert.deepEqual(summary.props.rankPoints, [5, 2]);
     summary.props.onDragMove('c', 0); render(); assert.deepEqual(readback(), ['', 1, 0]);
@@ -466,9 +528,23 @@ test('custom rank selects replace an unselected wine, swap selected wines and sa
     fail = false; await submit(); tree = render();
     assert.deepEqual(requests, Array(2).fill(['/v/poll/api/activities/byob/answer', 'PUT', { ranking: ['b', 'c'], revision: 2, expectedParticipantId: participant.id }]));
     assert.equal(refreshed, 1); assert.ok(JSON.stringify(tree).includes('투표를 저장했습니다.')); assert.deepEqual(readback(), ['', 0, 1]);
+    const resubmit = nodes(tree).find(node => node.type === 'button' && node.props.children === '수정 내용 제출');
+    assert.equal(resubmit.props.className, 'secondary'); assert.equal(resubmit.props.disabled, false);
     const ballotNodes = nodes(ballot.render());
     assert.ok(ballotNodes.findIndex(node => node.type === 'ul') < ballotNodes.findIndex(node => node.type?.name === 'RankedBallot'), 'the selection summary follows the list so it cannot push the wines down');
   } finally { ballot?.close(); answer.close(); entry.close(); env.restore(); }
+});
+
+test('loading keeps the header and private closing shows the status before checking a guest submission', async () => {
+  const env = environment();
+  globalThis.fetch = async () => Response.json({ event: { title: '모임' }, activities: [activity('private')], participant: null });
+  const entry = mount(App); const screen = entry.render(); const app = mount(() => screen.type({}));
+  try {
+    const loading = app.render(); assert.ok(named(loading, 'SiteHeader')); assert.ok(nodes(loading).some(node => node.props?.id === 'main-content'));
+    await settle(); const tree = app.render(); const items = nodes(tree);
+    assert.ok(items.indexOf(named(tree, 'RankedVote')) < items.findIndex(node => node.type === 'form'));
+    assert.match(JSON.stringify(tree), /제출 여부 확인/); assert.doesNotMatch(JSON.stringify(tree), /참여하기/);
+  } finally { app.close(); entry.close(); env.restore(); }
 });
 
 test('participant-only guests receive the existing-name login form and cannot load results', async () => {
@@ -577,7 +653,7 @@ test('a closed vote asks before saving a wider result audience and keeps a faile
     tree = await confirmSave(confirm(tree)); assert.equal(requests.length, 1); assert.ok(confirm(tree));
     assert.equal(dialogOpen(), true, 'a refused save stays in the dialog'); assert.ok(JSON.stringify(dialog.render()).includes('공개 저장 실패')); assert.ok(!JSON.stringify(panel(tree)).includes('공개 저장 실패'));
     fail = false; tree = await confirmSave(confirm(tree)); assert.equal(dialogOpen(), false);
-    assert.deepEqual(requests.at(-1), ['/admin/settings', 'PATCH', { activities: [{ id: 'byob', revision: 2, resultVisibility: 'participants' }] }]);
+    assert.deepEqual(requests.at(-1), ['/admin/settings', 'PATCH', { activities: [{ id: 'byob', revision: 2, resultVisibility: 'participants', expectedStatus: 'closed', expectedResultVisibility: 'private' }] }]);
     assert.equal(confirm(tree), undefined); assert.equal(button(panel(tree), '설정 모두 저장').props.disabled, true);
     tree = choose(tree, 'public');
     assert.match(confirm(tree).props.request.description, /^저장하면 바로 링크가 있는 누구나 결과를 볼 수 있습니다\. 이 투표는 이미 결과가 공개된 적이 있어 다시 시작할 수 없습니다\.$/);

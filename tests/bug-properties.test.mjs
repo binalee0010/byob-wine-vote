@@ -121,9 +121,9 @@ test('names stay one person with at most one ballot through any sequence of entr
           assert.equal(response.body?.code, 'participant_changed', JSON.stringify(response.body));
           assert.deepEqual(await snapshot(), kept, 'a refused request changes nothing');
         } else if (action.kind === 'open' || action.kind === 'close') {
-          await host('/activities/byob/state', 'POST', { action: action.kind, revision: round.revision });
+          await host('/activities/byob/state', 'POST', { action: action.kind, revision: round.revision, expectedResultVisibility: round.resultVisibility });
         } else if (action.kind === 'reset') {
-          const reset = await host('/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: round.revision });
+          const reset = await host('/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: round.revision, expectedRosterRevision: before.rosterRevision, expectedSubmittedCount: before.submittedCount });
           if (reset.status === 200) {
             const after = await state();
             assert.deepEqual(after.participants, [], 'a reset clears the roster');
@@ -309,7 +309,7 @@ test('a wine registration reset keeps the chosen result audience', async () => {
       for (const action of steps) {
         const current = await round();
         if (action.kind === 'audience') {
-          const response = await host('/settings', 'PATCH', { activities: [{ id: 'byob', revision: current.revision, resultVisibility: action.visibility }] });
+          const response = await host('/settings', 'PATCH', { activities: [{ id: 'byob', revision: current.revision, resultVisibility: action.visibility, expectedStatus: current.status, expectedResultVisibility: current.resultVisibility }] });
           if (response.status === 200) saved = action.visibility;
         } else if (action.kind === 'wine') {
           await host('/candidates', 'POST', { name: 'Wine', requestId: `audience-wine-${poll}-${wines++}`, revision: current.revision });
@@ -317,7 +317,7 @@ test('a wine registration reset keeps the chosen result audience', async () => {
           await host('/activities/byob/state', 'POST', { action: 'open', revision: current.revision });
         } else {
           const before = await stored();
-          const reset = await host('/candidates/reset', 'POST', { confirm: 'reset-wines', revision: current.revision - (action.stale ? 1 : 0) });
+          const reset = await host('/candidates/reset', 'POST', { confirm: 'reset-wines', expectedCandidateCount: before.wines.length, revision: current.revision - (action.stale ? 1 : 0) });
           if (reset.status === 200) {
             assert.equal((await round()).resultVisibility, saved, 'the reset kept the saved audience');
             assert.equal((await stored()).activity.publish_on_close, Number(saved !== 'private'), 'and its publishing on close');

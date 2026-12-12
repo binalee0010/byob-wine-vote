@@ -13,6 +13,23 @@ const dump = async db => {
   return result;
 };
 
+test('the existing migration path preserves a pre-ranking single choice and its current tally semantics', async () => {
+  const { mf, db } = await createApp({ legacy: true, legacyFixture: '../legacy-single-choice.sql' });
+  try {
+    const admin = client(mf), guest = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    const state = (await admin('/api/admin/state')).body;
+    assert.equal(state.submittedCount, 1);
+    assert.equal(state.participants[0].submitted.byob, true);
+    // Only ranking arrays contribute to today's tally. Keep this fixture until legacy data is checked.
+    assert.equal(state.byobResults[0].votes, 0);
+    await guest('/api/session', 'POST', { name: 'Guest' });
+    assert.deepEqual((await guest('/api/activities/byob')).body.mine, { candidateId: 'old-wine' });
+    assert.equal((await db.prepare("SELECT payload FROM answers WHERE activity_id='byob'").first()).payload, '{"candidateId":"old-wine"}');
+    assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results, []);
+  } finally { await mf.dispose(); }
+});
+
 test('existing schema and configured cookies retain credentials, participants, ballots and history across code replacement', async () => {
   const passwordHash = await hashPassword(TEST_PASSWORD);
   const local = await createApp({ legacy: true, passwordHash, bindings, publicOrigin: 'https://canonical.example.com' });
@@ -81,7 +98,7 @@ test('legacy dormant activities permit full reset while active other activity da
     const id = join.body.participant.id;
     assert.equal((await admin('/api/admin/candidates', 'POST', { name: 'Current wine', requestId: 'reset-wine', revision: 0 })).status, 200);
     const state = async () => (await admin('/api/admin/state')).body;
-    const reset = current => admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: current.activities[0].revision, expectedRosterRevision: current.rosterRevision });
+    const reset = current => admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: current.activities[0].revision, expectedRosterRevision: current.rosterRevision, expectedSubmittedCount: current.submittedCount, expectedCandidateCount: current.candidates.length });
     await local.db.prepare("UPDATE activities SET status='open',started_at='2026-01-01T00:00:00Z',actual=100 WHERE id='price'").run();
     await local.db.prepare("INSERT INTO answers VALUES('price',?,?,?)").bind(id, '{"price":100}', '2026-01-01T00:00:00Z').run();
     const before = await dump(local.db);
@@ -93,7 +110,7 @@ test('legacy dormant activities permit full reset while active other activity da
       await admin('/api/admin/participants', 'DELETE', { confirm: 'delete', expectedRosterRevision: current.rosterRevision })
     ]) { assert.equal(response.status, 410); assert.equal(response.body.code, 'roster_read_only'); }
     assert.deepEqual(await dump(local.db), before);
-    assert.equal((await admin('/api/admin/reset', 'POST', { confirm: 'reset', expectedRevisions: { byob: 0 } })).status, 200);
+    assert.equal((await admin('/api/admin/reset', 'POST', { confirm: 'reset', expectedRevisions: { byob: 0 }, expectedRosterRevision: current.rosterRevision, expectedSubmittedCount: current.submittedCount })).status, 200);
     assert.deepEqual((await local.db.prepare("SELECT * FROM answers WHERE activity_id='price'").all()).results, before.answers);
     await local.db.prepare("UPDATE activities SET revision=revision+1,status='waiting',started_at=NULL WHERE id='price'").run();
     await local.db.prepare("INSERT INTO grades VALUES(?,'preserved grade','private note','{}')").bind(id).run();

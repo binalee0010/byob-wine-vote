@@ -23,7 +23,7 @@ for(const legacy of [false,true])test(`closed candidate descriptions preserve vo
     assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'open',revision:0})).status,200);
     assert.equal((await admin(path,'PUT',edit('Forbidden during voting','Do not save'))).status,409);
     assert.equal((await person('/api/activities/byob/answer','PUT',{ranking:[id],revision:0})).status,200);
-    assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0})).status,200);
+    assert.equal((await admin('/api/admin/activities/byob/state','POST',{action:'close',revision:0,expectedResultVisibility:'private'})).status,200);
     state=(await admin('/api/admin/state')).body;
     const before={candidates:(await local.db.prepare('SELECT * FROM candidates').all()).results,answers:(await local.db.prepare('SELECT * FROM answers').all()).results,participants:(await local.db.prepare('SELECT * FROM participants').all()).results,activities:(await local.db.prepare('SELECT * FROM activities ORDER BY id').all()).results};
     assert.equal((await anon(path,'PUT',edit('Unauthorized','No'))).status,401);
