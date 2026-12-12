@@ -100,7 +100,7 @@ main .panel, .candidate-card {
   border-radius: 6px;
   background: var(--paper);
 }
-.panel > h2, .panel > p.muted { margin-bottom: 16px; }
+.panel > h2, .panel > p.muted, .panel > details.result-scoring { margin-bottom: 16px; }
 .panel > p:last-child { margin-bottom: 0; }
 main .panel > .notice:first-child { margin-top: 0; }
 main .panel > .notice:last-child { margin-bottom: 0; }
@@ -255,7 +255,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
 .custom-rank-row { grid-template-columns: var(--rank-photo-width) minmax(0, 1fr) minmax(0, 132px); }
 .custom-rank-row select { margin: 0; padding-inline: 6px; font-size: 14px; }
 .custom-rank-summary { margin-bottom: 12px; }
-.panel > .result-scoring.muted { margin: 0 0 12px; }
+.vote-results-panel > .result-scoring.muted { margin: 0 0 12px; }
 .result-scoring > summary { min-height: 44px; padding-block: 9px; cursor: pointer; }
 .result-scoring > p { margin-top: 8px; }
 .custom-rank-summary .rank-row, .rank-row.custom-rank-summary-row { --rank-row-height: 64px; grid-template-columns: 60px minmax(0, 1fr) auto; }
