@@ -79,6 +79,20 @@ test('polls repeating versions known before dispatch cannot turn a rejected retr
   assert.deepEqual(competing.draft.ranking, ['a']);
 });
 
+test('only conflicts observed after the last poll matching the acknowledgement survive a rejected retry', () => {
+  for (const [versions, conflict] of [
+    [['b1', 'a2'], false],
+    [['a2', 'b1'], true],
+    [['a2', 'b1', 'a2'], false],
+    [['b1', 'a2', 'b2'], true],
+    [['b1', 'a2', 'a1'], false],
+  ]) {
+    const saved = run(start, send('a'), ...versions.map(version => poll(version)), ack('a2'));
+    const retry = run(saved, send('a'), { type: 'reject' }, detail('c', 'c1'));
+    assert.deepEqual(retry.draft?.ranking ?? null, conflict ? ['a'] : null, versions.join(' → '));
+  }
+});
+
 test('retries retain one unresolved ranking and bounded observations, even after a rejected retry', () => {
   let state = run(start, send('b'), { type: 'lost' });
   for (let n = 0; n < 100; n++) state = run(state, poll('v' + n), send('b'), { type: 'lost' });

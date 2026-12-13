@@ -1408,6 +1408,48 @@ test('a successful write keeps a verified in-memory edit through a blocked read 
   } finally { app?.close(); env.restore(); }
 });
 
+for (const recovery of ['poll', 'pagehide', 'unmount']) for (const choice of ['b', 'c']) {
+  test(`storage recovery on ${recovery} keeps the ${choice === 'b' ? 'persisted' : 'newer'} draft after a blocked remount`, async () => {
+    const env = environment('winner', ['a']); let app;
+    const storage = sessionStorage, page = new EventTarget();
+    window.addEventListener = page.addEventListener.bind(page);
+    window.removeEventListener = page.removeEventListener.bind(page);
+    const blocked = () => { throw new Error('blocked'); };
+    try {
+      app = await open(); choose(app, 'winner');
+      globalThis.sessionStorage = { getItem: blocked, setItem: blocked, removeItem: blocked };
+      env.state.activity.status = 'closed'; await env.poll(); app.render();
+      env.state.activity.status = 'open'; await env.poll(); app.render(); await settle();
+      assert.deepEqual(ranking(app, 'winner'), ['b']);
+      if (choice === 'c') named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+      assert.deepEqual(JSON.parse([...env.storage.values()][0]).ranking, ['b']);
+      globalThis.sessionStorage = storage;
+      if (recovery === 'poll') {
+        await env.poll(); app.render();
+        assert.equal(hasText(app, '임시 저장하지 못했습니다'), false);
+      } else if (recovery === 'pagehide') page.dispatchEvent(new Event('pagehide'));
+      if (recovery !== 'unmount') assert.deepEqual(JSON.parse([...env.storage.values()][0]).ranking, [choice]);
+      app.close(); app = await open();
+      assert.deepEqual(ranking(app, 'winner'), [choice]);
+      assert.ok(hasText(app, '수정 중'));
+      assert.deepEqual(env.state.saved, ['a']);
+    } finally { app?.close(); env.restore(); }
+  });
+}
+
+test('a failed rewrite cannot remove a matching stored draft even if removal is allowed', async () => {
+  const env = environment('winner', ['a']); let app;
+  const storage = sessionStorage;
+  try {
+    app = await open(); choose(app, 'winner');
+    const previous = [...env.storage];
+    globalThis.sessionStorage = { ...storage, setItem() { throw new Error('quota'); } };
+    env.state.participant.detailVersion = 'new-photo'; await env.poll(); app.render(); await settle();
+    assert.deepEqual([...env.storage], previous);
+    assert.equal(hasText(app, '임시 저장하지 못했습니다'), false);
+  } finally { app?.close(); env.restore(); }
+});
+
 test('a blocked initial read never clears the unread draft and retries after access returns', async () => {
   const env = environment('winner', ['a']); let app;
   const storage = sessionStorage;

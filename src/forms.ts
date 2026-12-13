@@ -145,8 +145,9 @@ export function updateBallot(state: BallotState, event: BallotEvent): BallotStat
       if (!sent || sent.acknowledged) return state;
       const { pollAtSend, ...attempt } = sent;
       const ack = { ...attempt, acknowledged: true, ballotVersion: event.ballotVersion };
-      // Polls that repeat the dispatch snapshot cannot be competing writes.
-      const conflict = sent.observedVersions.some(version => version !== event.ballotVersion
+      // Seeing this exact write settles earlier observations, even if its reply was delayed.
+      const matched = event.ballotVersion ? sent.observedVersions.lastIndexOf(event.ballotVersion) : -1;
+      const conflict = sent.observedVersions.some((version, index) => index > matched
         && version !== confirmed.ballotVersion && version !== pollAtSend
         && !attempts.some(put => put.acknowledged && put.observedVersions.includes(version)));
       const next = { ...state, attempts: [...attempts.slice(0, -1).filter(put => !put.acknowledged), ack], active: false, draft: null,

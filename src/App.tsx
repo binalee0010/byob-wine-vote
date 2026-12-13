@@ -74,28 +74,40 @@ function clearBallotDraft(key: string | null) {
     if (!key) return true;
     try { sessionStorage.removeItem(key); return true; } catch { return false; }
 }
-type DraftBackup = { key: string; draft: BallotDraft | null; error?: 'read' | 'write'; removalFailed?: boolean };
-function retryDraftRemoval(backup: DraftBackup | null) {
-    if (backup?.removalFailed) backup.removalFailed = !clearBallotDraft(backup.key);
+type DraftBackup = {
+    key: string; method: VotingMethod; count: number; draft: BallotDraft | null;
+    error?: 'read' | 'write'; removalFailed?: boolean;
+};
+function retryDraftStorage(backup: React.RefObject<DraftBackup | null>) {
+    const pending = backup.current;
+    if (pending?.error === 'write' || pending?.removalFailed)
+        storeBallotDraft(pending.key, pending.method, pending.count, pending.draft, backup);
 }
 function storeBallotDraft(key: string | null, method: VotingMethod, count: number, draft: BallotDraft | null, backup: React.RefObject<DraftBackup | null>) {
     if (!key) return;
-    backup.current = { key, draft };
+    backup.current = { key, method, count, draft };
     if (!draft) {
         backup.current.removalFailed = !clearBallotDraft(key);
         return;
     }
+    let serialized: string | undefined;
     try {
         // On restore we only need the distinct possible answers and versions, not the PUT history.
         const { attempts, sentRanking, ...snapshot } = draft;
         const unresolvedRankings = attempts?.filter(put => !put.acknowledged && !sameRanking(put.ranking, draft.ranking)).map(put => put.ranking);
         const observedVersions = attempts && [...new Set(attempts.flatMap(put => put.observedVersions))];
         // Keep the legacy single-choice field without duplicating a full order.
-        sessionStorage.setItem(key, JSON.stringify({ method, count, ...snapshot, unresolvedRankings, observedVersions,
-            sentRanking: method === 'winner' && !sameRanking(draft.ranking, sentRanking) ? sentRanking : undefined }));
+        serialized = JSON.stringify({ method, count, ...snapshot, unresolvedRankings, observedVersions,
+            sentRanking: method === 'winner' && !sameRanking(draft.ranking, sentRanking) ? sentRanking : undefined });
+        sessionStorage.setItem(key, serialized);
     } catch {
+        try {
+            const stored = sessionStorage.getItem(key);
+            if (stored === serialized) return;
+            if (stored && !sameRanking(draft.ranking, JSON.parse(stored)?.ranking))
+                backup.current.removalFailed = !clearBallotDraft(key);
+        } catch { /* An unreadable copy may still be current. */ }
         backup.current.error = 'write';
-        backup.current.removalFailed = !clearBallotDraft(key);
     }
 }
 function readBallotDraft(key: string, legacyKey: string, method: VotingMethod, count: number, candidates: Candidate[]): BallotDraft | null | undefined {
@@ -166,9 +178,10 @@ function ParticipantApp() {
             if (typeof next.event?.title !== 'string' || !Array.isArray(next.activities))
                 throw new Error('투표 정보를 불러오지 못했습니다. 다시 시도해 주세요.');
             if (epoch === pollEpoch.current) {
-                retryDraftRemoval(draftBackup.current);
+                const key = bootstrapDraftKey(next) ?? '';
+                if (draftBackup.current?.key === key) retryDraftStorage(draftBackup);
                 // Polls and PUT replies can be batched into one render. Record the read on receipt.
-                ballot.current = updateBallot(ballot.current, { type: 'bootstrap', key: bootstrapDraftKey(next) ?? '',
+                ballot.current = updateBallot(ballot.current, { type: 'bootstrap', key,
                     ballotVersion: next.participant?.ballotVersion, detailVersion: next.participant?.detailVersion, submitted: next.participant?.submitted?.byob });
                 latestBootstrap.current = { data: next, epoch };
                 if (!renamePending.current) { setData(next); setConnectionError(''); }
@@ -191,7 +204,7 @@ function ParticipantApp() {
     const draftKey = bootstrapDraftKey(data);
     const submitting = !!(draftKey && pendingSubmissions[draftKey]);
     useEffect(() => {
-        const retry = () => retryDraftRemoval(draftBackup.current);
+        const retry = () => retryDraftStorage(draftBackup);
         window.addEventListener?.('pagehide', retry);
         return () => { window.removeEventListener?.('pagehide', retry); retry(); };
     }, []);
@@ -459,7 +472,7 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
             loadedBootstrap.current = observed;
             ballot.current = updateBallot(ballot.current, { type: 'detail', ranking: saved, ballotVersion: next.ballotVersion, restore: unreadable ? null : restore });
             const { draft } = ballot.current;
-            if (unreadable) backup.current = { key: submissionKey, draft: null, error: 'read' };
+            if (unreadable) backup.current = { key: submissionKey, method, count, draft: null, error: 'read' };
             else storeBallotDraft(draftKey, method, count, draft, backup);
             setPhoto(current => current && (candidates.find(row => row.id === current.id) ?? null));
             const same = sameRanking(currentRanking.current, saved);

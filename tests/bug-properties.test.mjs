@@ -317,21 +317,23 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
       .slice(0, method === 'winner' ? 1 : method === 'custom' ? 2 : 3);
     const env = environment(method, order('a')), { state } = env;
     const original = fetch;
-    let server = { choice: 'a', version: 0 }, sessions = 0, changes = 0;
+    const snapshot = (choice, version) => ({ choice, version, token: state.ballotVersion });
+    let server = snapshot('a', 0), sessions = 0, changes = 0;
     const invalidate = () => { state.participant.detailVersion = 'detail-' + ++changes; };
     invalidate();
 
-    // The voter knows only delivered reads and acknowledgements. The oracle can order their commits.
-    let confirmed = server, seen = 0, polled, awaiting = false, intent, restoring = true;
-    const uncertain = new Set();
+    // Only supersession uses commit order. Conflicts depend on delivered opaque tokens.
+    let confirmed = server, seen = 0, awaiting = false, conflict = false, intent, restoring = true;
+    const uncertain = new Set(), delivered = new Set();
     const remember = (choice, sending = false) => {
-      const pending = uncertain.size || (polled === undefined ? awaiting : polled !== confirmed.version);
+      const pending = uncertain.size || awaiting || conflict;
       intent = !sending && !pending && choice === confirmed.choice ? null
         : { choice, active: !sending && !pending, seen, possible: new Set(uncertain), key: state.participant.draftSessionKey };
     };
     const confirm = ballot => {
       seen = Math.max(seen, ballot.version);
-      confirmed = ballot; polled = undefined; awaiting = false; uncertain.clear();
+      delivered.add(ballot.token);
+      confirmed = ballot; awaiting = conflict = false; uncertain.clear();
       if (intent) {
         const superseded = ballot.version > intent.seen && !intent.possible.has(ballot.choice);
         if (intent.choice === ballot.choice || (superseded && (restoring || !intent.active))) intent = null;
@@ -348,18 +350,20 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
     };
     globalThis.fetch = async (path, init) => {
       if (init.method === 'PUT') {
-        request = { path, init, ...Promise.withResolvers() };
+        request = { path, init, known: new Set(delivered), polls: [], ...Promise.withResolvers() };
         return request.promise;
       }
       if (path.endsWith('/activities/byob')) {
         detail = { path, init, since: lastDetailVersion, ...Promise.withResolvers() };
         return detail.promise;
       }
-      const snapshot = server, status = state.activity.status, version = state.participant.detailVersion, gate = hold;
+      const ballot = server, status = state.activity.status, version = state.participant.detailVersion, gate = hold;
       const reply = await original(path, init);
       if (gate) await gate.promise;
       if (reply.ok) {
-        seen = Math.max(seen, snapshot.version); polled = snapshot.version; lastDetailVersion = version;
+        seen = Math.max(seen, ballot.version); lastDetailVersion = version;
+        delivered.add(ballot.token); request?.polls.push(ballot.token);
+        awaiting = false; conflict = ballot.token !== confirmed.token;
         if (status === 'closed') { restoring = true; discardDetail(); }
       }
       return reply;
@@ -391,14 +395,20 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
         uncertain.add(intent.choice); intent.possible.add(intent.choice);
         request.reject(new Error('lost reply'));
       } else if (kind === 'ack') {
+        writes.length = 0; // A3 excludes older writes only once a newer PUT is acknowledged.
         confirmed = request.committed; seen = Math.max(seen, confirmed.version);
-        polled = undefined; awaiting = true; intent = null;
+        delivered.add(confirmed.token);
+        conflict = false;
+        for (const token of request.polls) {
+          if (token === confirmed.token) conflict = false;
+          else if (!request.known.has(token)) conflict = true;
+        }
+        awaiting = true; intent = null;
         request.resolve(request.reply);
       } else {
         assert.equal(writes.pop(), request);
         intent.active = !uncertain.size;
-        const unchanged = seen === confirmed.version && (polled === undefined || polled === confirmed.version);
-        if (intent.active && intent.choice === confirmed.choice && unchanged) intent = null;
+        if (intent.active && intent.choice === confirmed.choice && !conflict) intent = null;
         request.resolve(Response.json({ error: '마감', code: 'activity_closed' }, { status: 409 }));
       }
       await saving; request = null;
@@ -425,15 +435,14 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
           const write = action === 'commit oldest' ? writes.shift() : writes.pop();
           write.reply = await original(write.path, write.init);
           assert.equal(write.reply.status, 200);
-          write.committed = server = { choice: write.choice, version: server.version + 1 };
-          if (action === 'commit') writes.length = 0; // A3: an older PUT cannot follow a newer commit from this tab.
+          write.committed = server = snapshot(write.choice, server.version + 1);
           if (detail?.snapshot) detail.commitSinceRead = true;
           invalidate();
         } else if ((action === 'ack' && request?.committed && !poll) || (action === 'reject' && request && !request.committed) || (action === 'lose' && request)) {
           await deliver(action);
         } else if (action.startsWith('other') && state.activity.status === 'open') {
-          server = { choice: action.at(-1), version: server.version + 1 };
-          state.saved = order(server.choice); invalidate();
+          const choice = action.at(-1);
+          state.saved = order(choice); server = snapshot(choice, server.version + 1); invalidate();
         } else if (action === 'close' || action === 'reopen') {
           state.activity.status = action === 'close' ? 'closed' : 'open';
         } else if (action === 'reload' || action === 'login') {
@@ -443,7 +452,7 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
           if (action === 'reload') { app.close(); app = await open(); }
           else {
             state.participant.draftSessionKey = (++sessions).toString(16).padStart(64, '0');
-            intent = null; writes.length = 0; uncertain.clear();
+            intent = null; writes.length = 0; uncertain.clear(); delivered.clear();
             await env.poll();
             // Check before a matching detail can mask a leaked draft or PUT from the old session.
             const session = named(app.render().appTree, 'RankedVote').props.ballot.current;
@@ -481,6 +490,26 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
     }
   }
 
+  for (const method of Object.keys(methods)) await t.test(method + ': a matching poll resolves an earlier conflict before the ACK', async () => {
+    const result = await runSchedule(method, ['send', 'other b', 'poll', 'commit', 'poll', 'poll failure', 'ack',
+      'send', 'reject', 'other c', 'detail']);
+    assert.equal(result.saved[0], 'c');
+    assert.deepEqual(result.selected, result.saved);
+  });
+
+  await t.test('the same delivered evidence preserves the retry in either hidden commit order', async () => {
+    for (const order of [['other b', 'poll', 'commit'], ['commit', 'other b', 'poll']]) {
+      const result = await runSchedule('winner', ['send', ...order, 'poll failure', 'ack', 'send', 'reject', 'other c', 'detail']);
+      assert.deepEqual(result, { saved: ['c'], selected: ['a'] });
+    }
+  });
+
+  await t.test('two lost responses allow the first PUT to commit last without replacing the newest edit', async () => {
+    const result = await runSchedule('winner', ['edit b', 'send', 'lose', 'edit c', 'send', 'commit', 'lose',
+      'edit a', 'commit oldest', 'reload']);
+    assert.deepEqual(result, { saved: ['b'], selected: ['a'] });
+  });
+
   for (const [name, schedule] of [
     ['after a rejected retry', ['send', 'reject', 'commit']],
     ['before a retry is rejected', ['send', 'commit oldest', 'reject']],
@@ -490,10 +519,13 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
     const result = await runSchedule('winner', ['edit b', 'send', 'lose', 'edit c', ...schedule]);
     assert.deepEqual(result, { saved: ['b'], selected: ['c'] });
   });
-  await fc.assert(fc.asyncProperty(fc.constantFrom(...Object.keys(methods)), prefix,
+  const property = fc.asyncProperty(fc.constantFrom(...Object.keys(methods)), prefix,
     fc.array(step, { minLength: 24, maxLength: 64 }), async (method, start, steps) => {
       await runSchedule(method, [...start, ...steps]);
-    }), runs(400));
+    });
+  const options = runs(400);
+  const seeds = process.env.FC_SEED ? [options.seed] : [options.seed, 220499, 54614, 69464];
+  for (const seed of seeds) await t.test('FC_SEED=' + seed, () => fc.assert(property, { ...options, seed }));
 });
 
 test('any candidate change invalidates both reset confirmations, even when the list returns to its old contents', async () => {
