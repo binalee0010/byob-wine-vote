@@ -27,7 +27,7 @@ async function approved(owner,member,email) {
 }
 const base=slug=>`/v/${slug}/api`;
 async function state(api,slug){const response=await api(`${base(slug)}/admin/state`);assert.equal(response.status,200,JSON.stringify(response.body));return response.body;}
-const expectation=state=>({expectedRevision:state.activities[0].revision,expectedRosterRevision:state.rosterRevision,expectedCandidateCount:state.candidates.length,expectedSubmittedCount:state.submittedCount});
+const expectation=state=>({expectedRevision:state.activities[0].revision,expectedRosterRevision:state.rosterRevision,expectedCandidateCount:state.candidates.length,expectedCandidateVersion:state.candidateVersion,expectedSubmittedCount:state.submittedCount});
 
 test('two permanent polls isolate participants, ballots, photos, settings, live results, reset and member authorization',async()=>{
   const local=await createApp({bindings});
@@ -328,7 +328,7 @@ test('a new poll starts with its name as the vote question; retries, edits and o
     assert.equal((await member(`${base(long.slug)}/admin/settings`,'PATCH',{activities:[{id:'byob',revision:0,title:await question(long.slug),resultVisibility:'public',expectedStatus:'waiting',expectedResultVisibility:'private'}]})).status,200);
     // A member poll keeps its result audience through a wine registration reset.
     assert.equal((await member(`${base(long.slug)}/admin/candidates`,'POST',{name:'Draft wine',requestId:'draft-wine-request',revision:0})).status,200);
-    assert.equal((await member(`${base(long.slug)}/admin/candidates/reset`,'POST',{confirm:'reset-wines',revision:0,expectedCandidateCount:1})).body.revision,1);
+    assert.equal((await member(`${base(long.slug)}/admin/candidates/reset`,'POST',{confirm:'reset-wines',revision:0,expectedCandidateCount:1,expectedCandidateVersion:(await state(member,long.slug)).candidateVersion})).body.revision,1);
     const kept=(await state(member,long.slug)).activities[0];assert.equal(kept.resultVisibility,'public');assert.equal(kept.revision,1);
     // In-place renaming runs against the poll's own namespaced tables.
     const first=client(local.mf),second=client(local.mf);

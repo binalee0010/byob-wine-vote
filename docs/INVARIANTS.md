@@ -10,11 +10,55 @@ Worker checked it after every step; neither is a proof for unbounded inputs unle
 | B2 | Total points = ballots × weight of one ballot (1, sum of points, n(n+1)/2) | follows from B1 and `rankedCandidateSql` | Explored | `tests/invariants.test.mjs` checks the admin tally every step |
 | B3 | Rank = 1 + number of candidates with strictly more points (ties share a rank, ranks in 1..n) | `rankRows` | Proved for up to 8 candidates with any scores and any tie order; general proof below | `formal/ranking.py`; walks check real responses |
 | B4 | published ⇒ closed; never started ⇒ waiting with no ballots; locked ⇒ not open; published ⇒ locked; published ⇒ audience is not private; publish-on-close ⇔ audience is not private | guarded `changeState`, `updateSettings`, `activity_results_lock_sync`, `activity_publish_on_close_sync` (as replaced in 0009) | Proved (model), explored (code) | `ByobRound.tla` invariants; walks |
-| B5 | Revision and roster revision never decrease | updates only add 1 | Explored | walks |
+| B5 | Round revision, roster revision and candidate version never decrease. Every candidate insert, update or delete advances the version, even if the count or final contents are unchanged | `candidates_version_insert/update/delete` on each poll's BYOB activity (0014 fresh, 0025 legacy) | Explored | walks, `tests/bug-properties.test.mjs` |
 | B6 | Candidate numbers are always exactly 1..n. While a round is started, the candidate set, their ids and numbers, the method and the points do not change; names and descriptions can be corrected only once the round is closed; photos can be replaced at any time | `candidates_*_lock` (as replaced in 0011), `byob_method_lock`, `byob_rank_points_lock`, `byob_candidate_order_lock`, SQL guards | Proved (model, set and method), explored (code, ids, numbers, names). Photo replacement: existing tests only | `ByobRound.tla` `FrozenAfterStart`; walks rename and reorder candidates |
 | B7 | Participant sessions point at present participants; admin sessions carry the current credential version | `participant_delete_children`, `admin_session_version`, `createSession` and `session()` guards | Explored (sessions); existing tests (credentials) | walks; `tests/auth.test.mjs` |
 | B8 | Once results are locked, the ballots behind them (as a multiset) never change within the round, so the points and ranks shown never change; results are readable only when closed, published and not private; "participants only" results are readable exactly by someone who entered this round under their current name (never anonymously); readable results equal the admin tally | lock triggers, `answer_*_open` triggers, `resultAccess` | Ballots frozen: proved (model) and explored. Readability and audience: explored only (`resultAccess` is not in the model). A ballot may move to another participant row when a guest continues under an earlier name; the model allows that anywhere | `ByobRound.tla` `LockedResultsFrozen`; walks read results as participants and anonymously |
 | B9 | The production (legacy) schema enforces the same rules as a fresh database | migrations | Triggers, indexes and column types checked, with 10 documented legacy-only trigger differences. Table CHECK/UNIQUE/FK clauses were compared by hand (legacy `activities.id` also allows the retired `price` and `blind` rows) | `tests/schema-equivalence.test.mjs` and walks alternate fresh and legacy schemas. `tests/workspaces.test.mjs` compares the tables, indexes and triggers of new and upgraded member polls to a fresh installation. `tests/legacy.test.mjs` covers pre-ranking single choices, which count as submitted but do not contribute points or votes to the ranking tally. |
+
+## Reset confirmations
+
+The admin state reads `candidateVersion` and the wines in one batch. Both wine registration reset and full vote
+reset keep the version and count shown when the dialog opened. The Worker requires `expectedCandidateVersion`
+and checks it alongside the count and round in the guarded write. A stale list returns 409 without changing
+entries, sessions, ballots, wines or photos. Retrying after an audience change uses the original candidate version.
+Record-only resets keep the wines and need no list confirmation. If the candidate version migration is missing,
+admin state and the two destructive resets return 503. Participant voting still works, but wine edits may
+require a reload until the migration is applied.
+
+## Participant polling and drafts
+
+While voting is open, bootstrap, detail and successful submissions derive `ballotVersion` from the session hash,
+saved answer and update time. Each accepted submission advances the row's timestamp by at least one millisecond,
+even for identical rankings. Bootstrap includes the candidate version in `detailVersion` and never reads the
+candidate list. A wine edit followed by an undo still invalidates detail while leaving `ballotVersion` unchanged.
+
+Detail joins the active session, participant and optional answer, then rechecks the session, round and availability.
+Before using a ballot or draft, the client checks the participant ID and `draftSessionKey` against bootstrap.
+A mismatch or lost session triggers a new bootstrap. Only the form that reported the mismatch clears the notice
+when its retry matches. A session-bound draft requires both matching fields to restore, update, clear or submit
+it. With unbound detail from an older Worker, manual selections stay in memory. A substituted full ranking
+requires an explicit edit or confirmation before submission. Verified detail can restore the bound draft.
+
+`updateBallot` in `src/forms.ts` numbers each applied bootstrap and detail read. It tracks the confirmed
+ranking and version, and each PUT's ranking, acknowledgement, returned version and versions seen while
+outstanding. An edit freezes that evidence. Retry timing never determines whether a PUT is unresolved.
+On reload or pending refresh, either the confirmed or observed version can match, even if a stale poll
+arrived last. An unresolved PUT matching the saved ranking also preserves the edit. An unexplained newer
+ballot supersedes a pending or restored edit. Live ordinary edits survive polling. A definite rejection
+of an unchanged ballot leaves no edit unless evidence conflicts. A poll repeating a version known before
+dispatch cannot conflict with that PUT's acknowledgement. The last poll matching the acknowledged version
+resolves any earlier conflicts. Later observations can still conflict.
+Verified detail retires the attempts and clears an identical draft or rebases the surviving edit.
+Repeated uncertain sends of one ranking share evidence. Each PUT retains up to 32 distinct recent poll
+versions. Within the same session and round, a remounted form prefers the last verified in-memory choice
+or removal. A blocked read leaves storage untouched. Polls and page exit retry saving the latest draft
+after a write failure. Only obsolete or explicitly cleared choices are removed. A failed removal warns
+the voter and retries on the same events. Restoration never submits a ballot.
+See `tests/ballot-state.test.mjs`, `tests/participant-draft.test.mjs` and `tests/bug-properties.test.mjs`.
+
+**Known limitations** — Applying a pre-commit detail snapshot can retire an uncertain PUT too early.
+The late commit can then replace a newer local edit. Resolving this requires server-side write ordering or submission IDs.
 
 ## Not invariants (by design)
 

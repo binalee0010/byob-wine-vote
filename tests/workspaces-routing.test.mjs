@@ -8,7 +8,7 @@ import { hashPassword } from '../scripts/password.mjs';
 const bindings = { SUPERADMIN_EMAIL: 'superadmin@example.test' };
 const digest = value => createHash('sha256').update(value).digest('hex');
 const memberPassword = 'Synthetic-member-password!';
-const expected = state => ({ expectedRevision: state.activities[0].revision, expectedRosterRevision: state.rosterRevision, expectedCandidateCount: state.candidates.length, expectedSubmittedCount: state.submittedCount });
+const expected = state => ({ expectedRevision: state.activities[0].revision, expectedRosterRevision: state.rosterRevision, expectedCandidateCount: state.candidates.length, expectedCandidateVersion: state.candidateVersion, expectedSubmittedCount: state.submittedCount });
 function memberClient(mf) {
   const request = client(mf); let csrf = '';
   return async (path, method = 'GET', data, options = {}) => {
@@ -34,6 +34,50 @@ async function approve(owner, member, account) {
   assert.equal(response.status, 200, JSON.stringify(response.body));
   assert.equal((await member('/api/members/session')).status, 200);
 }
+
+test('a member workspace rejects stale wine and full resets and a stale same-name voting session', async () => {
+  const { mf } = await createApp({ bindings });
+  try {
+    const owner = memberClient(mf), member = memberClient(mf), person = client(mf);
+    await loginOwner(owner);
+    const account = await signup(member, 'member@example.test');
+    await approve(owner, member, account);
+    const base = `/v/${account.workspaceSlug}/api`;
+    const host = (path, method, data) => member(base + '/admin' + path, method, data);
+    const add = name => host('/candidates', 'POST', { name, requestId: crypto.randomUUID(), revision: 0 });
+    const first = (await add('A')).body.candidate;
+    const seen = await state(member);
+    assert.equal((await host('/candidates/' + first.id, 'DELETE', { revision: 0 })).status, 200);
+    const replacement = (await add('B')).body.candidate;
+    const current = await state(member);
+    assert.ok(current.candidateVersion > seen.candidateVersion);
+    assert.deepEqual(current.candidates, [replacement]);
+    for (const response of [
+      await host('/candidates/reset', 'POST', { confirm: 'reset-wines', revision: 0, expectedCandidateCount: 1, expectedCandidateVersion: seen.candidateVersion }),
+      await host('/reset-all', 'POST', { confirm: 'reset-all', ...expected(seen) })
+    ]) {
+      assert.equal(response.status, 409); assert.equal(response.body.code, 'candidate_list_changed');
+    }
+    assert.deepEqual(await state(member), current);
+    assert.equal((await host('/activities/byob/state', 'POST', { action: 'open', revision: 0 })).status, 200);
+    const enter = async () => {
+      assert.equal((await person(base + '/session', 'POST', { name: 'Guest' })).status, 200);
+      return (await person(base + '/bootstrap')).body.participant;
+    };
+    const old = await enter(), next = await enter();
+    assert.equal(next.id, old.id); assert.notEqual(next.draftSessionKey, old.draftSessionKey);
+    const detail = (await person(base + '/activities/byob')).body;
+    assert.equal(detail.participantId, next.id); assert.equal(detail.draftSessionKey, next.draftSessionKey);
+    const save = expectedDraftSessionKey => person(base + '/activities/byob/answer', 'PUT', {
+      revision: 0, ranking: [replacement.id], expectedParticipantId: next.id, expectedDraftSessionKey
+    });
+    const stale = await save(old.draftSessionKey);
+    assert.equal(stale.status, 409); assert.equal(stale.body.code, 'participant_changed');
+    assert.equal((await state(member)).submittedCount, 0);
+    assert.equal((await save(detail.draftSessionKey)).status, 200);
+    assert.equal((await state(member)).submittedCount, 1);
+  } finally { await mf.dispose(); }
+});
 
 test('approved members isolate ballots, photos, admin routes, live results, reset and cookies in one D1 database', async () => {
   const local = await createApp({ bindings, publicOrigin: 'https://canonical.example.test' });

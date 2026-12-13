@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { createApp, client, TEST_PASSWORD, photo } from './harness.mjs';
 
 const state = async admin => (await admin('/api/admin/state')).body;
-const expected = current => ({ expectedRevision: current.activities[0].revision, expectedRosterRevision: current.rosterRevision, expectedSubmittedCount: current.submittedCount, expectedCandidateCount: current.candidates.length });
+const expected = current => ({ expectedRevision: current.activities[0].revision, expectedRosterRevision: current.rosterRevision, expectedSubmittedCount: current.submittedCount, expectedCandidateCount: current.candidates.length, expectedCandidateVersion: current.candidateVersion });
 const login = admin => admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
 
 test('live results and full reset retain configuration and session behavior across restart without a separate archive', async () => {

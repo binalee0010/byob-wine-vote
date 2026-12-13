@@ -31,7 +31,8 @@ function environment() {
   return { polls, restore() { Object.assign(globalThis, previous); } };
 }
 const activity = (resultVisibility, status = 'closed') => ({ id: 'byob', title: '질문', revision: 2, status, started: true, published: resultVisibility !== 'private' && status === 'closed', resultVisibility, resultsLocked: true });
-const participant = { id: 'joined', name: '먼저 참여한 이름' };
+const participant = { id: 'joined', name: '먼저 참여한 이름', draftSessionKey: 'a'.repeat(64) };
+const detailSession = { participantId: participant.id, draftSessionKey: participant.draftSessionKey };
 
 test('only an identical event title replaces the question in participant status headings', () => {
   assert.equal(questionHeading('모임', '모임', '안내'), '안내');
@@ -58,7 +59,7 @@ test('each ballot keeps distinct host questions and gives matching-title partici
   try {
     for (const [method, instruction] of [['full', '좋아하는 와인부터 순서대로'], ['winner', '좋아하는 와인 한 병을 선택하세요'], ['custom', '좋아하는 와인 2개를 순서대로']]) for (const title of ['모임', '오늘의 발견은?']) {
       const current = { ...activity('private', 'open'), title, votingMethod: method, rankPoints: [3, 1] };
-      globalThis.fetch = async () => Response.json({ activity: current, candidates, selectionCount: method === 'winner' ? 1 : 2, mine: null });
+      globalThis.fetch = async () => Response.json({ ...detailSession, activity: current, candidates, selectionCount: method === 'winner' ? 1 : 2, mine: null });
       const entry = mount(() => RankedVote({ activity: current, eventTitle: '모임', participant, refresh: async () => {}, onRevisionChanged() {} }));
       const screen = entry.render(); const answer = mount(() => screen.type(screen.props));
       try {
@@ -102,7 +103,7 @@ test('a single-wine full ballot explains submission instead of unavailable rank 
   try {
     for (const title of ['모임', '별도 질문']) {
       const current = { ...activity('private', 'open'), title, votingMethod: 'full' };
-      globalThis.fetch = async () => Response.json({ activity: current, candidates, selectionCount: 1, mine: null });
+      globalThis.fetch = async () => Response.json({ ...detailSession, activity: current, candidates, selectionCount: 1, mine: null });
       const entry = mount(() => RankedVote({ activity: current, eventTitle: '모임', participant, refresh: async () => {}, onRevisionChanged() {} }));
       const shown = entry.render(); const answer = mount(() => shown.type(shown.props)); let ballot;
       try {
@@ -445,7 +446,7 @@ test('participant ballots keep server candidate order, original numbers and expl
       const selectionCount = method === 'full' ? 3 : method === 'winner' ? 1 : 2;
       const requests = [];
       globalThis.fetch = async (path, init) => {
-        if (init.method === 'GET') return Response.json({ activity: currentActivity, candidates, selectionCount, mine: submitted ? { ranking: saved } : null });
+        if (init.method === 'GET') return Response.json({ ...detailSession, activity: currentActivity, candidates, selectionCount, mine: submitted ? { ranking: saved } : null });
         requests.push(JSON.parse(init.body)); return Response.json({ ok: true });
       };
       const entry = mount(() => RankedVote({ activity: currentActivity, participant, refresh: async () => ({ activities: [currentActivity], participant }), onRevisionChanged() { assert.fail('unchanged vote'); } }));
@@ -466,7 +467,7 @@ test('participant ballots keep server candidate order, original numbers and expl
           assert.deepEqual(nodes(ballotTree).filter(node => node.props?.className?.startsWith(rowClass)).map(node => node.key), ['c', 'a', 'b']);
         }
         await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
-        assert.deepEqual(requests, [{ ranking: !submitted && method === 'full' ? ['c', 'a', 'b'] : saved, revision: 2, expectedParticipantId: participant.id }]);
+        assert.deepEqual(requests, [{ ranking: !submitted && method === 'full' ? ['c', 'a', 'b'] : saved, revision: 2, expectedParticipantId: participant.id, expectedDraftSessionKey: participant.draftSessionKey }]);
       } finally { answer.close(); entry.close(); }
     }
   } finally { env.restore(); }
@@ -501,7 +502,7 @@ test('custom rank selects replace an unselected wine, swap selected wines and sa
   const candidates = ['a', 'b', 'c'].map((id, i) => ({ id, number: i + 1, name: id, photoUrl: null }));
   candidates[2].name = '와인 5';
   globalThis.fetch = async (path, init) => {
-    if (init.method === 'GET') return Response.json({ activity: currentActivity, candidates, selectionCount: 2, mine: null });
+    if (init.method === 'GET') return Response.json({ ...detailSession, activity: currentActivity, candidates, selectionCount: 2, mine: null });
     requests.push([path, init.method, JSON.parse(init.body)]);
     return fail ? Response.json({ error: '저장 실패' }, { status: 503 }) : Response.json({ ok: true });
   };
@@ -535,7 +536,7 @@ test('custom rank selects replace an unselected wine, swap selected wines and sa
     tree = render(); const submit = () => nodes(render()).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
     await submit(); tree = render(); assert.ok(JSON.stringify(tree).includes('저장 실패')); assert.deepEqual(readback(), ['', 0, 1]);
     fail = false; await submit(); tree = render();
-    assert.deepEqual(requests, Array(2).fill(['/v/poll/api/activities/byob/answer', 'PUT', { ranking: ['b', 'c'], revision: 2, expectedParticipantId: participant.id }]));
+    assert.deepEqual(requests, Array(2).fill(['/v/poll/api/activities/byob/answer', 'PUT', { ranking: ['b', 'c'], revision: 2, expectedParticipantId: participant.id, expectedDraftSessionKey: participant.draftSessionKey }]));
     assert.equal(refreshed, 1); assert.ok(JSON.stringify(tree).includes('투표를 저장했습니다.')); assert.deepEqual(readback(), ['', 0, 1]);
     const resubmit = nodes(tree).find(node => node.type === 'button' && node.props.children === '수정 내용 제출');
     assert.equal(resubmit.props.className, 'secondary'); assert.equal(resubmit.props.disabled, false);

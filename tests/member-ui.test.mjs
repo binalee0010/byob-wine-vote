@@ -1047,6 +1047,33 @@ test('candidate registration edits names only and keeps existing descriptions ou
   } finally { globalThis.FormData = NativeFormData; restore(); }
 });
 
+test('both reset dialogs keep the candidate version seen when opened across a poll', async () => {
+  const restore = environment();
+  window.requestAnimationFrame = () => {};
+  try {
+    for (const [Panel, label] of [[uploadApi.Progress, '투표 전체 초기화'], [uploadApi.Candidates, '와인 등록 초기화']]) {
+      let state = {
+        event: { title: '모임' }, activities: [{ id: 'byob', revision: 2, status: 'waiting', resultVisibility: 'private' }],
+        participants: [], submittedCount: 0, rosterRevision: 1, candidates: [{ id: 'a', name: 'A', number: 1 }], candidateVersion: 7
+      };
+      let sent;
+      const panel = mount(() => Panel({ state, busy: false, action: async (_path, _method, body) => { sent = body; return true; } }));
+      const control = () => nodes(panel.render()).find(node => node.props?.label === label).props;
+      let props = control();
+      const dialog = mount(() => uploadApi.DestructiveAction(props));
+      try {
+        button(dialog.render(), label).props.onClick();
+        const phrase = nodes(dialog.render()).find(node => node.type === 'input');
+        phrase?.props.onChange({ target: { value: label } });
+        state = { ...state, candidates: [{ id: 'b', name: 'B', number: 1 }], candidateVersion: 9 };
+        props = control();
+        await nodes(dialog.render()).find(node => node.type === 'form').props.onSubmit({ preventDefault });
+        assert.equal(sent.expectedCandidateCount, 1); assert.equal(sent.expectedCandidateVersion, 7);
+      } finally { dialog.close(); panel.close(); }
+    }
+  } finally { restore(); }
+});
+
 test('submission status is read-only and aggregate controls use server counts without individual answers', async () => {
   const restore = environment();
   const state = {

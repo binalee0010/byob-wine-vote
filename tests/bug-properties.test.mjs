@@ -281,6 +281,300 @@ test('hashed scripts and styles stay immutable on 200 and 304; other files keep 
   }), runs(200));
 });
 
+test('only an unresolved send can explain a conflicting ballot version, even when rankings match', async () => {
+  const bundle = await build({ entryPoints: ['src/forms.ts'], bundle: true, write: false, format: 'esm', platform: 'browser' });
+  const { draftMatchesBallot } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+  const ranking = fc.shuffledSubarray(['a', 'b', 'c'], { minLength: 3 });
+  fc.assert(fc.property(fc.option(ranking), fc.array(ranking, { maxLength: 6 }), ranking, (submittedRanking, unresolvedRankings, saved) => {
+    const baseline = { submittedRanking, unresolvedRankings, submittedBallotVersion: 'confirmed' };
+    const draft = { ...baseline, observedBallotVersion: 'observed' };
+    assert.equal(draftMatchesBallot(draft, saved, 'observed'), true);
+    assert.equal(draftMatchesBallot(draft, saved, 'confirmed'), true);
+    const unresolved = unresolvedRankings.some(row => JSON.stringify(row) === JSON.stringify(saved));
+    assert.equal(draftMatchesBallot(draft, saved, 'newer'), unresolved);
+    assert.equal(draftMatchesBallot(baseline, saved, 'newer'), unresolved);
+    assert.equal(draftMatchesBallot(draft, saved, undefined), unresolved || JSON.stringify(submittedRanking) === JSON.stringify(saved));
+  }), runs(200));
+});
+
+test('ballot interleavings preserve the latest edit, truthful submission status and session isolation', async t => {
+  const { environment, open, named, ranking, settle, submit } = await import('./participant-harness.mjs');
+  let now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const step = fc.constantFrom('edit a', 'edit b', 'edit c', 'edit b', 'send', 'send', 'commit', 'commit oldest',
+    'ack', 'lose', 'reject', 'poll', 'poll failure', 'read poll', 'deliver poll', 'start detail', 'read detail',
+    'detail', 'detail', 'detail failure', 'other a', 'other b', 'other c', 'reload', 'close', 'reopen', 'login');
+  const prefix = fc.constantFrom([], ['edit b', 'other c', 'detail'], ['edit b', 'send', 'lose', 'edit c', 'login'],
+    ['start detail', 'read poll', 'other b', 'detail', 'deliver poll', 'edit c', 'detail'],
+    ['edit b', 'send', 'lose', 'edit c', 'commit', 'reload'],
+    ['edit b', 'send', 'commit', 'other a', 'poll', 'poll failure', 'ack', 'edit c'],
+    ['edit b', 'send', 'commit', 'other a', 'poll', 'poll failure', 'ack', 'edit b', 'send', 'reject', 'reload'],
+    ['edit b', 'poll failure', 'send', 'commit', 'ack', 'edit a', 'send', 'close', 'reject', 'reopen'],
+    ['other c', 'detail failure', 'edit b'], ['edit b', 'read detail', 'other c', 'detail']);
+  const methods = { winner: 'SingleWineBallot', custom: 'CustomRankBallot', full: 'RankedBallot' };
+  async function runSchedule(method, steps) {
+    const order = id => ({ a: ['a', 'b', 'c'], b: ['b', 'c', 'a'], c: ['c', 'a', 'b'] })[id]
+      .slice(0, method === 'winner' ? 1 : method === 'custom' ? 2 : 3);
+    const env = environment(method, order('a')), { state } = env;
+    const original = fetch;
+    const snapshot = (choice, version) => ({ choice, version, token: state.ballotVersion });
+    let server = snapshot('a', 0), sessions = 0, changes = 0;
+    const invalidate = () => { state.participant.detailVersion = 'detail-' + ++changes; };
+    invalidate();
+
+    // Only supersession uses commit order. Conflicts depend on delivered opaque tokens.
+    let confirmed = server, seen = 0, awaiting = false, conflict = false, intent, restoring = true;
+    const uncertain = new Set(), delivered = new Set();
+    const remember = (choice, sending = false) => {
+      const pending = uncertain.size || awaiting || conflict;
+      intent = !sending && !pending && choice === confirmed.choice ? null
+        : { choice, active: !sending && !pending, seen, possible: new Set(uncertain), key: state.participant.draftSessionKey };
+    };
+    const confirm = ballot => {
+      seen = Math.max(seen, ballot.version);
+      delivered.add(ballot.token);
+      confirmed = ballot; awaiting = conflict = false; uncertain.clear();
+      if (intent) {
+        const superseded = ballot.version > intent.seen && !intent.possible.has(ballot.choice);
+        if (intent.choice === ballot.choice || (superseded && (restoring || !intent.active))) intent = null;
+        else remember(intent.choice);
+      }
+      restoring = false;
+    };
+
+    const writes = [];
+    let app, request, saving, hold, poll, detail, lastDetailVersion;
+    const discardDetail = () => {
+      detail?.resolve(Response.json({ error: 'cancelled' }, { status: 503 }));
+      detail = null;
+    };
+    globalThis.fetch = async (path, init) => {
+      if (init.method === 'PUT') {
+        request = { path, init, known: new Set(delivered), polls: [], ...Promise.withResolvers() };
+        return request.promise;
+      }
+      if (path.endsWith('/activities/byob')) {
+        detail = { path, init, since: lastDetailVersion, ...Promise.withResolvers() };
+        return detail.promise;
+      }
+      const ballot = server, status = state.activity.status, version = state.participant.detailVersion, gate = hold;
+      const reply = await original(path, init);
+      if (gate) await gate.promise;
+      if (reply.ok) {
+        seen = Math.max(seen, ballot.version); lastDetailVersion = version;
+        delivered.add(ballot.token); request?.polls.push(ballot.token);
+        awaiting = false; conflict = ballot.token !== confirmed.token;
+        if (status === 'closed') { restoring = true; discardDetail(); }
+      }
+      return reply;
+    };
+    const render = async () => { app.render(); await settle(); app.render(); };
+    const deliverPoll = async () => {
+      if (!poll) return;
+      poll.resolve(); await poll.done; poll = null;
+    };
+    const readDetail = async action => {
+      if (!detail) return;
+      if (!detail.reply) {
+        state.detailFailure = action === 'detail failure';
+        detail.snapshot = server;
+        detail.reply = await original(detail.path, detail.init);
+      }
+      if (action === 'read detail') return;
+      if (detail.reply.ok && detail.since === lastDetailVersion) {
+        // Astra P2-2: only an applied pre-commit snapshot retires a still-uncertain PUT.
+        fc.pre(!detail.commitSinceRead);
+        writes.length = 0;
+        confirm(detail.snapshot);
+      }
+      detail.resolve(detail.reply); detail = null;
+      await settle();
+    };
+    const deliver = async kind => {
+      if (kind === 'lose') {
+        uncertain.add(intent.choice); intent.possible.add(intent.choice);
+        request.reject(new Error('lost reply'));
+      } else if (kind === 'ack') {
+        writes.length = 0; // A3 excludes older writes only once a newer PUT is acknowledged.
+        confirmed = request.committed; seen = Math.max(seen, confirmed.version);
+        delivered.add(confirmed.token);
+        conflict = false;
+        for (const token of request.polls) {
+          if (token === confirmed.token) conflict = false;
+          else if (!request.known.has(token)) conflict = true;
+        }
+        awaiting = true; intent = null;
+        request.resolve(request.reply);
+      } else {
+        assert.equal(writes.pop(), request);
+        intent.active = !uncertain.size;
+        if (intent.active && intent.choice === confirmed.choice && !conflict) intent = null;
+        request.resolve(Response.json({ error: '마감', code: 'activity_closed' }, { status: 409 }));
+      }
+      await saving; request = null;
+    };
+    try {
+      app = await open(); await readDetail('detail');
+      for (const action of [...steps, 'reopen', 'reload', 'detail']) {
+        now += 31000;
+        if (action.startsWith('edit') && !restoring && !request) {
+          const choice = action.at(-1), props = named(app.render().tree, methods[method]).props;
+          remember(choice);
+          if (method === 'winner') props.onSelect(choice);
+          else order(choice).forEach((id, place) => method === 'custom' ? props.onSelect(id, place) : props.onMove(id, place));
+        } else if (action === 'send' && !restoring && !request) {
+          const choice = intent?.choice ?? confirmed.choice;
+          remember(choice, true);
+          saving = submit(app); discardDetail(); await settle();
+          const body = JSON.parse(request.init.body);
+          assert.deepEqual(body.ranking, order(choice));
+          assert.equal(body.expectedDraftSessionKey, intent.key);
+          request.choice = choice;
+          writes.push(request);
+        } else if ((action === 'commit' || action === 'commit oldest') && writes.length && state.activity.status === 'open') {
+          const write = action === 'commit oldest' ? writes.shift() : writes.pop();
+          write.reply = await original(write.path, write.init);
+          assert.equal(write.reply.status, 200);
+          write.committed = server = snapshot(write.choice, server.version + 1);
+          if (detail?.snapshot) detail.commitSinceRead = true;
+          invalidate();
+        } else if ((action === 'ack' && request?.committed && !poll) || (action === 'reject' && request && !request.committed) || (action === 'lose' && request)) {
+          await deliver(action);
+        } else if (action.startsWith('other') && state.activity.status === 'open') {
+          const choice = action.at(-1);
+          state.saved = order(choice); server = snapshot(choice, server.version + 1); invalidate();
+        } else if (action === 'close' || action === 'reopen') {
+          state.activity.status = action === 'close' ? 'closed' : 'open';
+        } else if (action === 'reload' || action === 'login') {
+          if (request) await deliver('lose');
+          await deliverPoll(); discardDetail();
+          state.bootstrapFailure = false; restoring = true;
+          if (action === 'reload') { app.close(); app = await open(); }
+          else {
+            state.participant.draftSessionKey = (++sessions).toString(16).padStart(64, '0');
+            intent = null; writes.length = 0; uncertain.clear(); delivered.clear();
+            await env.poll();
+            // Check before a matching detail can mask a leaked draft or PUT from the old session.
+            const session = named(app.render().appTree, 'RankedVote').props.ballot.current;
+            assert.equal(session.draft, null);
+            assert.deepEqual(session.attempts, []);
+          }
+          await readDetail('detail');
+        } else if (action === 'read poll' && !poll) {
+          state.bootstrapFailure = false; hold = Promise.withResolvers();
+          poll = { ...hold, done: env.poll() }; hold = null;
+        } else if (action === 'deliver poll') await deliverPoll();
+        else if (!poll && (action === 'poll' || action === 'poll failure')) {
+          state.bootstrapFailure = action === 'poll failure';
+          await env.poll();
+        } else if (action.includes('detail')) {
+          if (!detail && !poll) {
+            state.bootstrapFailure = false; invalidate(); await env.poll(); await render();
+          }
+          if (action !== 'start detail') await readDetail(action);
+        }
+        await render();
+        if (restoring) {
+          assert.equal(named(app.render().tree, methods[method]), undefined, 'wait for detail in this session');
+          continue;
+        }
+        if (intent) assert.equal(intent.key, state.participant.draftSessionKey);
+        assert.deepEqual(ranking(app, method), order(intent?.choice ?? confirmed.choice), action);
+        if (intent) assert.doesNotMatch(JSON.stringify(app.render().tree), /제출 완료|투표를 저장했습니다/);
+      }
+      return { saved: state.saved, selected: ranking(app, method) };
+    } finally {
+      if (request) await deliver('lose');
+      await deliverPoll(); discardDetail();
+      app?.close(); env.restore();
+    }
+  }
+
+  for (const method of Object.keys(methods)) await t.test(method + ': a matching poll resolves an earlier conflict before the ACK', async () => {
+    const result = await runSchedule(method, ['send', 'other b', 'poll', 'commit', 'poll', 'poll failure', 'ack',
+      'send', 'reject', 'other c', 'detail']);
+    assert.equal(result.saved[0], 'c');
+    assert.deepEqual(result.selected, result.saved);
+  });
+
+  await t.test('the same delivered evidence preserves the retry in either hidden commit order', async () => {
+    for (const order of [['other b', 'poll', 'commit'], ['commit', 'other b', 'poll']]) {
+      const result = await runSchedule('winner', ['send', ...order, 'poll failure', 'ack', 'send', 'reject', 'other c', 'detail']);
+      assert.deepEqual(result, { saved: ['c'], selected: ['a'] });
+    }
+  });
+
+  await t.test('two lost responses allow the first PUT to commit last without replacing the newest edit', async () => {
+    const result = await runSchedule('winner', ['edit b', 'send', 'lose', 'edit c', 'send', 'commit', 'lose',
+      'edit a', 'commit oldest', 'reload']);
+    assert.deepEqual(result, { saved: ['b'], selected: ['a'] });
+  });
+
+  for (const [name, schedule] of [
+    ['after a rejected retry', ['send', 'reject', 'commit']],
+    ['before a retry is rejected', ['send', 'commit oldest', 'reject']],
+    ['after a discarded detail snapshot', ['read detail', 'other a', 'poll', 'detail', 'commit']],
+    ['before a stale detail snapshot is discarded', ['read detail', 'commit', 'poll', 'detail']],
+  ]) await t.test('a lost PUT can still commit ' + name, async () => {
+    const result = await runSchedule('winner', ['edit b', 'send', 'lose', 'edit c', ...schedule]);
+    assert.deepEqual(result, { saved: ['b'], selected: ['c'] });
+  });
+  const property = fc.asyncProperty(fc.constantFrom(...Object.keys(methods)), prefix,
+    fc.array(step, { minLength: 24, maxLength: 64 }), async (method, start, steps) => {
+      await runSchedule(method, [...start, ...steps]);
+    });
+  const options = runs(400);
+  const seeds = process.env.FC_SEED ? [options.seed] : [options.seed, 220499, 54614, 69464];
+  for (const seed of seeds) await t.test('FC_SEED=' + seed, () => fc.assert(property, { ...options, seed }));
+});
+
+test('any candidate change invalidates both reset confirmations, even when the list returns to its old contents', async () => {
+  const local = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
+  try {
+    const owner = await ownerClient(local.mf);
+    const changes = ['insert', 'delete', 'name', 'description', 'photo', 'reorder'];
+    let poll = 0;
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...changes), { minLength: 1, maxLength: 5 }), async steps => {
+      const created = await owner('/api/members/polls', 'POST', { title: 'Reset', requestId: `reset-poll-${poll++}` });
+      assert.equal(created.status, 201);
+      const base = `/v/${created.body.poll.slug}/api`;
+      const host = (path, method, data) => owner(base + '/admin' + path, method, data);
+      const state = async () => (await host('/state')).body;
+      const add = () => host('/candidates', 'POST', { name: 'Wine', requestId: crypto.randomUUID(), revision: 0 });
+      assert.equal((await client(local.mf)(base + '/session', 'POST', { name: 'Guest' })).status, 200);
+      for (let i = 0; i <= steps.length; i++) assert.equal((await add()).status, 200);
+      const seen = await state();
+      let current = seen;
+      for (const change of steps) {
+        const wine = current.candidates[0], path = '/candidates/' + wine.id;
+        let response;
+        if (change === 'insert') response = await add();
+        if (change === 'delete') response = await host(path, 'DELETE', { revision: 0 });
+        if (change === 'name') response = await host(path, 'PATCH', { revision: 0, name: wine.name + '!' });
+        if (change === 'description') response = await host('/candidates/names', 'PUT', { revision: 0, names: [{ id: wine.id, name: wine.name, description: wine.description + '!' }] });
+        if (change === 'photo') {
+          const form = photo(); form.set('revision', '0'); form.set('expectedPhotoUrl', wine.photoUrl ?? '');
+          response = await host(path + '/photo', 'PUT', form);
+        }
+        if (change === 'reorder') response = await host('/candidates/order', 'PUT', { revision: 0, ids: current.candidates.map(w => w.id).reverse() });
+        assert.equal(response.status, 200, JSON.stringify(response.body));
+        const next = await state();
+        assert.ok(next.candidateVersion > current.candidateVersion, change);
+        current = next;
+      }
+      const expected = { expectedCandidateCount: seen.candidates.length, expectedCandidateVersion: seen.candidateVersion };
+      for (const [path, fields] of [
+        ['/candidates/reset', { confirm: 'reset-wines', revision: 0 }],
+        ['/reset-all', { confirm: 'reset-all', expectedRevision: 0, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: seen.submittedCount }]
+      ]) {
+        const response = await host(path, 'POST', { ...fields, ...expected });
+        assert.equal(response.status, 409); assert.equal(response.body.code, 'candidate_list_changed');
+        assert.deepEqual(await state(), current, path);
+      }
+    }), { ...runs(12), examples: [...changes.map(change => [[change]]), [['delete', 'insert']], [['reorder', 'reorder']]] });
+  } finally { await local.mf.dispose(); }
+});
+
 // 909de48 — resetting the wine registration dropped the host's result audience back to "private".
 // For any audience choices, wines, opens and resets: a reset keeps the last saved audience, and a refused reset changes nothing.
 // (The later fixes f9b46a5 / f80429a are about a setting saved while a reset runs; that race is covered in result-audience.test.mjs.)
@@ -302,7 +596,7 @@ test('a wine registration reset keeps the chosen result audience', async () => {
       const host = (path, method, data) => owner(`${base}/admin${path}`, method, data);
       const round = async () => (await host('/state')).body.activities[0];
       const stored = async () => ({
-        activity: await local.db.prepare(`SELECT result_visibility,publish_on_close,published,status,revision FROM ${prefix}activities WHERE id='byob'`).first(),
+        activity: await local.db.prepare(`SELECT result_visibility,publish_on_close,published,status,revision,candidate_version FROM ${prefix}activities WHERE id='byob'`).first(),
         wines: (await local.db.prepare(`SELECT id FROM ${prefix}candidates ORDER BY id`).all()).results,
       });
       let saved = 'private', wines = 0;
@@ -317,7 +611,7 @@ test('a wine registration reset keeps the chosen result audience', async () => {
           await host('/activities/byob/state', 'POST', { action: 'open', revision: current.revision });
         } else {
           const before = await stored();
-          const reset = await host('/candidates/reset', 'POST', { confirm: 'reset-wines', expectedCandidateCount: before.wines.length, revision: current.revision - (action.stale ? 1 : 0) });
+          const reset = await host('/candidates/reset', 'POST', { confirm: 'reset-wines', expectedCandidateCount: before.wines.length, expectedCandidateVersion: before.activity.candidate_version, revision: current.revision - (action.stale ? 1 : 0) });
           if (reset.status === 200) {
             assert.equal((await round()).resultVisibility, saved, 'the reset kept the saved audience');
             assert.equal((await stored()).activity.publish_on_close, Number(saved !== 'private'), 'and its publishing on close');

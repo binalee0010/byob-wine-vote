@@ -44,8 +44,26 @@ test('rendered participant mismatch cannot overwrite another participant ballot'
       ranking: ids.toReversed(), revision: 0, expectedParticipantId: secondId
     })).status, 200);
     assert.equal((await person('/api/activities/byob/answer', 'PUT', { ranking: ids, revision: 0 })).status, 200);
+    const beforeLogin = (await person('/api/bootstrap')).body.participant;
+    const joinedAgain = await person('/api/session', 'POST', { name: '현재 쿠키 이름' });
+    assert.equal(joinedAgain.body.participant.id, secondId);
+    const current = (await person('/api/bootstrap')).body.participant;
+    const detail = (await person('/api/activities/byob')).body;
+    assert.equal(detail.participantId, secondId);
+    assert.equal(detail.draftSessionKey, current.draftSessionKey);
+    assert.notEqual(detail.draftSessionKey, beforeLogin.draftSessionKey);
+    assert.equal(detail.ballotVersion, current.ballotVersion);
+    const save = expectedDraftSessionKey => person('/api/activities/byob/answer', 'PUT', {
+      ranking: ids.toReversed(), revision: 0, expectedParticipantId: secondId, expectedDraftSessionKey
+    });
+    const expired = await save(beforeLogin.draftSessionKey);
+    assert.equal(expired.status, 409); assert.equal(expired.body.code, 'participant_changed');
+    for (const invalid of [null, '', 1, 'x'.repeat(64)]) assert.equal((await save(invalid)).status, 400);
     const saved = (await local.db.prepare("SELECT payload FROM answers WHERE activity_id='byob' AND participant_id=?").bind(secondId).first()).payload;
     assert.deepEqual(JSON.parse(saved), { ranking: ids });
+    assert.equal((await save(detail.draftSessionKey)).status, 200);
+    assert.notEqual((await person('/api/bootstrap')).body.participant.ballotVersion, detail.ballotVersion);
+    assert.deepEqual((await person('/api/activities/byob')).body.mine, { ranking: ids.toReversed() });
     assert.equal((await local.db.prepare("SELECT count(*) AS n FROM answers WHERE activity_id='byob'").first()).n, 2);
   } finally { await local.mf.dispose(); }
 });
