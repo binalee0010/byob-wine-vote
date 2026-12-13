@@ -281,16 +281,18 @@ test('hashed scripts and styles stay immutable on 200 and 304; other files keep 
   }), runs(200));
 });
 
-test('a pending draft survives only the observed ballot, its baseline or one of its unresolved sends', async () => {
+test('only an unresolved send can explain a conflicting ballot version, even when rankings match', async () => {
   const bundle = await build({ entryPoints: ['src/forms.ts'], bundle: true, write: false, format: 'esm', platform: 'browser' });
   const { draftMatchesBallot } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
   const ranking = fc.shuffledSubarray(['a', 'b', 'c'], { minLength: 3 });
   fc.assert(fc.property(fc.option(ranking), fc.array(ranking, { maxLength: 6 }), ranking, (submittedRanking, unresolvedRankings, saved) => {
-    const draft = { submittedRanking, unresolvedRankings, observedBallotVersion: 'observed', editedWhileChecking: true };
+    const baseline = { submittedRanking, unresolvedRankings, submittedBallotVersion: 'confirmed' };
+    const draft = { ...baseline, observedBallotVersion: 'observed' };
     assert.equal(draftMatchesBallot(draft, saved, 'observed'), true);
-    const known = [submittedRanking, ...unresolvedRankings].some(row => JSON.stringify(row) === JSON.stringify(saved));
-    assert.equal(draftMatchesBallot(draft, saved, 'newer'), known);
-    assert.equal(draftMatchesBallot(draft, saved, undefined), known);
+    const unresolved = unresolvedRankings.some(row => JSON.stringify(row) === JSON.stringify(saved));
+    assert.equal(draftMatchesBallot(draft, saved, 'newer'), unresolved);
+    assert.equal(draftMatchesBallot(baseline, saved, 'newer'), unresolved);
+    assert.equal(draftMatchesBallot(draft, saved, undefined), unresolved || JSON.stringify(submittedRanking) === JSON.stringify(saved));
   }), runs(200));
 });
 

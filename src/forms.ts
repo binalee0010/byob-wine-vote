@@ -55,12 +55,16 @@ export function sameRanking(selection: string[], saved?: string[] | null) {
   return Array.isArray(saved) && selection.length === saved.length && selection.every((id, index) => id === saved[index]);
 }
 
-export type PendingBallot = { sentRanking?: string[]; unresolvedRankings?: string[][]; observedBallotVersion?: string };
-export function draftMatchesBallot(draft: PendingBallot & { submittedRanking: string[] | null }, saved?: string[], ballotVersion?: string) {
+export type PendingBallot = {
+  submittedRanking: string[] | null; submittedBallotVersion?: string; observedBallotVersion?: string;
+  sentRanking?: string[]; unresolvedRankings?: string[][];
+};
+export function draftMatchesBallot(draft: PendingBallot, saved?: string[], ballotVersion?: string) {
   if (!saved) return draft.submittedRanking === null;
-  if (ballotVersion && draft.observedBallotVersion === ballotVersion) return true;
   const unresolved = draft.unresolvedRankings ?? [draft.sentRanking];
-  return sameRanking(saved, draft.submittedRanking) || (Array.isArray(unresolved) && unresolved.some(sent => sameRanking(saved, sent)));
+  if (Array.isArray(unresolved) && unresolved.some(sent => sameRanking(saved, sent))) return true;
+  const version = draft.observedBallotVersion ?? draft.submittedBallotVersion;
+  return version && ballotVersion ? version === ballotVersion : sameRanking(saved, draft.submittedRanking);
 }
 
 export function selectCustomRank(ranking: string[], candidateId: string, place: number | null, count: number) {

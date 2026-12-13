@@ -250,6 +250,10 @@ async function activity(env: Env, id: ActivityId) { return await env.DB.prepare(
 function activityRows(env: Env) {
   return env.DB.prepare("SELECT * FROM activities WHERE id='byob'");
 }
+function requireCandidateVersion(round: Activity) {
+  if (!Number.isSafeInteger(round.candidate_version))
+    fail(503, '와인 목록 버전이 없습니다. D1 마이그레이션을 적용해 주세요 (migrations/0014 또는 migrations-existing/0025).', 'migration_required');
+}
 async function candidates(env: Env) { return (await env.DB.prepare('SELECT * FROM candidates ORDER BY number,id').all<Candidate>()).results; }
 async function eventInfo(env: Env) {
   return env.DB.prepare("SELECT title,starts_at AS startsAt,timezone,'open' AS participationMode FROM event WHERE id=1").first();
@@ -277,7 +281,8 @@ const participantJoin = "FROM sessions s JOIN participants p ON p.id=s.participa
 function draftSessionKey(request: Request, env: Env, revision: number, hash: string) {
   return digest(JSON.stringify(['byob-local-draft:v1', new URL(request.url).origin, env.WORKSPACE?.namespace ?? env.WORKSPACE?.slug ?? 'standalone', 'byob', revision, hash]));
 }
-function ballotVersion(hash: string, answer: { payload: string | null; updated_at: string | null } | null) {
+type BallotRow = { payload: string | null; updated_at: string | null };
+function ballotVersion(hash: string, answer: BallotRow | null) {
   return answer?.payload ? digest(JSON.stringify([hash, answer.updated_at, answer.payload])) : undefined;
 }
 async function bootstrap(request: Request, env: Env) {
@@ -286,12 +291,13 @@ async function bootstrap(request: Request, env: Env) {
   ]);
   let participant: (Participant & { submitted: { byob: boolean }; draftSessionKey: string; ballotVersion?: string; detailVersion?: string }) | null = null;
   const round = all.results[0];
+  if (round) requireCandidateVersion(round);
   if (hash && round) {
     const person = await env.DB.prepare(`SELECT p.id,p.name,a.payload,a.updated_at,
         EXISTS(SELECT 1 FROM participant_round_entries e WHERE e.participant_id=p.id AND e.revision=?) AS entered
       ${participantJoin} LEFT JOIN answers a ON a.participant_id=p.id AND a.activity_id='byob' WHERE ${activePoll(env)}`)
       .bind(round.revision, hash, Date.now())
-      .first<Participant & { payload: string | null; updated_at: string | null; entered: number }>();
+      .first<Participant & BallotRow & { entered: number }>();
     if (person) {
       if (!person.entered && round.status !== 'closed') await env.DB.prepare(`INSERT OR IGNORE INTO participant_round_entries(participant_id,revision)
         SELECT ?,revision FROM activities WHERE id='byob' AND revision=? AND status IN ('waiting','open') AND ${activeParticipant} AND ${activePoll(env)}`)
@@ -306,19 +312,26 @@ async function bootstrap(request: Request, env: Env) {
   return json({ event, activities: all.results.map(activityPublic), participant, admin: false, mode: 'ranked-byob' });
 }
 async function detail(request: Request, env: Env, id: ActivityId) {
-  const participant = await requireParticipant(request, env);
-  const initial = await activity(env, id);
+  const hash = await sessionHash(request, env, 'participant') ?? fail(401, '이름을 먼저 확인해 주세요.', 'unauthorized');
+  const readRound = async () => await env.DB.prepare(`SELECT *, (SELECT p.id ${participantJoin}) AS participant_id FROM activities WHERE id=?`)
+    .bind(hash, Date.now(), id).first<Activity & { participant_id: string | null }>() ?? fail(404, '이벤트가 없습니다.');
+  const initial = await readRound();
+  if (!initial.participant_id) fail(401, '이름을 먼저 확인해 주세요.', 'unauthorized');
   if (initial.status !== 'open' || initial.published) fail(403, '현재 참여할 수 없는 투표입니다.', 'activity_unavailable');
-  const row = await env.DB.prepare('SELECT payload,updated_at FROM answers WHERE activity_id=? AND participant_id=?')
-    .bind(id, participant.id).first<{ payload: string; updated_at: string }>();
+  const row = await env.DB.prepare(`SELECT p.id,a.payload,a.updated_at ${participantJoin}
+    LEFT JOIN answers a ON a.participant_id=p.id AND a.activity_id=? WHERE ${activePoll(env)}`)
+    .bind(hash, Date.now(), id).first<BallotRow & { id: string }>();
+  checkParticipantIdentity(initial.participant_id, row?.id ?? null);
   const candidateRows = (await candidates(env)).map(c => candidatePublic(c, env));
-  const displayedCandidates = initial.candidate_order === 'random' ? await randomCandidateOrder(candidateRows, env, initial, participant.id) : candidateRows;
-  const current = await activity(env, id);
+  const displayedCandidates = initial.candidate_order === 'random' ? await randomCandidateOrder(candidateRows, env, initial, initial.participant_id) : candidateRows;
+  const key = await draftSessionKey(request, env, initial.revision, hash);
+  const version = await ballotVersion(hash, row);
+  const current = await readRound();
   sameRevision(current, initial.revision);
+  checkParticipantIdentity(initial.participant_id, current.participant_id);
   if (current.status !== 'open' || current.published) fail(403, '현재 참여할 수 없는 투표입니다.', 'activity_unavailable');
-  return json({ activity: activityPublic(current), participantId: participant.id,
-    draftSessionKey: await draftSessionKey(request, env, current.revision, participant.token_hash), ballotVersion: await ballotVersion(participant.token_hash, row),
-    mine: row ? JSON.parse(row.payload) : null, candidates: displayedCandidates,
+  return json({ activity: activityPublic(current), participantId: initial.participant_id, draftSessionKey: key, ballotVersion: version,
+    mine: row?.payload ? JSON.parse(row.payload) : null, candidates: displayedCandidates,
     selectionCount: current.voting_method === 'winner' ? 1 : current.voting_method === 'top2' ? rankPoints(current).length : candidateRows.length });
 }
 async function randomCandidateOrder<T extends { id: string }>(rows: T[], env: Env, a: Activity, participantId: string): Promise<T[]> {
@@ -343,26 +356,29 @@ async function submit(request: Request, env: Env, id: ActivityId) {
     || new Set(ranking).size !== ranking.length) {
     fail(400, '투표 방식에 맞는 와인을 한 번씩 선택해 주세요.', 'invalid_ranking');
   }
-  let result: D1Result;
+  let result: BallotRow | null;
   try {
+    // Even identical submissions in one millisecond must advance the ballot version.
     result = await env.DB.prepare(`INSERT INTO answers(activity_id,participant_id,payload,updated_at)
       SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM activities WHERE id=? AND revision=? AND status='open' AND published=0)
         AND EXISTS(SELECT 1 FROM participants WHERE id=?) AND ${activeParticipant} AND ${activePoll(env)}
-      ON CONFLICT(activity_id,participant_id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at`)
+      ON CONFLICT(activity_id,participant_id) DO UPDATE SET payload=excluded.payload,
+        updated_at=max(excluded.updated_at,coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',answers.updated_at,'+0.001 seconds'),excluded.updated_at))
+      RETURNING payload,updated_at`)
       .bind(id, participant.id, JSON.stringify({ ranking }), new Date().toISOString(), id, revision, participant.id,
-        participant.token_hash, participant.id, Date.now()).run();
+        participant.token_hash, participant.id, Date.now()).first<BallotRow>();
   } catch (error) {
     if (error instanceof Error && error.message.includes('candidate_missing')) {
       fail(400, '투표 방식에 맞는 와인을 한 번씩 선택해 주세요.', 'invalid_ranking');
     }
     throw error;
   }
-  if (!result.meta.changes) {
+  if (!result) {
     sameRevision(await activity(env, id), revision);
     checkParticipantIdentity(participant.id, (await requireParticipant(request, env)).id);
     fail(409, '참여 상태나 와인이 변경되었습니다. 다시 확인해 주세요.', 'activity_closed');
   }
-  return ok();
+  return json({ ok: true, ballotVersion: await ballotVersion(participant.token_hash, result) });
 }
 async function resultAccess(request: Request, env: Env, a: Activity): Promise<string | null> {
   if (a.status !== 'closed' || !a.published || a.result_visibility === 'private') fail(403, '결과가 아직 공개되지 않았습니다.', 'results_unpublished');
@@ -404,6 +420,7 @@ async function adminState(request: Request, env: Env) {
   ]);
   const { rosterRevision, ...metadata } = event.results[0] as { title: string; memo: string; startsAt: string; timezone: string; participationMode: ParticipationMode; rosterRevision: number };
   const activityList = activities.results as Activity[];
+  requireCandidateVersion(activityList[0]);
   return json({
     mode: 'ranked-byob', event: metadata, rosterRevision, candidateVersion: activityList[0].candidate_version, participantUrl: await participantUrl(request, env),
     photoCleanupPending: (cleanup.results[0] as { count: number }).count,
@@ -623,12 +640,16 @@ async function resetActivities(request: Request, env: Env, admin: Session, id?: 
 }
 const resetParticipationGuard = `EXISTS(SELECT 1 FROM event WHERE id=1 AND roster_revision=?)
   AND (SELECT count(*) FROM answers WHERE activity_id='byob')=?`;
+async function expectedCandidateVersion(env: Env, value: unknown) {
+  requireCandidateVersion(await activity(env, 'byob'));
+  requireConfirmationFields(value);
+  return revisionNumber(value);
+}
 async function resetRankedVote(request: Request, env: Env, admin: Session) {
   const data = await body(request);
   if (data.confirm !== 'reset-all') fail(400, '현재 투표 전체 초기화를 확인해 주세요.');
   const revision = revisionNumber(data.expectedRevision), rosterRevision = revisionNumber(data.expectedRosterRevision);
-  requireConfirmationFields(data.expectedCandidateVersion);
-  const expectedVersion = revisionNumber(data.expectedCandidateVersion);
+  const expectedVersion = await expectedCandidateVersion(env, data.expectedCandidateVersion);
   const rosterGuard = await sharedRosterGuard(env);
   const updated = await env.DB.prepare(`UPDATE activities SET status='waiting',published=0,publish_on_close=0,started_at=NULL,
     revision=revision+1,full_reset_revision=revision+1
@@ -884,8 +905,7 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
   const data = await body(request);
   if (data.confirm !== 'reset-wines') fail(400, '와인 초기화를 확인해 주세요.');
   const revision = revisionNumber(data.revision);
-  requireConfirmationFields(data.expectedCandidateVersion);
-  const expectedVersion = revisionNumber(data.expectedCandidateVersion);
+  const expectedVersion = await expectedCandidateVersion(env, data.expectedCandidateVersion);
   const expectedCount = revisionNumber(data.expectedCandidateCount);
   const waiting = "started_at IS NULL AND status='waiting' AND published=0";
   const attempt = async () => {

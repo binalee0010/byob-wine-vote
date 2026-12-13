@@ -149,7 +149,8 @@ test('in-flight participant login, ballot and admin edit cannot repopulate a del
       const DB={async batch(statements){if(action==='login' && statements.some(statement=>marked.has(statement)))await inject();return local.db.batch(statements);},prepare(sql){
         const statement=local.db.prepare(sql);
         if(action==='login' && sql.startsWith(`INSERT INTO m_${poll.slug}_participants`))return {bind(...args){const bound=statement.bind(...args);marked.add(bound);return bound;}};
-        if((action==='vote' && sql.startsWith(`INSERT INTO m_${poll.slug}_answers`)) || (action==='edit' && sql.startsWith(`UPDATE m_${poll.slug}_event SET`)))return {bind(...args){return {async run(){await inject();return statement.bind(...args).run();}};}};
+        if(action==='vote' && sql.startsWith(`INSERT INTO m_${poll.slug}_answers`))return {bind(...args){return {async first(){await inject();return statement.bind(...args).first();}};}};
+        if(action==='edit' && sql.startsWith(`UPDATE m_${poll.slug}_event SET`))return {bind(...args){return {async run(){await inject();return statement.bind(...args).run();}};}};
         return statement;
       }};
       const suffix=action==='login'?'/session':action==='vote'?'/activities/byob/answer':'/admin/event';

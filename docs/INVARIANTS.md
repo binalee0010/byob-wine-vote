@@ -26,21 +26,25 @@ Record-only resets keep the wines and need no list confirmation.
 
 ## Participant polling and drafts
 
-While voting is open, bootstrap and detail derive `ballotVersion` from the session hash, saved answer and update
-time. Bootstrap includes the candidate version in `detailVersion` and never reads the candidate list. A wine
-edit followed by an undo still invalidates detail while leaving `ballotVersion` unchanged.
+While voting is open, bootstrap, detail and successful submissions derive `ballotVersion` from the session hash,
+saved answer and update time. Each accepted submission advances the row's timestamp by at least one millisecond,
+even for identical rankings. Bootstrap includes the candidate version in `detailVersion` and never reads the
+candidate list. A wine edit followed by an undo still invalidates detail while leaving `ballotVersion` unchanged.
 
-Detail must match the bootstrap participant ID and `draftSessionKey` before the client uses the ballot or its
-draft. A mismatch triggers a new bootstrap. Submissions from the client carry both values for the Worker to
-check against the authenticated session. Detail checks the round and availability again after reading the answer.
+Detail joins the active session, participant and optional answer, then rechecks the session, round and availability.
+Before using a ballot or draft, the client checks the participant ID and `draftSessionKey` against bootstrap.
+A mismatch or lost session triggers a new bootstrap. Submissions carry the participant ID and the session key
+for the Worker to verify. With older Workers the client checks only the fields present in detail and omits a
+missing session key from submissions.
 
-A tab stores its latest selection separately from the last confirmed ranking and unresolved submissions.
-Within the same poll, revision and session, an edit made while checking survives reload only if the ballot
-version observed at the edit still matches, or the saved ranking matches the last confirmed ranking or any
-unresolved submission. Otherwise the newer server ballot wins. A matching detail read clears an identical
-draft or records the saved ranking alongside the unsent edit and retires the pending submissions. Restoring
-never submits a ballot. See `tests/participant-draft.test.mjs`, `tests/participant-status.test.mjs` and
-`tests/bug-properties.test.mjs`.
+A tab stores its latest selection separately from the confirmed ranking, its version and unresolved submissions.
+Within the same poll, revision and session, both reload and refresh compare a pending draft with the ballot
+version observed at the edit, falling back to the confirmed version. Only an unresolved submission matching
+the saved ranking can explain a conflicting version. Ranking equality alone is a fallback when versions are
+unavailable. Ordinary active edits survive polling. A matching detail read clears an identical draft or
+records the saved ranking and version alongside the unsent edit and retires the pending submissions.
+Restoring never submits a ballot. See `tests/participant-draft.test.mjs`, `tests/participant-status.test.mjs`,
+`tests/voting.test.mjs` and `tests/bug-properties.test.mjs`.
 
 ## Not invariants (by design)
 

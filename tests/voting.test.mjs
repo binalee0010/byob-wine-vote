@@ -5,6 +5,8 @@ import { createApp, client, TEST_PASSWORD, photo } from './harness.mjs';
 
 const config = '/api/admin/activities/byob';
 const detail = '/api/activities/byob';
+const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
+const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`);
 const results = '/api/results/byob';
 const control = (admin, action, revision) => admin(`${config}/state`, 'POST', { action, revision, expectedResultVisibility: 'private' });
 async function participation(admin) {
@@ -40,8 +42,6 @@ test('individual BYOB configuration rejects an admin session revoked just before
     assert.equal(login.status, 200);
     const candidateSettings = () => db.prepare("SELECT voting_method,rank_points FROM activities WHERE id='byob'").first();
     const before = await candidateSettings();
-    const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
-    const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`);
     let revoked = false;
     const DB = { prepare: sql => {
       const statement = db.prepare(sql);
@@ -65,6 +65,15 @@ test('individual BYOB configuration rejects an admin session revoked just before
   } finally { await local.mf.dispose(); }
 });
 
+function readDetail(db, joined, duringRead) {
+  const DB = { prepare(sql) {
+    const statement = db.prepare(sql);
+    if (!/\b(?:FROM|JOIN) answers\b/.test(sql)) return statement;
+    return { bind: (...args) => ({ first: () => duringRead(() => statement.bind(...args).first()) }) };
+  } };
+  return worker.fetch(new Request('https://vote.test' + detail, { headers: { Cookie: joined.headers.get('set-cookie').split(';')[0] } }), { DB });
+}
+
 test('closing during the answer read cannot erase mine if the same round reopens before detail returns', async () => {
   const { mf, db } = await createApp();
   try {
@@ -74,26 +83,82 @@ test('closing during the answer read cannot erase mine if the same round reopens
     const joined = await person('/api/session', 'POST', { name: 'Guest' });
     assert.equal((await control(admin, 'open', 0)).status, 200);
     assert.equal((await vote(person, [wine.id], 0)).status, 200);
-    const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
-    const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
     let reopen = true, reads = 0;
-    const DB = { prepare(sql) {
-      const statement = db.prepare(sql);
-      if (!sql.includes('FROM answers WHERE activity_id=? AND participant_id=?')) return statement;
-      return { bind: (...args) => ({ async first() {
-        reads++;
-        assert.equal((await control(admin, 'close', 0)).status, 200);
-        const row = await statement.bind(...args).first();
-        if (reopen) assert.equal((await control(admin, 'open', 0)).status, 200);
-        return row;
-      } }) };
-    } };
-    const read = () => worker.fetch(new Request('https://vote.test' + detail, { headers: { Cookie: joined.headers.get('set-cookie').split(';')[0] } }), { DB });
+    const read = () => readDetail(db, joined, async get => {
+      reads++;
+      assert.equal((await control(admin, 'close', 0)).status, 200);
+      const row = await get();
+      if (reopen) assert.equal((await control(admin, 'open', 0)).status, 200);
+      return row;
+    });
     const response = await read();
     assert.equal(response.status, 200); assert.equal(reads, 1);
     assert.deepEqual((await response.json()).mine, { ranking: [wine.id] });
     reopen = false;
     assert.equal((await read()).status, 403); assert.equal(reads, 2);
+  } finally { await mf.dispose(); }
+});
+
+test('detail rejects a ballot moved before the answer read and a session replaced after it', async () => {
+  const { mf, db } = await createApp();
+  try {
+    const admin = client(mf), person = client(mf), tablet = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    const wine = await addName(admin, 'Wine');
+    const earlier = await person('/api/session', 'POST', { name: 'Earlier' });
+    assert.equal((await admin(config + '/reset', 'POST', { confirm: 'reset', expectedRevision: 0, ...await participation(admin) })).status, 200);
+    const joined = await person('/api/session', 'POST', { name: 'Typo' });
+    await tablet('/api/session', 'POST', { name: 'Typo' });
+    assert.equal((await control(admin, 'open', 1)).status, 200);
+    assert.equal((await vote(person, [wine.id], 1)).status, 200);
+    const before = (await person('/api/bootstrap')).body.participant;
+    const moved = await readDetail(db, joined, async get => {
+      const rename = await tablet('/api/session', 'PATCH', { name: 'Earlier' });
+      assert.equal(rename.body.participant.id, earlier.body.participant.id);
+      return get();
+    });
+    assert.equal(moved.status, 409);
+    const error = await moved.json();
+    assert.equal(error.code, 'participant_changed'); assert.ok(!('mine' in error));
+    const current = (await person(detail)).body;
+    assert.equal(current.participantId, earlier.body.participant.id);
+    assert.equal(current.draftSessionKey, before.draftSessionKey);
+    assert.equal(current.ballotVersion, before.ballotVersion);
+    assert.deepEqual(current.mine, { ranking: [wine.id] });
+    const replaced = await readDetail(db, joined, async get => {
+      const row = await get();
+      assert.equal((await person('/api/session', 'POST', { name: 'Earlier' })).status, 200);
+      return row;
+    });
+    assert.equal(replaced.status, 401);
+    assert.equal((await replaced.json()).code, 'unauthorized');
+    assert.deepEqual((await person(detail)).body.mine, current.mine);
+  } finally { await mf.dispose(); }
+});
+
+test('identical submissions in the same millisecond always advance the ballot version', async t => {
+  const { mf, db } = await createApp();
+  try {
+    const admin = client(mf), person = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    const wine = await addName(admin, 'Wine');
+    const joined = await person('/api/session', 'POST', { name: 'Guest' });
+    assert.equal((await control(admin, 'open', 0)).status, 200);
+    const now = Math.floor(Date.now() / 1000) * 1000 + 999;
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const versions = new Set();
+    for (let i = 0; i < 3; i++) {
+      const response = await worker.fetch(new Request('https://vote.test' + detail + '/answer', {
+        method: 'PUT', headers: { Cookie: joined.headers.get('set-cookie').split(';')[0], Origin: 'https://vote.test', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ranking: [wine.id], revision: 0 })
+      }), { DB: db });
+      assert.equal(response.status, 200);
+      const { ballotVersion } = (await person('/api/bootstrap')).body.participant;
+      assert.equal((await response.json()).ballotVersion, ballotVersion);
+      assert.equal((await person(detail)).body.ballotVersion, ballotVersion);
+      versions.add(ballotVersion);
+    }
+    assert.equal(versions.size, 3);
   } finally { await mf.dispose(); }
 });
 

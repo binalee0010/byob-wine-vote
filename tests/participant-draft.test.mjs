@@ -32,16 +32,20 @@ function environment(method = 'winner', saved = null) {
   globalThis.clearTimeout = window.clearTimeout;
   globalThis.document = { getElementById: () => null, addEventListener() {}, removeEventListener() {} };
   globalThis.location = { pathname: '/v/poll' };
+  let revision = 0;
   const state = {
     activity: { id: 'byob', title: '질문', revision: 2, status: 'open', started: true, published: false, resultVisibility: 'private', votingMethod: method, rankPoints: [5, 2] },
     participant: { id: 'joined', name: '참가자', submitted: { byob: !!saved }, draftSessionKey: 'a'.repeat(64) },
-    saved, bootstrapFailure: false, saveFailure: false,
+    get saved() { return saved; },
+    set saved(value) { saved = value; revision++; },
+    get ballotVersion() { return saved ? 'ballot-' + revision : undefined; },
+    bootstrapFailure: false, saveFailure: false,
   };
   const candidates = ['a', 'b', 'c'].map((id, index) => ({ id, name: id, number: index + 1, photoUrl: null }));
   state.candidates = candidates;
   globalThis.fetch = async (path, init) => {
     requests.push([path, init.method, init.body && JSON.parse(init.body)]);
-    const ballotVersion = state.saved?.join(',');
+    const { ballotVersion } = state;
     if (path.endsWith('/bootstrap')) return state.missing ? Response.json({ error: '투표 주소가 없습니다.', code: 'not_found' }, { status: 404 }) : state.bootstrapFailure ? Response.json({ error: '연결 오류' }, { status: 503 }) : Response.json({ event: { title: '모임' }, activities: [state.activity], participant: state.participant && { ...state.participant, ballotVersion }, admin: false });
     if (path.endsWith('/session') && init.method === 'DELETE') { state.participant = null; return Response.json({ ok: true }); }
     if (path.endsWith('/session') && init.method === 'POST') {
@@ -58,13 +62,14 @@ function environment(method = 'winner', saved = null) {
     }
     if (init.method === 'GET' && state.detailFailure) return Response.json({ error: '상세 조회 실패' }, { status: 503 });
     if (init.method === 'GET') return Response.json({ activity: state.activity, participantId: state.participant?.id, draftSessionKey: state.participant?.draftSessionKey, ballotVersion, candidates, selectionCount: method === 'full' ? 3 : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
-    if (JSON.parse(init.body).expectedDraftSessionKey !== state.participant.draftSessionKey)
+    const { expectedDraftSessionKey } = JSON.parse(init.body);
+    if (expectedDraftSessionKey !== undefined && expectedDraftSessionKey !== state.participant.draftSessionKey)
       return Response.json({ error: '참여 세션이 변경되었습니다.', code: 'participant_changed' }, { status: 409 });
     if (state.saveFailure) return Response.json({ error: '실제 저장 실패' }, { status: state.saveFailure === true ? 503 : state.saveFailure });
     state.saved = JSON.parse(init.body).ranking;
     state.participant = { ...state.participant, submitted: { byob: true } };
     if (state.lostResponse) throw new Error('lost response');
-    return Response.json({ ok: true });
+    return Response.json({ ok: true, ballotVersion: state.ballotVersion });
   };
   return { state, storage, polls, requests, async poll() { let id; do { id = polls.shift(); } while (id !== undefined && !timers.has(id)); assert.ok(id !== undefined, 'an active poll is scheduled'); const fn = timers.get(id); timers.delete(id); await fn(); await settle(); }, restore() { Object.assign(globalThis, previous); } };
 }
@@ -297,6 +302,81 @@ for (const change of ['ballot', 'ballot after prefetch', 'wine']) test(`a pendin
     assert.equal(hasText(app, '제출 완료'), changedVote);
     assert.deepEqual(env.state.saved, changedVote ? ['c'] : ['a']);
     assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 0);
+  } finally { delete globalThis.__byobPrefetch; app?.close(); env.restore(); }
+});
+
+for (const failure of ['lost PUT', 'failed detail']) for (const recovery of ['poll', 'reload']) for (const [initial, newer] of [[null, 'a'], ['a', 'a'], ['a', 'b']]) {
+  test(`pending draft on ${recovery} after ${failure} (${initial ?? 'empty'} → b → ${newer})`, async t => {
+    const env = environment('winner', initial && [initial]); let app, now = 100000;
+    t.mock.method(Date, 'now', () => now);
+    try {
+      app = await open();
+      if (failure === 'lost PUT') {
+        choose(app, 'winner'); env.state.lostResponse = true; await submit(app);
+      } else {
+        env.state.saved = ['b']; env.state.participant.submitted.byob = true;
+        env.state.participant.detailVersion = 'second'; env.state.detailFailure = true;
+        await env.poll(); app.render(); await settle();
+        assert.ok(hasText(app, '상세 조회 실패'));
+        env.state.detailFailure = false;
+      }
+      assert.deepEqual(env.state.saved, ['b']);
+      named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+      env.state.saved = [newer]; env.state.participant.detailVersion = 'third';
+      const unresolved = failure === 'lost PUT' && newer === 'b';
+      if (recovery === 'poll') {
+        now += 6000; await env.poll(); app.render(); await settle();
+        assert.deepEqual(ranking(app, 'winner'), [unresolved ? 'c' : newer]);
+      }
+      app.close(); app = await open();
+      assert.deepEqual(ranking(app, 'winner'), [unresolved ? 'c' : newer]);
+      assert.equal(env.storage.size, unresolved ? 1 : 0);
+      assert.equal(hasText(app, '제출 완료'), !unresolved);
+      assert.equal(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'), unresolved);
+      assert.equal(env.requests.filter(([, method]) => method === 'PUT').length, failure === 'lost PUT' ? 1 : 0);
+    } finally { app?.close(); env.restore(); }
+  });
+}
+
+for (const versioned of [true, false]) test(`a newer identical ranking supersedes a draft on reload (initial version stored: ${versioned})`, async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    app = await open(); choose(app, 'winner'); app.close();
+    const [key] = env.storage.keys();
+    if (!versioned) {
+      const draft = JSON.parse(env.storage.get(key));
+      delete draft.submittedBallotVersion;
+      env.storage.set(key, JSON.stringify(draft));
+      app = await open(); assert.deepEqual(ranking(app, 'winner'), ['b']); app.close();
+    }
+    assert.equal(JSON.parse(env.storage.get(key)).submittedBallotVersion, env.state.ballotVersion);
+    env.state.saved = ['a'];
+    app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['a']); assert.equal(env.storage.size, 0);
+    assert.ok(hasText(app, '제출 완료'));
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const confirmedBy of ['detail', 'PUT']) test(`an old bootstrap cannot replace the version confirmed by ${confirmedBy} after an uncertain save`, async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    if (confirmedBy === 'detail') {
+      const url = '/v/poll/api/bootstrap';
+      globalThis.__byobPrefetch = { url, response: fetch(url, { method: 'GET' }), at: Date.now() };
+      env.state.saved = ['b'];
+      app = await open();
+    } else {
+      app = await open(); choose(app, 'winner'); env.state.bootstrapFailure = true; await submit(app);
+      env.state.bootstrapFailure = false;
+    }
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    env.state.saveFailure = true; await submit(app);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('a');
+    app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['a']);
+    assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'));
+    assert.deepEqual(env.state.saved, ['b']);
   } finally { delete globalThis.__byobPrefetch; app?.close(); env.restore(); }
 });
 
@@ -690,6 +770,50 @@ for (const sameName of [false, true]) test(`prefetched bootstrap cannot restore 
   } finally { delete globalThis.__byobPrefetch; app?.close(); env.restore(); }
 });
 
+for (const status of [401, 409]) test(`a detail session error (${status}) refreshes bootstrap without clearing a moved participant's draft`, async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    app = await open(); choose(app, 'winner'); app.close();
+    const draft = [...env.storage], original = fetch;
+    globalThis.fetch = async (path, init) => {
+      if (path.endsWith('/activities/byob')) {
+        globalThis.fetch = original;
+        env.state.participant.id = 'earlier';
+        return Response.json({ error: '참여 세션 변경', code: status === 401 ? 'unauthorized' : 'participant_changed' }, { status });
+      }
+      return original(path, init);
+    };
+    app = await open();
+    assert.equal(named(app.render().appTree, 'RankedVote').props.participant.id, 'earlier');
+    assert.deepEqual([...env.storage], draft);
+    await settle();
+    assert.deepEqual(ranking(app, 'winner'), ['b']); assert.ok(hasText(app, '수정 중'));
+    assert.deepEqual(env.state.saved, ['a']);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const includeId of [true, false]) test(`an older Worker without a detail session key allows voting (participant ID supplied: ${includeId})`, async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    const original = fetch;
+    globalThis.fetch = async (path, init) => {
+      const response = await original(path, init);
+      if (!path.endsWith('/activities/byob')) return response;
+      const detail = await response.json();
+      delete detail.draftSessionKey;
+      if (!includeId) delete detail.participantId;
+      return Response.json(detail);
+    };
+    app = await open(); choose(app, 'winner'); app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.doesNotMatch(JSON.stringify(app.render().appTree), /참여 정보가 바뀌었습니다/);
+    assert.equal(env.requests.filter(([path]) => path.endsWith('/bootstrap')).length, 2);
+    await submit(app);
+    assert.deepEqual(env.requests.find(([, method]) => method === 'PUT')[2], { revision: 2, ranking: ['b'], expectedParticipantId: 'joined' });
+    assert.deepEqual(env.state.saved, ['b']);
+  } finally { app?.close(); env.restore(); }
+});
+
 test('a transient detail mismatch retries after bootstrap confirms the original session', async t => {
   const env = environment('winner', ['a']); let app, now = 100000;
   t.mock.method(Date, 'now', () => now);
@@ -703,8 +827,10 @@ test('a transient detail mismatch retries after bootstrap confirms the original 
       return response;
     };
     app = await open(); assert.equal(env.storage.size, 1);
+    assert.match(JSON.stringify(app.render().appTree), /참여 정보가 바뀌었습니다/);
     now += 3000; await env.poll(); app.render(); await settle();
     assert.equal(reads, 2); assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.doesNotMatch(JSON.stringify(app.render().appTree), /참여 정보가 바뀌었습니다/);
     assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'));
     assert.deepEqual(env.state.saved, ['a']);
   } finally { app?.close(); env.restore(); }

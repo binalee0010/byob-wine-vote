@@ -102,6 +102,31 @@ test('record reset rolls back entries, sessions and ballots when its final revis
   } finally { await local.mf.dispose(); }
 });
 
+test('a fresh database through 0013 reports the missing migration on bootstrap, admin state and both resets', async () => {
+  const { db, mf } = await createApp();
+  try {
+    const admin = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    await admin('/api/admin/candidates', 'POST', photo('Wine'));
+    const seen = await state(admin);
+    for (const action of ['insert', 'update', 'delete']) await db.prepare('DROP TRIGGER candidates_version_' + action).run();
+    await db.prepare('ALTER TABLE activities DROP COLUMN candidate_version').run();
+    const before = await dump(db);
+    const unavailable = response => {
+      assert.equal(response.status, 503); assert.equal(response.body.code, 'migration_required');
+      assert.match(response.body.error, /0014/);
+    };
+    unavailable(await admin('/api/bootstrap'));
+    unavailable(await admin('/api/admin/state'));
+    for (const expectedCandidateVersion of [undefined, seen.candidateVersion]) {
+      const counts = { expectedCandidateCount: 1, expectedCandidateVersion };
+      unavailable(await admin('/api/admin/candidates/reset', 'POST', { ...counts, confirm: 'reset-wines', revision: 0 }));
+      unavailable(await admin('/api/admin/reset-all', 'POST', { ...counts, confirm: 'reset-all', expectedRevision: 0, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: 0 }));
+    }
+    assert.deepEqual(await dump(db), before);
+  } finally { await mf.dispose(); }
+});
+
 for (const full of [false, true]) test(`${full ? 'full' : 'wine'} reset refuses a replacement wine even when the count is unchanged`, async () => {
   const { db, mf } = await createApp({ legacy: full });
   try {
