@@ -1,8 +1,8 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Notice } from './App';
 
 type SuccessMessage = string | ((result: unknown) => string);
-export type Action = (path: string, method: string, body?: unknown, feedback?: { error?: (message: string) => void; success: SuccessMessage }) => Promise<boolean>;
+export type Action = (path: string, method: string, body?: unknown, feedback?: { error?: (message: string) => void; success: SuccessMessage; local?: boolean }) => Promise<boolean>;
 
 type DestructiveRequest = {
   title: string;
@@ -36,6 +36,17 @@ export default function DestructiveAction({ label, request, action, busy, disabl
   const headingId = useId();
   const descriptionId = useId();
 
+  function focusAfterClose() {
+    if (focusFallback) window.requestAnimationFrame(() => {
+      if (document.activeElement === document.body) document.getElementById(focusFallback)?.focus();
+    });
+  }
+
+  // A successful action can remove the focused trigger only after the next server read.
+  useLayoutEffect(() => () => {
+    if (trigger.current && document.activeElement === trigger.current) focusAfterClose();
+  }, [focusFallback]);
+
   useEffect(() => {
     if (!confirmation) return;
     const modal = dialog.current;
@@ -44,7 +55,7 @@ export default function DestructiveAction({ label, request, action, busy, disabl
     return () => {
       modal?.close();
       if (trigger.current?.isConnected && !trigger.current.disabled) trigger.current.focus();
-      else if (focusFallback) document.getElementById(focusFallback)?.focus();
+      else focusAfterClose();
     };
   }, [confirmation, focusFallback]);
 

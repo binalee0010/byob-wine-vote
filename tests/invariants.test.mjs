@@ -150,7 +150,8 @@ async function walk(seed, steps) {
         await admin('/api/admin/activities/byob', 'PATCH', { ...choice, revision: await revisionFor() });
       },
       async audience() {
-        await admin('/api/admin/settings', 'PATCH', { activities: [{ id: 'byob', revision: await revisionFor(), resultVisibility: pick(random, ['private', 'participants', 'public']) }] });
+        const seen = await current();
+        await admin('/api/admin/settings', 'PATCH', { activities: [{ id: 'byob', revision: await revisionFor(), expectedStatus: seen.status, expectedResultVisibility: seen.result_visibility, resultVisibility: pick(random, ['private', 'participants', 'public']) }] });
       },
       async rename() {
         const { candidates } = await snapshot(db);
@@ -160,7 +161,7 @@ async function walk(seed, steps) {
         const { candidates } = await snapshot(db);
         if (candidates.length > 1) await admin('/api/admin/candidates/order', 'PUT', { ids: shuffle(random, candidates.map(c => c.id)), revision: await revisionFor() });
       },
-      async resetWines() { await admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision: await revisionFor() }); },
+      async resetWines() { await admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision: await revisionFor(), expectedCandidateCount: (await snapshot(db)).candidates.length }); },
       async renamePerson() {
         const joined = people.filter(p => p.joined);
         if (!joined.length) return;
@@ -174,16 +175,19 @@ async function walk(seed, steps) {
       async finish() {
         const state = await snapshot(db);
         if (state.activity.status !== 'open' || !state.answers.length) return;
-        await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: state.activity.revision });
+        await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: state.activity.revision, expectedResultVisibility: state.activity.result_visibility });
         await admin('/api/admin/activities/byob/state', 'POST', { action: 'publish', revision: state.activity.revision });
       },
       async open() { await admin('/api/admin/activities/byob/state', 'POST', { action: 'open', revision: await revisionFor() }); },
-      async close() { await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: await revisionFor() }); },
+      async close() { await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: await revisionFor(), expectedResultVisibility: (await current()).result_visibility }); },
       async publish() { await admin('/api/admin/activities/byob/state', 'POST', { action: 'publish', revision: await revisionFor() }); },
-      async reset() { await admin('/api/admin/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: await revisionFor() }); },
+      async reset() {
+        const state = await snapshot(db);
+        await admin('/api/admin/activities/byob/reset', 'POST', { confirm: 'reset', expectedRevision: await revisionFor(), expectedRosterRevision: state.rosterRevision, expectedSubmittedCount: state.answers.length });
+      },
       async resetAll() {
         const state = await snapshot(db);
-        const response = await admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: state.activity.revision, expectedRosterRevision: state.rosterRevision });
+        const response = await admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: state.activity.revision, expectedRosterRevision: state.rosterRevision, expectedSubmittedCount: state.answers.length, expectedCandidateCount: state.candidates.length });
         if (response.status === 200) for (const person of people) person.joined = false;
       },
       async join() {

@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
 import {build} from 'esbuild';
 import {client,createApp,photo,PNG,TEST_PASSWORD} from './harness.mjs';
 
@@ -11,10 +10,10 @@ async function approve(owner,api,email){const response=await api('/api/members/s
 const path=slug=>`/v/${slug}/api`;
 async function create(api,title,requestId){const response=await api('/api/members/polls','POST',{title,requestId});assert.equal(response.status,201,JSON.stringify(response.body));return response.body.poll;}
 async function state(api,slug){const response=await api(`${path(slug)}/admin/state`);assert.equal(response.status,200,JSON.stringify(response.body));return response.body;}
-const remove=(api,slug,options)=>api(`/api/members/polls/${slug}`,'DELETE',{confirm:'delete-poll'},options);
+const remove=(api,slug,options,expectedStatus='waiting')=>api(`/api/members/polls/${slug}`,'DELETE',{confirm:'delete-poll',expectedRevision:0,expectedStatus},options);
 async function modules(){const result=await build({entryPoints:['worker/index.ts','worker/poll-deletion.ts','worker/workspaces.ts'],bundle:true,write:false,outdir:'unused',format:'esm',platform:'node',external:['node:*'],loader:{'.sql':'text'}});return Promise.all(result.outputFiles.map(async file=>import(`data:text/javascript;base64,${Buffer.from(file.text).toString('base64')}`)));}
 async function authCookie(api,email){const response=await api('/api/members/login','POST',{email,password});assert.equal(response.status,200);return {cookie:response.headers.getSetCookie().map(value=>value.split(';')[0]).join('; '),csrf:response.body.csrfToken};}
-function request(slug,auth){return new Request(`https://vote.test/api/members/polls/${slug}`,{method:'DELETE',headers:{Origin:'https://vote.test',Cookie:auth.cookie,'Content-Type':'application/json','x-member-csrf':auth.csrf},body:JSON.stringify({confirm:'delete-poll'})});}
+function request(slug,auth){return new Request(`https://vote.test/api/members/polls/${slug}`,{method:'DELETE',headers:{Origin:'https://vote.test',Cookie:auth.cookie,'Content-Type':'application/json','x-member-csrf':auth.csrf},body:JSON.stringify({confirm:'delete-poll',expectedRevision:0,expectedStatus:'waiting'})});}
 
 test('confirmed owner permanently deletes exactly one namespace, ballots, live/archive photos and stale URLs',async()=>{
   const local=await createApp({bindings});
@@ -24,9 +23,14 @@ test('confirmed owner permanently deletes exactly one namespace, ballots, live/a
     const first=await create(a,'Delete exactly this','delete-first'),second=await create(a,'Keep same owner','keep-second'),third=await create(b,'Keep other owner','keep-third');
     const upload=await a(`${path(first.slug)}/admin/candidates`,'POST',photo('Sensitive wine'));assert.equal(upload.status,200);const candidate=upload.body.candidate;
     assert.equal((await a(`${path(first.slug)}/admin/activities/byob/state`,'POST',{action:'open',revision:0})).status,200);
+    assert.equal((await remove(a,first.slug)).status,409,'a waiting confirmation cannot delete an open poll');
+    const fences=()=>local.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND name GLOB ?").bind(`m_${first.slug}_deleted_*`).first('n');
+    assert.equal(await fences(),0,'a stale confirmation does not install deletion triggers');
+    const oldTab=await a(`/api/members/polls/${first.slug}`,'DELETE',{confirm:'delete-poll'});
+    assert.equal(oldTab.status,400);assert.match(oldTab.body.error,/새로고침/);
     assert.equal((await person(`${path(first.slug)}/session`,'POST',{name:'Sensitive person'})).status,200);
     assert.equal((await person(`${path(first.slug)}/activities/byob/answer`,'PUT',{ranking:[candidate.id],revision:0})).status,200);
-    assert.equal((await a(`${path(first.slug)}/admin/activities/byob/state`,'POST',{action:'close',revision:0})).status,200);
+    assert.equal((await a(`${path(first.slug)}/admin/activities/byob/state`,'POST',{action:'close',revision:0,expectedResultVisibility:'private'})).status,200);
     const current=await state(a,first.slug);
     const publicPath=new URL(current.participantUrl).pathname,publicSlug=publicPath.split('/').at(-1);
     assert.match(publicSlug,/^[23456789abcdefghjkmnpqrstuvwxyz]{8}$/);
@@ -36,7 +40,7 @@ test('confirmed owner permanently deletes exactly one namespace, ballots, live/a
     const prefix=`members/m_${first.slug}/`;
     await bucket.put(prefix+'orphan/late-photo',PNG);await bucket.put('candidates/legacy-unrelated',PNG);await bucket.put(`members/m_${third.slug}/unrelated`,PNG);
     await local.db.prepare(`INSERT INTO m_${first.slug}_candidate_photo_cleanup VALUES(?)`).bind(`members/m_${third.slug}/unrelated`).run();
-    const beforeSecond=await state(a,second.slug),beforeThird=await state(b,third.slug);
+    const beforeFirst=await state(a,first.slug),beforeSecond=await state(a,second.slug),beforeThird=await state(b,third.slug);
     const credentials=await local.db.prepare('SELECT * FROM members WHERE id=?').bind(account.id).first();
     assert.equal((await remove(anon,first.slug)).status,401);
     const unknown=await remove(b,'a'.repeat(32)),forbidden=await remove(b,first.slug);assert.equal(forbidden.status,404);assert.deepEqual(forbidden.body,unknown.body);
@@ -44,7 +48,12 @@ test('confirmed owner permanently deletes exactly one namespace, ballots, live/a
     assert.equal((await remove(a,first.slug,{headers:{'x-member-csrf':''}})).status,403);
     assert.equal((await remove(a,first.slug,{headers:{Origin:'https://evil.test'}})).status,403);
     assert.equal((await a(`/api/members/polls/${first.slug}`,'DELETE',{confirm:'delete'})).status,400);
-    assert.deepEqual((await remove(a,first.slug)).body,{ok:true,slug:first.slug});
+    assert.equal((await a(`/api/members/polls/${first.slug}`,'DELETE',{confirm:'delete-poll',expectedRevision:1,expectedStatus:'closed'})).status,409);
+    assert.deepEqual(await state(a,first.slug),beforeFirst);
+    assert.equal(await fences(),0);
+    assert(await bucket.get(prefix+'orphan/late-photo'));
+    assert.deepEqual((await remove(a,first.slug,undefined,'closed')).body,{ok:true,slug:first.slug});
+    assert.ok(await fences());
     const names=(await local.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ?").bind(`m_${first.slug}_%`).all()).results;
     assert(names.length>=12);
     for(const {name}of names)assert.equal((await local.db.prepare(`SELECT count(*) AS n FROM ${name}`).first()).n,0,name);
@@ -95,10 +104,6 @@ test('deleting old member default alias prevents lazy registration and preserves
 test('legacy owner deletion fences root aliases while retaining shared SQL, grades, archives, credentials and photos',async()=>{
   const local=await createApp({legacy:true,bindings});
   try{
-    for(const file of ['0002_members.sql','0003_password_reset.sql']){
-      const sql=await readFile(new URL(`../migrations/${file}`,import.meta.url),'utf8');
-      for(const statement of sql.split(/;\s*(?:\r?\n|$)/).map(value=>value.trim()).filter(Boolean))await local.db.prepare(statement).run();
-    }
     const owner=memberClient(local.mf),person=client(local.mf);const authenticated=await login(owner),slug=authenticated.body.member.workspaceSlug,base=`/v/${slug}/api`;
     const joined=await person(base+'/session','POST',{name:'Shared legacy participant'});assert.equal(joined.status,200);
     await local.db.prepare("UPDATE activities SET status='open',started_at='legacy' WHERE id='price'").run();
@@ -140,7 +145,7 @@ test('in-flight participant login, ballot and admin edit cannot repopulate a del
         cookie=participant.headers.getSetCookie().map(value=>value.split(';')[0]).join('; ');
       }
       let deleted=false;const marked=new WeakSet();
-      const inject=async()=>{assert.equal((await remove(api,poll.slug)).status,200);deleted=true;};
+      const inject=async()=>{assert.equal((await remove(api,poll.slug,undefined,action==='vote'?'open':'waiting')).status,200);deleted=true;};
       const DB={async batch(statements){if(action==='login' && statements.some(statement=>marked.has(statement)))await inject();return local.db.batch(statements);},prepare(sql){
         const statement=local.db.prepare(sql);
         if(action==='login' && sql.startsWith(`INSERT INTO m_${poll.slug}_participants`))return {bind(...args){const bound=statement.bind(...args);marked.add(bound);return bound;}};
@@ -176,6 +181,32 @@ test('overlapping empty sweeps cannot clear a newer late-upload cleanup generati
   }finally{await local.mf.dispose();}
 });
 
+test('opening between confirmation checks and the DELETE batch preserves the poll until a new confirmation',async()=>{
+  const local=await createApp({bindings});
+  try{
+    const owner=memberClient(local.mf),api=memberClient(local.mf);await login(owner);
+    const account=await approve(owner,api,'start-race@example.test'),poll=await create(api,'Opening','start-race');
+    const auth=await authCookie(api,account.email),[worker]=await modules(),base=path(poll.slug);
+    assert.equal((await api(base+'/admin/candidates','POST',photo())).status,200);
+    assert.equal((await client(local.mf)(base+'/session','POST',{name:'Entrant'})).status,200);
+    const triggers=async()=>(await local.db.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").all()).results;
+    const before=await triggers();
+    const DB={prepare:sql=>local.db.prepare(sql),async batch(statements){
+      assert.equal((await api(base+'/admin/activities/byob/state','POST',{action:'open',revision:0})).status,200);
+      return local.db.batch(statements);
+    }};
+    const bucket=await local.mf.getR2Bucket('PHOTOS');
+    const response=await worker.default.fetch(request(poll.slug,auth),{...bindings,DB,PHOTOS:bucket});
+    assert.equal(response.status,409);
+    assert.deepEqual(await triggers(),before);
+    const kept=await state(api,poll.slug);assert.equal(kept.activities[0].status,'open');assert.equal(kept.participants.length,1);
+    assert.equal(kept.candidates.length,1);assert.equal((await bucket.list()).objects.length,1);
+    assert.equal((await remove(api,poll.slug,undefined,'open')).status,200);
+    assert.equal((await triggers()).some(row=>row.name.endsWith('_require_delete')),false);
+    assert.equal((await bucket.list()).objects.length,0);
+  }finally{await local.mf.dispose();}
+});
+
 test('revoking membership immediately before DELETE batch prevents tombstone and SQL/photo purge',async()=>{
   const local=await createApp({bindings});
   try{
@@ -184,6 +215,7 @@ test('revoking membership immediately before DELETE batch prevents tombstone and
     const DB={prepare:sql=>local.db.prepare(sql),async batch(statements){revoked=true;await local.db.prepare('DELETE FROM member_sessions WHERE member_id=?').bind(account.id).run();return local.db.batch(statements);}};
     const response=await worker.default.fetch(request(poll.slug,auth),{...bindings,DB,PHOTOS:await local.mf.getR2Bucket('PHOTOS')});
     assert(revoked);assert.equal(response.status,401);assert.equal((await local.db.prepare('SELECT deleted_at FROM member_polls WHERE slug=?').bind(poll.slug).first()).deleted_at,null);
+    assert.equal(await local.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name GLOB ?").bind(`m_${poll.slug}_deleted_*`).first(),null);
     assert.equal((await local.db.prepare(`SELECT title FROM m_${poll.slug}_event`).first()).title,poll.title);
   }finally{await local.mf.dispose();}
 });

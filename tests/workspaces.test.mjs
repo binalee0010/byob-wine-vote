@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 const compiled = await build({ entryPoints: [fileURLToPath(new URL('../worker/workspaces.ts', import.meta.url))], bundle: true, write: false,
@@ -71,6 +71,33 @@ test('workspace provisioning preserves owner schema and rows, namespaces all con
     assert.equal(sqlite.prepare('SELECT id FROM participants').get().id, 'owner-person');
     assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(sqlite.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+  } finally { sqlite.close(); }
+});
+
+test('fresh and lazily upgraded member tables, indexes and triggers match the installed poll schema', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const folder = new URL('../migrations/', import.meta.url);
+    const db = d1(sqlite);
+    const fresh = { slug: 'fresh', namespace: 'm_' + 'c'.repeat(32) };
+    const older = { slug: 'older', namespace: 'm_' + 'd'.repeat(32) };
+    const schema = prefix => sqlite.prepare("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name").all()
+      .filter(row => row.name.startsWith(prefix) && !/^(?:member|owner_|poll_public_links)/.test(row.name))
+      .map(row => row.sql.replaceAll(prefix, '').replace(/\s+/g, ' ').trim());
+    for (const file of (await readdir(folder)).filter(name => name.endsWith('.sql')).sort()) {
+      const sql = await readFile(new URL(file, folder), 'utf8');
+      sqlite.exec(sql);
+    }
+    const expected = schema('');
+    sqlite.exec(workspaceSql(await readFile(new URL('0001_initial.sql', folder), 'utf8'), older.namespace));
+    const old = workspaceDatabase(db, older);
+    await old.prepare("INSERT INTO candidates VALUES('wine',1,'Original','','','old-request')").run();
+    for (const poll of [fresh, older]) {
+      await ensureWorkspace({ DB: db }, poll);
+      assert.deepEqual(schema(poll.namespace + '_'), expected);
+    }
+    assert.deepEqual(await old.prepare('SELECT name,description FROM candidates').first(), { name: 'Original', description: '' });
+    assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(), []);
   } finally { sqlite.close(); }
 });
 

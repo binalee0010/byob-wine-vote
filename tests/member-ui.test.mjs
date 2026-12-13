@@ -619,8 +619,40 @@ test('poll list opens independent polls and creates once with a stable retry req
   } finally { app.close(); restore(); }
 });
 
+test('confirmed removal restores focus on the next frame only if the user has not moved it', async () => {
+  const restore = environment();
+  try {
+    for (const delayed of [false, true]) for (const moved of [false, true]) {
+      const frames = [], heading = {}, other = {};
+      window.requestAnimationFrame = fn => frames.push(fn);
+      document.body = {}; document.activeElement = document.body;
+      document.getElementById = id => {
+        assert.equal(id, 'registered-wines-heading');
+        return { focus() { document.activeElement = heading; } };
+      };
+      const dialog = mount(() => uploadApi.DestructiveAction({
+        label: '삭제', request: { title: '와인 삭제', method: 'DELETE' }, busy: false,
+        action: async () => true, focusFallback: 'registered-wines-heading',
+      }));
+      const trigger = button(dialog.render(), '삭제');
+      const target = { isConnected: true, focus() { document.activeElement = target; } };
+      trigger.props.ref.current = target;
+      trigger.props.onClick();
+      await nodes(dialog.render()).find(node => node.type === 'form').props.onSubmit({ preventDefault });
+      if (delayed) {
+        dialog.render(); assert.equal(document.activeElement, target);
+      } else trigger.props.ref.current = null;
+      dialog.close();
+      assert.equal(frames.length, 1); assert.notEqual(document.activeElement, heading);
+      document.activeElement = moved ? other : document.body;
+      frames[0](); assert.equal(document.activeElement, moved ? other : heading);
+    }
+  } finally { restore(); }
+});
+
 test('selected poll deletion confirms its title, retries failures and returns to the list only for a matching acknowledgement', async () => {
   const restore = environment(); const requests = [];
+  window.requestAnimationFrame = () => {};
   const isolated = await import('data:text/javascript;base64,' + Buffer.from(uploadBundle.outputFiles[0].text).toString('base64') + '#poll-deletion');
   const state = { event: { title: '삭제할 와인 모임' }, participantUrl: 'https://vote.example/v/managed-poll', activities: [{ id: 'byob', title: '선택', revision: 1, started: false, status: 'waiting', published: false, resultsLocked: false, resultVisibility: 'private' }], participants: [], submittedCount: 0, rosterRevision: 1, candidates: [], photoCleanupPending: 0 };
   let deletes = 0; let progress; let confirmation;
@@ -631,7 +663,7 @@ test('selected poll deletion confirms its title, retries failures and returns to
     if (init.method === 'GET') { assert.equal(path, '/v/managed-poll/api/admin/state'); return Response.json(state); }
     assert.equal(path, '/api/members/polls/managed-poll'); assert.equal(init.method, 'DELETE');
     assert.equal(init.headers['X-Member-CSRF'], 'delete-csrf'); assert.equal(init.credentials, 'same-origin');
-    assert.deepEqual(JSON.parse(init.body), { confirm: 'delete-poll' });
+    assert.deepEqual(JSON.parse(init.body), { confirm: 'delete-poll', expectedRevision: 1, expectedStatus: 'waiting' });
     deletes++;
     return deletes === 1 ? Response.json({ error: '삭제 실패' }, { status: 503 }) : Response.json({ ok: true, slug: deletes === 2 ? 'other-poll' : 'managed-poll' });
   };
@@ -643,6 +675,7 @@ test('selected poll deletion confirms its title, retries failures and returns to
     const progressNode = named(adminTree, 'Progress'); progress = mount(() => isolated.Progress(progressNode.props));
     const progressTree = progress.render(); const controls = nodes(progressTree).filter(node => node.type?.name === 'DestructiveAction');
     const deletion = controls.find(node => node.props.label === '투표 삭제'); assert.ok(deletion);
+    assert.equal(deletion.props.focusFallback, 'activity-progress-heading');
     assert.equal(controls.at(-1), deletion); assert.ok(deletion.props.request.title.includes('‘삭제할 와인 모임’'));
     assert.equal(deletion.props.request.phrase, '투표 삭제'); assert.match(deletion.props.request.description, /되돌릴 수 없습니다/); assert.doesNotMatch(deletion.props.request.description, /진행 중/);
     const openProgress = mount(() => isolated.Progress({ ...progressNode.props, state: { ...state, activities: [{ ...state.activities[0], status: 'open', started: true }] } }));
@@ -699,6 +732,80 @@ test('unsaved settings ask before leaving until they are saved, cancelled or the
     assert.equal(await deletion.props.action(deletion.props.request.path, 'DELETE', deletion.props.request.body, { error: message => assert.fail(message), success: '' }), true);
     assert.deepEqual(left, [['/admin', false]], 'the deleted poll is left without the browser asking about its unsaved settings');
   } finally { await settle(); progress.close(); app.close(); isolated.setMemberCsrfToken(null); restore(); }
+});
+
+test('draft wine registrations and both name editors independently block starting and leaving until clean', async () => {
+  const restore = environment(), guards = new Set();
+  window.addEventListener = (type, fn) => { if (type === 'beforeunload') guards.add(fn); };
+  window.removeEventListener = (type, fn) => { if (type === 'beforeunload') guards.delete(fn); };
+  const wine = { id: 'a', name: '와인 01', number: 1, photoUrl: null };
+  const state = { event: { title: '모임' }, activities: [{ id: 'byob', title: '투표', status: 'waiting', revision: 1, started: false, resultVisibility: 'private' }], candidates: [wine], byobResults: [{ ...wine, candidateId: 'a', points: 0, rank: 1 }], participants: [], submittedCount: 0 };
+  globalThis.fetch = async () => Response.json(state);
+  const app = mount(() => uploadApi.Admin()), child = name => {
+    let node;
+    const screen = mount(() => node.type(node.props));
+    return { render() { node = named(app.render(), name); return screen.render(); }, close: screen.close };
+  };
+  const progress = child('Progress'), candidates = child('Candidates'), results = child('RankedResponses');
+  const check = dirty => {
+    const control = named(progress.render(), 'ActivityControl');
+    const start = nodes(control.type(control.props)).find(node => node.type?.name === 'DestructiveAction' && node.props.label === '시작');
+    assert.equal(start.props.disabled, dirty); assert.equal(guards.size, Number(dirty));
+    if (dirty) assert.match(JSON.stringify(control.type(control.props)), /저장하지 않은 와인/);
+  };
+  let candidateInput, resultInput;
+  const type = (field, value) => { field.render().props.onChange({ target: { value } }); field.render(); };
+  try {
+    app.render(); await settle(); check(false);
+    const register = value => { nodes(candidates.render()).find(node => node.type === 'textarea').props.onChange({ target: { value } }); candidates.render(); };
+    register('새 와인'); check(true);
+    const input = named(candidates.render(), 'ServerTextInput');
+    let serverValue = wine.name;
+    candidateInput = mount(() => input.type({ ...input.props, serverValue }));
+    type(candidateInput, ''); register(''); check(true);
+    button(results.render(), '와인 이름 수정').props.onClick();
+    const editor = named(results.render(), 'RankedResultList').props.nameEditor(state.byobResults[0]);
+    resultInput = mount(() => editor.type(editor.props));
+    type(resultInput, '다른 이름'); type(candidateInput, wine.name); check(true);
+    button(results.render(), '수정 취소').props.onClick(); resultInput.close(); resultInput = undefined; check(false);
+    type(candidateInput, ' 리슬링 Ａ '); check(true);
+    for (serverValue of ['리슬링 A', '결과 탭에서 변경']) {
+      candidateInput.render(); assert.equal(candidateInput.render().props.value, serverValue); check(false);
+    }
+    type(candidateInput, '로컬 수정'); serverValue = '외부 수정'; candidateInput.render();
+    assert.equal(candidateInput.render().props.value, '로컬 수정'); check(true);
+    type(candidateInput, '저장 전'); check(true); candidateInput.close(); candidateInput = undefined; check(false);
+    const requests = [];
+    globalThis.fetch = async (_, init) => {
+      if (init.method !== 'POST') return Response.json(state);
+      const { name, requestId } = JSON.parse(init.body); requests.push({ name, requestId });
+      return name === '이전 회차' || requests.length === 2 || requests.length === 3
+        ? Response.json({ error: '등록 실패' }, { status: 503 }) : Response.json({ candidate: { id: requestId, name } });
+    };
+    const submitNames = async names => {
+      register(names);
+      nodes(candidates.render()).find(node => node.props.className === 'wine-name-form').props.onSubmit({ preventDefault });
+      candidates.render(); check(true);
+      await settle(); candidates.render(); check(true);
+    };
+    await submitNames('성공\n폐기\n재시도');
+    const action = label => nodes(candidates.render()).find(node => node.props['aria-label'] === label);
+    let frame, focused;
+    window.requestAnimationFrame = fn => { frame = fn; };
+    document.getElementById = id => ({ focus() { focused = id; } });
+    document.activeElement = action('폐기 등록 실패 목록에서 버리기');
+    document.activeElement.props.onClick({ currentTarget: document.activeElement }); candidates.render(); check(true);
+    document.activeElement = document.body = {}; frame();
+    assert.equal(focused, 'registered-wines-heading');
+    assert.equal(action('폐기 다시 시도'), undefined);
+    action('재시도 다시 시도').props.onClick(); candidates.render(); check(true);
+    await settle(); candidates.render(); check(false);
+    assert.equal(requests.length, 4); assert.deepEqual(requests[3], requests[2]);
+    await submitNames('이전 회차');
+    state.activities[0].revision++;
+    await named(app.render(), 'Candidates').props.refresh(); candidates.render(); check(false);
+    assert.equal(action('이전 회차 다시 시도'), undefined);
+  } finally { resultInput?.close(); candidateInput?.close(); results.close(); candidates.close(); progress.close(); app.close(); restore(); }
 });
 
 test('standalone poll administration does not offer member poll deletion', async () => {
@@ -966,8 +1073,9 @@ test('submission status is read-only and aggregate controls use server counts wi
       assert.ok(recordReset.props.request.description.includes('와인과 사진, 투표 정보와 참가 링크는 유지'));
       assert.ok(recordReset.props.request.description.includes('이름을 다시 입력'));
       assert.ok(recordReset.props.request.success.includes('투표 기록을 초기화'));
-      assert.deepEqual(recordReset.props.request.body, { confirm: 'reset', expectedRevision: 1 });
+      assert.deepEqual(recordReset.props.request.body, { confirm: 'reset', expectedRevision: 1, expectedRosterRevision: 7, expectedSubmittedCount: 1 });
       const reset = nodes(progressTree).find(node => node.type?.name === 'DestructiveAction' && node.props.label === '투표 전체 초기화'); assert.ok(reset.props.request.description.includes('이 투표의 제출·미제출 참가 기록과 참가 세션'));
+      assert.equal(reset.props.focusFallback, 'activity-progress-heading');
       assert.equal(reset.props.request.phrase, '투표 전체 초기화');
       assert.equal(reset.props.request.body.expectedRosterRevision, 7);
       assert.ok(!JSON.stringify(progressTree).includes('이전에 저장된 기록'));

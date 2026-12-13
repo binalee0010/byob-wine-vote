@@ -48,6 +48,20 @@ async function sendNotice(env: MailEnv, notice: Notice) {
   } finally { mailer.close(); }
 }
 
+export async function sendSignupDecision(env: MailEnv, email: string, decision: 'approved' | 'rejected') {
+  if (/[\s,;:<>"()\\]/.test(email)) throw new Error('Invalid mail recipient');
+  const { origin, smtp } = mailConfiguration(env), mailer = transport(smtp);
+  try {
+    const result = await mailer.sendMail({
+      from: smtp.from, to: email, subject: '와인 인기투표 가입 신청 결과',
+      text: decision === 'approved'
+        ? `가입 신청이 승인되었습니다. 아래 주소에서 로그인해 주세요.\n${new URL('/admin', origin).href}`
+        : '와인 인기투표 가입 신청이 거절되었습니다.'
+    });
+    if (result.accepted.length !== 1 || result.rejected.length) throw new Error('Mail was not accepted');
+  } finally { mailer.close(); }
+}
+
 export async function sendPasswordReset(env: MailEnv, notice: { email: string; token: string }) {
   const { origin, smtp } = mailConfiguration(env), mailer = transport(smtp);
   try {

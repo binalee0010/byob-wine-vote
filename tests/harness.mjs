@@ -8,7 +8,7 @@ export const TEST_PASSWORD = 'Synthetic-test-password-2026!';
 const defaultPasswordHash = await hashPassword(TEST_PASSWORD);
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 
-export async function createApp({ publicOrigin, persist = false, persistenceRoot, passwordHash = defaultPasswordHash, legacy = false, bindings = {} } = {}) {
+export async function createApp({ publicOrigin, persist = false, persistenceRoot, passwordHash = defaultPasswordHash, legacy = false, legacyFixture, bindings = {} } = {}) {
   const result = await build({ absWorkingDir: projectRoot, entryPoints: ['worker/index.ts'], bundle: true, write: false,
     format: 'esm', platform: 'neutral', target: 'es2022', external: ['node:*'], loader: { '.sql': 'text' } });
   const mf = new Miniflare({ ...convertV4MiniflareOptions({ name: 'byob-test',
@@ -21,16 +21,16 @@ export async function createApp({ publicOrigin, persist = false, persistenceRoot
   try {
     const db = await mf.getD1Database('DB');
     if (!await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='event'").first()) {
-      const folder = new URL(legacy ? './fixtures/legacy/' : '../migrations/', import.meta.url);
-      for (const file of (await readdir(folder)).filter(name => name.endsWith('.sql')).sort()) {
-        const schema = await readFile(new URL(file, folder), 'utf8');
-        for (const statement of schema.replace(/^\uFEFF/, '').split(/;\s*(?:\r?\n|$)/).map(s => s.trim()).filter(Boolean)) {
-          await db.prepare(statement).run();
+      for (const path of legacy ? ['./fixtures/legacy/', '../migrations-existing/'] : ['../migrations/']) {
+        const folder = new URL(path, import.meta.url);
+        const files = (await readdir(folder)).filter(name => name.endsWith('.sql')).sort();
+        if (path === './fixtures/legacy/' && legacyFixture) files.push(legacyFixture);
+        for (const file of files) {
+          const schema = await readFile(new URL(file, folder), 'utf8');
+          for (const statement of schema.replace(/^\uFEFF/, '').split(/;\s*(?:\r?\n|$)/).map(s => s.trim()).filter(Boolean)) {
+            await db.prepare(statement).run();
+          }
         }
-      }
-      if (legacy) for (const file of ['0004_candidate_description.sql','0005_member_polls.sql','0006_participant_entries.sql','0007_poll_deletion.sql','0008_event_memo.sql','0009_result_audience.sql','0010_owner_poll_link.sql','0011_candidate_photo_replace.sql','0012_poll_public_links.sql','0013_candidate_order.sql']) {
-        const schema=await readFile(new URL(`../migrations/${file}`,import.meta.url),'utf8');
-        for(const statement of schema.split(/;\s*(?:\r?\n|$)/).map(s=>s.trim()).filter(Boolean))await db.prepare(statement).run();
       }
     }
     return { mf, db };

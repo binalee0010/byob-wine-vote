@@ -1,9 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { existingConfig } from '../scripts/deploy-existing.mjs';
+import { readFileSync, readdirSync } from 'node:fs';
+import { checkMigrationHistory, existingConfig } from '../scripts/deploy-existing.mjs';
 
 const base = JSON.parse(readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8'));
+test('existing deploy requires every additive migration and a readable successful D1 result', () => {
+  const files = readdirSync(new URL('../migrations-existing/', import.meta.url));
+  const applied = files.filter(file => file.endsWith('.sql')).map(name => ({ name }));
+  const history = (results, success = true) => ({ status: 0, stdout: JSON.stringify([{ results, success }]) });
+  checkMigrationHistory(files, history([{ name: 'old.sql' }, ...applied]));
+  assert.throws(() => checkMigrationHistory(files, history(applied.slice(1))), error => error.message.includes(applied[0].name) && /manually applied SQL/.test(error.message));
+  for (const child of [{ ...history(applied), status: 1 }, { status: 0, stdout: 'invalid' }, history(applied, false), history(null), history([{}])])
+    assert.throws(() => checkMigrationHistory(files, child), /Cannot verify.*build token.*wrangler d1 execute --remote/);
+  assert.throws(() => checkMigrationHistory([], history(applied)), /Cannot verify/);
+});
 const settings = {
   workerName: 'synthetic-worker', accountId: 'a'.repeat(32), databaseName: 'synthetic-db',
   databaseId: '01234567-89ab-cdef-0123-456789abcdef', bucketName: 'synthetic-photos',

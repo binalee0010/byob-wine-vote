@@ -46,6 +46,25 @@ test('results save changed names once with the existing identity and revision, r
   }finally{input?.close();app.close();globalThis.FormData=NativeFormData;restore()}
 });
 
+test('only closed host results copy CSV, escaping names and excluding participant data',async()=>{
+  const restore=environment(),previous=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+  const state=liveState('waiting'),copied=[];
+  Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>copied.push(text)}});
+  const app=mount(()=>RankedResponses({state,action:async()=>true,busy:false}));
+  try{
+    state.participants=[{name:'Private voter'}];
+    for(const status of ['waiting','open']){state.activities[0].status=status;assert.equal(button(app.render(),'결과 복사 (CSV)'),undefined);}
+    state.activities[0].status='closed';state.byobResults[0].name='A, "B"';
+    const copy=()=>button(app.render(),'결과 복사 (CSV)').props.onClick();
+    await copy();assert.equal(copied[0],'순위,와인 번호,와인 이름,득표수\r\n1,1,"A, ""B""",3');
+    const {votes,...wine}=state.byobResults[0];state.byobResults=[{...wine,points:0,name:'+와인'}];
+    await copy();assert.equal(copied[1],`순위,와인 번호,와인 이름,총점\r\n–,1,"'+와인",0`);
+    navigator.clipboard.writeText=async()=>{throw new Error('blocked')};
+    await copy();assert.match(JSON.stringify(app.render()),/클립보드 권한/);
+    button(app.render(),'와인 이름 수정').props.onClick();assert.equal(button(app.render(),'결과 복사 (CSV)'),undefined);
+  }finally{app.close();if(previous)Object.defineProperty(navigator,'clipboard',previous);else delete navigator.clipboard;restore()}
+});
+
 test('the progress page includes submissions and each poll has its own results',async()=>{
   const restore=environment();const previousLocation=globalThis.location;globalThis.location={origin:'https://vote.test',pathname:'/admin/p/one'};
   const state=liveState('closed'),requests=[];globalThis.fetch=async path=>{requests.push(path);return Response.json(state)};

@@ -1,7 +1,7 @@
 import type { Env } from './index';
-import { legacyAdminCredential, memberAdminSession, revokeWorkspaceAdmin, revokeWorkspaceAdmins } from './index';
+import { credentialVersion, memberAdminSession, revokeWorkspaceAdmin, revokeWorkspaceAdmins } from './index';
 import { ensureWorkspace, type Workspace } from './workspaces';
-import { retryPendingNotices } from './signup-mail';
+import { retryPendingNotices, sendSignupDecision } from './signup-mail';
 import { confirmPasswordReset, PasswordResetError, requestPasswordReset } from './password-reset';
 import { memberPolls } from './polls';
 import { deleteMemberPoll } from './poll-deletion';
@@ -10,7 +10,7 @@ import { publicAliasPattern } from './public-links';
 type MemberRow = { id:string; email:string; role:'owner'|'member'; status:'pending'|'approved'|'rejected'; workspace_slug:string; namespace:string|null; password_hash:string|null; credential_version:string|null; created_at:number; reviewed_at:number|null };
 export type MemberSession = { id:string; email:string; role:MemberRow['role']; status:MemberRow['status']; workspaceSlug:string; publicWorkspaceSlug?:string; namespace:string|null; csrfToken:string; tokenHash:string; credentialVersion:string };
 const cookieName='__Host-byob_member', seconds=12*3600;
-class MemberError extends Error { constructor(public status:number,message:string,public code='invalid_request'){super(message);} }
+export class MemberError extends Error { constructor(public status:number,message:string,public code='invalid_request'){super(message);} }
 function fail(status:number,message:string,code?:string):never { throw new MemberError(status,message,code); }
 const json=(data:unknown,status=200,headers?:HeadersInit)=>Response.json(data,{status,headers:{'Cache-Control':'no-store',...Object.fromEntries(new Headers(headers))}});
 const token=()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),v=>v.toString(16).padStart(2,'0')).join('');
@@ -95,9 +95,9 @@ export async function getMemberSession(request:Request,env:Env):Promise<MemberSe
   if(env.MEMBER_DB)env={...env,DB:env.MEMBER_DB,WORKSPACE:undefined};
   const value=cookie(request);if(!/^[a-f0-9]{64}$/.test(value))return null;
   const configuredOwner=ownerEmail(env),tokenHash=await digest(value);
-  const row=await env.DB.prepare('SELECT m.*,s.csrf_token,s.credential_version AS session_version FROM member_sessions s JOIN members m ON m.id=s.member_id WHERE s.token_hash=? AND s.expires_at>?').bind(tokenHash,Date.now()).first<MemberRow & {csrf_token:string;session_version:string}>();
+  const row=await env.DB.prepare('SELECT m.id,m.email,m.role,m.status,m.workspace_slug,m.namespace,m.credential_version,s.csrf_token,s.credential_version AS session_version FROM member_sessions s JOIN members m ON m.id=s.member_id WHERE s.token_hash=? AND s.expires_at>?').bind(tokenHash,Date.now()).first<MemberRow & {csrf_token:string;session_version:string}>();
   if(!row)return null;
-  const version=row.role==='owner'?(await legacyAdminCredential(env)).version:row.credential_version;
+  const version=row.role==='owner'?await credentialVersion(env):row.credential_version;
   if(row.session_version!==version || (row.role==='owner' && (row.email!==configuredOwner || row.status!=='approved')))return null;
   return {id:row.id,email:row.email,role:row.role,status:row.status,workspaceSlug:row.workspace_slug,...(row.role==='owner'?{publicWorkspaceSlug:await ownerPollSlug(env)}:{}),namespace:row.namespace,csrfToken:row.csrf_token,tokenHash,credentialVersion:row.session_version};
 }
@@ -177,14 +177,18 @@ async function changePassword(request:Request,env:Env,member:MemberSession) {
   const headers=new Headers({'Set-Cookie':sessionCookie('',0)});headers.append('Set-Cookie',await revokeWorkspaceAdmin(request,env,workspace(member)));
   return new Response(JSON.stringify({ok:true}),{headers:new Headers([...headers,['Content-Type','application/json'],['Cache-Control','no-store']])});
 }
-async function review(request:Request,env:Env,owner:MemberSession,id:string,decision:'approved'|'rejected') {
+async function review(request:Request,env:Env,owner:MemberSession,id:string,decision:'approved'|'rejected',ctx?:ExecutionContext) {
   // Suspending or restoring names the status the owner saw; a bare request still decides pending sign-ups only.
   const from=(await body(request)).expectedStatus??'pending';
   if(from!=='pending' && from!==(decision==='approved'?'rejected':'approved'))fail(400,'회원 상태를 확인해 주세요.');
   if(!/^[a-f0-9]{32}$/.test(id))fail(404,'가입 신청을 찾을 수 없습니다.','not_found');
   // The member_reject_revoke trigger signs a rejected or suspended member out.
-  const changed=await env.DB.prepare(`UPDATE members SET status=?,reviewed_at=? WHERE id=? AND role='member' AND status=? AND EXISTS(SELECT 1 FROM member_sessions s JOIN members o ON o.id=s.member_id JOIN admin_credentials a ON a.id=1 WHERE s.token_hash=? AND o.id='owner' AND o.role='owner' AND o.status='approved' AND o.email=? AND s.expires_at>? AND s.credential_version=a.version) RETURNING workspace_slug,namespace`).bind(decision,Date.now(),id,from,owner.tokenHash,ownerEmail(env),Date.now()).first<{workspace_slug:string;namespace:string}>();
+  const changed=await env.DB.prepare(`UPDATE members SET status=?,reviewed_at=? WHERE id=? AND role='member' AND status=? AND EXISTS(SELECT 1 FROM member_sessions s JOIN members o ON o.id=s.member_id JOIN admin_credentials a ON a.id=1 WHERE s.token_hash=? AND o.id='owner' AND o.role='owner' AND o.status='approved' AND o.email=? AND s.expires_at>? AND s.credential_version=a.version) RETURNING workspace_slug,namespace,email`).bind(decision,Date.now(),id,from,owner.tokenHash,ownerEmail(env),Date.now()).first<{workspace_slug:string;namespace:string;email:string}>();
   if(!changed)fail(409,'이미 처리되었거나 세션이 변경되었습니다. 화면을 새로 고쳐 주세요.','request_changed');
+  if(from==='pending' && env.SMTP_CONFIG) {
+    const notice=sendSignupDecision(env,changed.email,decision).catch(()=>console.error('signup_decision_mail_failed'));
+    if(ctx)ctx.waitUntil(notice);else await notice;
+  }
   if(decision==='approved')await ensureWorkspace(env,{slug:changed.workspace_slug,namespace:changed.namespace});
   return json({ok:true});
 }
@@ -234,7 +238,7 @@ export async function handleMemberRequest(request:Request,env:Env,ctx?:Execution
       return json({requests:result.results.map(row=>({id:row.id,email:row.email,status:row.status,createdAt:new Date(row.created_at).toISOString(),reviewedAt:row.reviewed_at===null?null:new Date(row.reviewed_at).toISOString()}))});
     }
     const match=/^\/api\/members\/requests\/([^/]+)\/(approve|reject)$/.exec(path);
-    if(match && method==='POST')return await review(request,env,member,match[1],match[2]==='approve'?'approved':'rejected');
+    if(match && method==='POST')return await review(request,env,member,match[1],match[2]==='approve'?'approved':'rejected',ctx);
     return json({error:'요청을 찾을 수 없습니다.',code:'not_found'},404);
   } catch(error) {
     if(error instanceof MemberError || error instanceof PasswordResetError)return json({error:error.message,code:error.code},error.status);

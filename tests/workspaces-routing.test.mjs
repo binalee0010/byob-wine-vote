@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { build } from 'esbuild';
 import { client, createApp, TEST_PASSWORD, photo, PNG } from './harness.mjs';
 import { hashPassword } from '../scripts/password.mjs';
@@ -9,7 +8,7 @@ import { hashPassword } from '../scripts/password.mjs';
 const bindings = { SUPERADMIN_EMAIL: 'superadmin@example.test' };
 const digest = value => createHash('sha256').update(value).digest('hex');
 const memberPassword = 'Synthetic-member-password!';
-const expected = state => ({ expectedRevision: state.activities[0].revision, expectedRosterRevision: state.rosterRevision });
+const expected = state => ({ expectedRevision: state.activities[0].revision, expectedRosterRevision: state.rosterRevision, expectedCandidateCount: state.candidates.length, expectedSubmittedCount: state.submittedCount });
 function memberClient(mf) {
   const request = client(mf); let csrf = '';
   return async (path, method = 'GET', data, options = {}) => {
@@ -101,7 +100,7 @@ test('approved members isolate ballots, photos, admin routes, live results, rese
     assert.deepEqual((await state(b)).answers.byob, [{participantId:pb.body.participant.id}]);
     assert.equal((await anonymous(pathA + `/photos/${cb.body.candidate.id}`)).status, 404);
     assert.equal((await anonymous(cb.body.candidate.photoUrl)).status, 200);
-    assert.equal((await a('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0 })).status, 200);
+    assert.equal((await a('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0, expectedResultVisibility: 'private' })).status, 200);
     assert.equal((await a('/api/admin/history', 'POST', expected(await state(a)))).status, 404);
     const beforeB = await state(b), beforeOwner = await state(owner);
     assert.equal((await a('/api/admin/reset-all', 'POST', { ...expected(await state(a)), confirm: 'reset-all' })).status, 200);
@@ -156,9 +155,6 @@ test('legacy owner tables, existing participant cookie, credentials, archives an
   const legacyCookies = { ADMIN_SESSION_COOKIE: '__Host-existing_admin', PARTICIPANT_SESSION_COOKIE: '__Host-existing_participant' };
   const local = await createApp({ legacy: true, passwordHash, bindings: { ...bindings, ...legacyCookies } });
   try {
-    // Apply only the additive membership migration to the prior production-style schema.
-    const migration = await readFile(new URL('../migrations/0002_members.sql', import.meta.url), 'utf8');
-    for (const sql of migration.split(/;\s*(?:\r?\n|$)/).map(s => s.trim()).filter(Boolean)) await local.db.prepare(sql).run();
     const version = 'preserved-existing-version', oldAdmin = '1'.repeat(64), oldPerson = '2'.repeat(64);
     const snapshot = { title: 'Preserved event', activityTitle: 'Preserved vote', startedAt: '2026-01-01', votingMethod: 'full', rankPoints: [3, 1], ballotCount: 1,
       rows: [{ id: 'old-wine', number: 1, name: 'Preserved wine', object_key: 'candidates/old-photo', content_type: 'image/png', score: 1 }] };

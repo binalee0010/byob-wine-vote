@@ -12,7 +12,7 @@ for (const legacy of [false, true]) test(`retired archive CRUD and photo routes 
     assert.equal(uploaded.status, 200); const candidate = uploaded.body.candidate;
     assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'open', revision: 0 })).status, 200);
     assert.equal((await person('/api/activities/byob/answer', 'PUT', { ranking: [candidate.id], revision: 0 })).status, 200);
-    assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0 })).status, 200);
+    assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'close', revision: 0, expectedResultVisibility: 'private' })).status, 200);
     await local.db.prepare("INSERT INTO vote_history VALUES('existing-history',0,'today',?)").bind(JSON.stringify({ rows: [{ id: candidate.id, object_key: 'existing-photo', score: 1 }] })).run();
     const tables = ['event', 'activities', 'participants', 'answers', 'candidates', 'vote_history'];
     const dump = async () => Object.fromEntries(await Promise.all(tables.map(async table => [table, (await local.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results])));

@@ -2,7 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import type { Activity, AdminSettingsPatch, AdminState, CandidateOrder, VotingMethod } from './api';
 import { positiveInteger } from './format';
 
-export function syncedDraft(draft: string, previous: string, next: string) { return draft === previous ? next : draft; }
+export function candidateNameValue(input: string, saved: string) { return input === saved ? saved : input.normalize('NFKC').trim(); }
+export function syncedDraft(draft: string, previous: string, next: string) {
+  const name = candidateNameValue(draft, previous);
+  return name === previous || name === next ? next : draft;
+}
 export function useServerDraft(serverValue: string) {
   const [draft, setDraft] = useState(serverValue);
   const previous = useRef(serverValue);
@@ -62,7 +66,7 @@ export function candidateNameChanges(candidates: { id: string; name: string }[],
   return candidates.flatMap(candidate => {
     const input = fields.get(candidate.id);
     if (typeof input !== 'string') return [];
-    const name = input === candidate.name ? candidate.name : input.normalize('NFKC').trim();
+    const name = candidateNameValue(input, candidate.name);
     return name === candidate.name ? [] : [{ id: candidate.id, name }];
   });
 }
@@ -157,7 +161,8 @@ export function progressSettingsUpdate(state: SettingsState, server: Record<stri
     if (title === undefined && votingMethod === undefined && candidateOrder === undefined && rankPoints === undefined && resultVisibility === undefined) return [];
     return [{
       id: activity.id, revision: activity.revision, title,
-      votingMethod, ...(candidateOrder ? { candidateOrder } : {}), ...(rankPoints ? { rankPoints } : {}), ...(resultVisibility ? { resultVisibility } : {}),
+      votingMethod, ...(candidateOrder ? { candidateOrder } : {}), ...(rankPoints ? { rankPoints } : {}),
+      ...(resultVisibility ? { resultVisibility, expectedStatus: activity.status, expectedResultVisibility: activity.resultVisibility } : {}),
     }];
   });
   if (activities.length) patch.activities = activities;

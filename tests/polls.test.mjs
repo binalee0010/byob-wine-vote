@@ -27,7 +27,7 @@ async function approved(owner,member,email) {
 }
 const base=slug=>`/v/${slug}/api`;
 async function state(api,slug){const response=await api(`${base(slug)}/admin/state`);assert.equal(response.status,200,JSON.stringify(response.body));return response.body;}
-const expectation=state=>({expectedRevision:state.activities[0].revision,expectedRosterRevision:state.rosterRevision});
+const expectation=state=>({expectedRevision:state.activities[0].revision,expectedRosterRevision:state.rosterRevision,expectedCandidateCount:state.candidates.length,expectedSubmittedCount:state.submittedCount});
 
 test('two permanent polls isolate participants, ballots, photos, settings, live results, reset and member authorization',async()=>{
   const local=await createApp({bindings});
@@ -78,7 +78,7 @@ test('two permanent polls isolate participants, ballots, photos, settings, live 
       const upload=await member(`${base(poll.slug)}/admin/candidates`,'POST',form);assert.equal(upload.status,200);candidates.push(upload.body.candidate);
       assert.equal(upload.body.candidate.description,`Information ${index}`);
       assert.equal((await anon(`${base(publicSlugs.get(poll.slug))}/photos/${upload.body.candidate.id}`)).status,403);
-      assert.equal((await member(`${base(poll.slug)}/admin/settings`,'PATCH',{activities:[{id:'byob',revision:0,votingMethod:'winner',resultVisibility:'public',candidateOrder:index===0?'random':'registered'}]})).status,200);
+      assert.equal((await member(`${base(poll.slug)}/admin/settings`,'PATCH',{activities:[{id:'byob',revision:0,votingMethod:'winner',resultVisibility:'public',expectedStatus:'waiting',expectedResultVisibility:'private',candidateOrder:index===0?'random':'registered'}]})).status,200);
       assert.equal((await state(member,poll.slug)).activities[0].candidateOrder,index===0?'random':'registered');
       assert.equal((await member(`${base(poll.slug)}/admin/activities/byob/state`,'POST',{action:'open',revision:0})).status,200);
     }
@@ -98,14 +98,14 @@ test('two permanent polls isolate participants, ballots, photos, settings, live 
     assert.equal((await person(`${base(first.slug)}/bootstrap`)).body.participant.name,'Person 0');
     assert.equal((await person(`${base(second.slug)}/bootstrap`)).body.participant.name,'Person 1');
     assert.equal((await anon(`${base(second.slug)}/photos/${candidates[0].id}`)).status,404);
-    for(const poll of [first,second])assert.equal((await member(`${base(poll.slug)}/admin/activities/byob/state`,'POST',{action:'close',revision:0})).status,200);
+    for(const poll of [first,second])assert.equal((await member(`${base(poll.slug)}/admin/activities/byob/state`,'POST',{action:'close',revision:0,expectedResultVisibility:'public'})).status,200);
     for(const [index,poll] of [first,second].entries()){
       const publicResult=await anon(`${base(publicSlugs.get(poll.slug))}/results/byob`);assert.equal(publicResult.status,200);
       assert.deepEqual(publicResult.body.rows.map(row=>[row.candidateId,row.votes,row.rank]),[[candidates[index].id,1,1]]);
       assert.equal((await anon(`${base(publicSlugs.get(poll.slug))}/photos/${candidates[index].id}`)).status,200);
     }
     const firstPublic=base(publicSlugs.get(first.slug));
-    assert.equal((await member(firstPublic+'/admin/settings','PATCH',{activities:[{id:'byob',revision:0,resultVisibility:'participants'}]})).status,200);
+    assert.equal((await member(firstPublic+'/admin/settings','PATCH',{activities:[{id:'byob',revision:0,resultVisibility:'participants',expectedStatus:'closed',expectedResultVisibility:'public'}]})).status,200);
     assert.equal((await anon(firstPublic+'/results/byob')).status,403);assert.equal((await person(firstPublic+'/results/byob')).status,200);
     assert.equal((await client(local.mf)(firstPublic+'/session','POST',{name:'Never entered'})).status,403);
     assert.equal((await client(local.mf)(firstPublic+'/session','POST',{name:'Person 0'})).body.participant.id,joined.body.participant.id);
@@ -113,7 +113,7 @@ test('two permanent polls isolate participants, ballots, photos, settings, live 
     assert.equal((await other(`${base(first.slug)}/admin/settings`,'PATCH',{activities:[{id:'byob',revision:0,candidateOrder:'registered'}]})).status,403);
     const beforeFirst=await state(member,first.slug);
     assert.equal((await other(`${base(first.slug)}/admin/activities/byob/reset`,'POST',{confirm:'reset',expectedRevision:0})).status,403);
-    assert.equal((await member(`${firstPublic}/admin/activities/byob/reset`,'POST',{confirm:'reset',expectedRevision:0})).status,200);
+    assert.equal((await member(`${firstPublic}/admin/activities/byob/reset`,'POST',{confirm:'reset',expectedRevision:0,expectedRosterRevision:(await state(member,first.slug)).rosterRevision,expectedSubmittedCount:1})).status,200);
     const cleared=await state(member,first.slug);
     assert.deepEqual(cleared.participants,[]);assert.equal(cleared.submittedCount,0);assert.deepEqual(cleared.candidates,beforeFirst.candidates);
     assert.equal(cleared.participantUrl,beforeFirst.participantUrl);assert.deepEqual(cleared.event,beforeFirst.event);
@@ -268,10 +268,6 @@ test('fresh and existing poll migrations preserve original values, votes and arc
 for(const legacy of [false,true])test(`poll-list re-entry retains each poll's live results and optional private memo (${legacy?'existing':'fresh'})`,async()=>{
   const local=await createApp({bindings,legacy});
   try{
-    if(legacy)for(const file of ['0002_members.sql','0003_password_reset.sql']){
-      const migration=await readFile(new URL(`../migrations/${file}`,import.meta.url),'utf8');
-      for(const sql of migration.split(/;\s*(?:\r?\n|$)/).map(sql=>sql.trim()).filter(Boolean))await local.db.prepare(sql).run();
-    }
     const owner=memberClient(local.mf);await ownerLogin(owner);
     const poll=(await owner('/api/members/polls','POST',{title:'Retained poll',requestId:'retained-poll-request'})).body.poll;
     const other=(await owner('/api/members/polls','POST',{title:'Other poll',requestId:'other-poll-request'})).body.poll;
@@ -283,7 +279,7 @@ for(const legacy of [false,true])test(`poll-list re-entry retains each poll's li
     assert.equal((await owner(`${base(poll.slug)}/admin/activities/byob/state`,'POST',{action:'open',revision:0})).status,200);
     const person=client(local.mf);assert.equal((await person(`${base(poll.slug)}/session`,'POST',{name:'Participant'})).status,200);
     assert.equal((await person(`${base(poll.slug)}/activities/byob/answer`,'PUT',{ranking:[wine.id],revision:0})).status,200);
-    assert.equal((await owner(`${base(poll.slug)}/admin/activities/byob/state`,'POST',{action:'close',revision:0})).status,200);
+    assert.equal((await owner(`${base(poll.slug)}/admin/activities/byob/state`,'POST',{action:'close',revision:0,expectedResultVisibility:'private'})).status,200);
     const before=await state(owner,poll.slug);assert.equal(before.event.memo,memo);assert.equal(before.submittedCount,1);assert.equal(before.byobResults[0].votes,1);
     const listed=(await owner('/api/members/polls')).body.polls;assert.equal(listed.find(row=>row.slug===poll.slug).status,'closed');assert(listed.every(row=>!Object.hasOwn(row,'memo')));
     assert.equal(Object.hasOwn((await person(`${base(poll.slug)}/bootstrap`)).body.event,'memo'),false);
@@ -329,10 +325,10 @@ test('a new poll starts with its name as the vote question; retries, edits and o
     const title='가'.repeat(99)+'😀'+'나'.repeat(19);assert.equal(title.length,120);
     const long=(await member('/api/members/polls','POST',{title,requestId:'long-question-request'})).body.poll;
     assert.equal(await question(long.slug),'가'.repeat(99));assert.equal((await state(member,long.slug)).event.title,title);
-    assert.equal((await member(`${base(long.slug)}/admin/settings`,'PATCH',{activities:[{id:'byob',revision:0,title:await question(long.slug),resultVisibility:'public'}]})).status,200);
+    assert.equal((await member(`${base(long.slug)}/admin/settings`,'PATCH',{activities:[{id:'byob',revision:0,title:await question(long.slug),resultVisibility:'public',expectedStatus:'waiting',expectedResultVisibility:'private'}]})).status,200);
     // A member poll keeps its result audience through a wine registration reset.
     assert.equal((await member(`${base(long.slug)}/admin/candidates`,'POST',{name:'Draft wine',requestId:'draft-wine-request',revision:0})).status,200);
-    assert.equal((await member(`${base(long.slug)}/admin/candidates/reset`,'POST',{confirm:'reset-wines',revision:0})).body.revision,1);
+    assert.equal((await member(`${base(long.slug)}/admin/candidates/reset`,'POST',{confirm:'reset-wines',revision:0,expectedCandidateCount:1})).body.revision,1);
     const kept=(await state(member,long.slug)).activities[0];assert.equal(kept.resultVisibility,'public');assert.equal(kept.revision,1);
     // In-place renaming runs against the poll's own namespaced tables.
     const first=client(local.mf),second=client(local.mf);

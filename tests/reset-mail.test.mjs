@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
-import { createApp } from './harness.mjs';
+import { client, createApp, TEST_PASSWORD } from './harness.mjs';
 import { mailConfiguration } from '../worker/signup-mail.ts';
 
 const smtp = JSON.stringify({ secure: true, host: 'smtp.example.test', port: 465, user: 'synthetic', pass: 'synthetic', from: 'BYOB <noreply@example.test>' });
@@ -52,6 +52,53 @@ test('public requests send canonical fragment links via the existing secure SMTP
     assert.equal((await local.db.prepare('SELECT count(*) AS n FROM member_password_resets').first()).n, 2);
     assert.equal(globalThis.__resetMailClosed, 3);
   } finally {
+    delete globalThis.__resetMailMessages; delete globalThis.__resetMailOptions; delete globalThis.__resetMailFailure; delete globalThis.__resetMailClosed;
+    await local.mf.dispose();
+  }
+});
+
+test('only the first signup decision schedules a message, and mail failure leaves the decision intact', async () => {
+  const SUPERADMIN_EMAIL = 'owner@example.test';
+  const local = await createApp({ bindings: { SUPERADMIN_EMAIL } });
+  globalThis.__resetMailMessages = []; globalThis.__resetMailClosed = 0;
+  const logs = [], log = console.error;
+  try {
+    const env = { DB: local.db, SUPERADMIN_EMAIL, PUBLIC_ORIGIN: 'https://canonical.example.test', SMTP_CONFIG: smtp,
+      PASSWORD_VERIFIER: await local.mf.getDurableObjectNamespace('PASSWORD_VERIFIER') };
+    const owner = await client(local.mf)('/api/members/login', 'POST', { email: SUPERADMIN_EMAIL, password: TEST_PASSWORD });
+    const cookie = owner.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
+    const signup = async email => (await client(local.mf)('/api/members/signup', 'POST', { email, password: TEST_PASSWORD })).body.member.id;
+    const jobs = [];
+    const review = async (id, action, expectedStatus = 'pending') => worker.fetch(new Request(`https://vote.test/api/members/requests/${id}/${action}`, {
+      method: 'POST', headers: { Origin: 'https://vote.test', 'Content-Type': 'application/json', cookie, 'X-Member-CSRF': owner.body.csrfToken },
+      body: JSON.stringify({ expectedStatus })
+    }), env, { waitUntil: job => jobs.push(job) });
+    const first = await signup('first@example.test'), second = await signup('second@example.test');
+    assert.equal((await review(first, 'approve')).status, 200); await Promise.all(jobs);
+    const [accepted] = globalThis.__resetMailMessages;
+    assert.equal(accepted.to, 'first@example.test'); assert.ok(accepted.text.includes(env.PUBLIC_ORIGIN + '/admin'));
+    assert.equal((await review(first, 'approve')).status, 409);
+    assert.equal((await review(first, 'reject', 'approved')).status, 200);
+    assert.equal((await review(first, 'approve', 'rejected')).status, 200);
+    assert.equal(jobs.length, 1);
+    console.error = (...args) => logs.push(args); globalThis.__resetMailFailure = true;
+    assert.equal((await review(second, 'reject')).status, 200); await Promise.all(jobs);
+    assert.equal((await local.db.prepare('SELECT status FROM members WHERE id=?').bind(second).first()).status, 'rejected');
+    assert.equal(jobs.length, 2); assert.equal(globalThis.__resetMailMessages[1].to, 'second@example.test');
+    assert.match(globalThis.__resetMailMessages[1].text, /거절/); assert.deepEqual(logs, [['signup_decision_mail_failed']]);
+    globalThis.__resetMailFailure = false;
+    const third = await signup('third@example.test');
+    env.DB = { prepare(sql) {
+      if (sql.startsWith('SELECT 1 FROM sqlite_master')) throw new Error('Workspace initialization failed');
+      return local.db.prepare(sql);
+    } };
+    assert.equal((await review(third, 'approve')).status, 500); await Promise.all(jobs);
+    assert.equal(await local.db.prepare('SELECT status FROM members WHERE id=?').bind(third).first('status'), 'approved');
+    env.DB = local.db;
+    assert.equal((await review(third, 'approve')).status, 409);
+    assert.equal(jobs.length, 3); assert.equal(globalThis.__resetMailMessages[2].to, 'third@example.test');
+  } finally {
+    console.error = log;
     delete globalThis.__resetMailMessages; delete globalThis.__resetMailOptions; delete globalThis.__resetMailFailure; delete globalThis.__resetMailClosed;
     await local.mf.dispose();
   }
