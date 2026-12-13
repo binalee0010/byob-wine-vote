@@ -22,7 +22,9 @@ The admin state reads `candidateVersion` and the wines in one batch. Both wine r
 reset keep the version and count shown when the dialog opened. The Worker requires `expectedCandidateVersion`
 and checks it alongside the count and round in the guarded write. A stale list returns 409 without changing
 entries, sessions, ballots, wines or photos. Retrying after an audience change uses the original candidate version.
-Record-only resets keep the wines and need no list confirmation.
+Record-only resets keep the wines and need no list confirmation. If the candidate version migration is missing,
+admin state and the two destructive resets return 503. Participant voting still works, but wine edits may
+require a reload until the migration is applied.
 
 ## Participant polling and drafts
 
@@ -33,15 +35,18 @@ candidate list. A wine edit followed by an undo still invalidates detail while l
 
 Detail joins the active session, participant and optional answer, then rechecks the session, round and availability.
 Before using a ballot or draft, the client checks the participant ID and `draftSessionKey` against bootstrap.
-A mismatch or lost session triggers a new bootstrap. Submissions carry the participant ID and the session key
-for the Worker to verify. With older Workers the client checks only the fields present in detail and omits a
-missing session key from submissions.
+A mismatch or lost session triggers a new bootstrap. Only the form that reported the mismatch clears the notice
+when its retry matches. A session-bound draft requires both matching fields to restore, update, clear or submit
+it. If older detail responses omit the binding, a participant can still vote manually. Those selections stay
+in memory and the client omits a missing session key from the submission.
 
 A tab stores its latest selection separately from the confirmed ranking, its version and unresolved submissions.
 Within the same poll, revision and session, both reload and refresh compare a pending draft with the ballot
 version observed at the edit, falling back to the confirmed version. Only an unresolved submission matching
 the saved ranking can explain a conflicting version. Ranking equality alone is a fallback when versions are
-unavailable. Ordinary active edits survive polling. A matching detail read clears an identical draft or
+unavailable. After a successful PUT, the next successful bootstrap counts as a new observation even when its
+version was also seen before the acknowledgement. Ordinary active edits survive polling, including a definite
+rejection with no earlier submission pending. A matching detail read clears an identical draft or
 records the saved ranking and version alongside the unsent edit and retires the pending submissions.
 Restoring never submits a ballot. See `tests/participant-draft.test.mjs`, `tests/participant-status.test.mjs`,
 `tests/voting.test.mjs` and `tests/bug-properties.test.mjs`.

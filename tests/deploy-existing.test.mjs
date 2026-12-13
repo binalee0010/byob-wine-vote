@@ -4,6 +4,17 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { checkMigrationHistory, existingConfig } from '../scripts/deploy-existing.mjs';
 
 const base = JSON.parse(readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8'));
+test('both deployment guides cover rollback after 0025 in every poll state', () => {
+  for (const [file, rules] of [
+    ['README.md', [/롤백하지 마세요/, /투표 상태와 관계없이/, /롤백 기간 내내/, /와인 순서 변경/, /와인 초기화/, /투표 전체 초기화/]],
+    ['migrations-existing/README.md', [/do not roll back/i, /any poll state/i, /entire rollback/i, /wine reordering/i, /wine resets/i, /full vote resets/i]]
+  ]) {
+    const guide = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+    const warning = guide.split(/\r?\n\r?\n/).find(section => section.includes('0025') && rules[0].test(section));
+    for (const rule of rules) assert.match(warning ?? '', rule, file);
+  }
+});
+
 test('existing deploy requires every additive migration and a readable successful D1 result', () => {
   const files = readdirSync(new URL('../migrations-existing/', import.meta.url));
   const applied = files.filter(file => file.endsWith('.sql')).map(name => ({ name }));

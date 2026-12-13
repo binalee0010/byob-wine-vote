@@ -3,3 +3,5 @@ For installations with the original 12 migrations, apply the additive migrations
 **Rolling out 0025** — Run `npm run deploy:existing -- --migrate` from a checkout of `claude/project-thread-dp34zk` because `main` lacks 0025 before the merge. Immediately merge and deploy the updated Worker. If you merge into `main` first, automatic deployment stops at the D1 history check. Apply the migration, then trigger the deployment again.
 
 **Suspend wine reordering, wine resets and full vote resets from migration until the new Worker is live.** The old Worker still accepts stale resets and can delete replacement wines. It also counts trigger writes in `meta.changes` and returns 409 even though it saved the new order. Refresh to check the order before retrying.
+
+**After applying 0025, do not roll back to a Worker older than this release in any poll state.** Even waiting polls can lose replacement wines. If rollback is unavoidable, suspend wine reordering, wine resets and full vote resets for the entire rollback period, until the compatible Worker is live again.

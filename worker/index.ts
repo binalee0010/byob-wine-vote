@@ -291,7 +291,6 @@ async function bootstrap(request: Request, env: Env) {
   ]);
   let participant: (Participant & { submitted: { byob: boolean }; draftSessionKey: string; ballotVersion?: string; detailVersion?: string }) | null = null;
   const round = all.results[0];
-  if (round) requireCandidateVersion(round);
   if (hash && round) {
     const person = await env.DB.prepare(`SELECT p.id,p.name,a.payload,a.updated_at,
         EXISTS(SELECT 1 FROM participant_round_entries e WHERE e.participant_id=p.id AND e.revision=?) AS entered

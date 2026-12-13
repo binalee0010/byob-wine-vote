@@ -102,8 +102,8 @@ test('record reset rolls back entries, sessions and ballots when its final revis
   } finally { await local.mf.dispose(); }
 });
 
-test('a fresh database through 0013 reports the missing migration on bootstrap, admin state and both resets', async () => {
-  const { db, mf } = await createApp();
+for (const legacy of [false, true]) test(`without ${legacy ? '0025' : '0014'}, participants can vote while admin state and both resets report the missing migration`, async () => {
+  const { db, mf } = await createApp({ legacy });
   try {
     const admin = client(mf);
     await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
@@ -114,9 +114,10 @@ test('a fresh database through 0013 reports the missing migration on bootstrap, 
     const before = await dump(db);
     const unavailable = response => {
       assert.equal(response.status, 503); assert.equal(response.body.code, 'migration_required');
-      assert.match(response.body.error, /0014/);
+      assert.match(response.body.error, legacy ? /0025/ : /0014/);
     };
-    unavailable(await admin('/api/bootstrap'));
+    const voter = client(mf);
+    assert.equal((await voter('/api/bootstrap')).status, 200);
     unavailable(await admin('/api/admin/state'));
     for (const expectedCandidateVersion of [undefined, seen.candidateVersion]) {
       const counts = { expectedCandidateCount: 1, expectedCandidateVersion };
@@ -124,6 +125,18 @@ test('a fresh database through 0013 reports the missing migration on bootstrap, 
       unavailable(await admin('/api/admin/reset-all', 'POST', { ...counts, confirm: 'reset-all', expectedRevision: 0, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: 0 }));
     }
     assert.deepEqual(await dump(db), before);
+    assert.equal((await admin('/api/admin/activities/byob/state', 'POST', { action: 'open', revision: 0 })).status, 200);
+    assert.equal((await voter('/api/session', 'POST', { name: 'Guest' })).status, 200);
+    const initial = (await voter('/api/bootstrap')).body.participant;
+    assert.equal(initial.submitted.byob, false);
+    const ranking = [seen.candidates[0].id];
+    const saved = await voter('/api/activities/byob/answer', 'PUT', { revision: 0, ranking, expectedDraftSessionKey: initial.draftSessionKey });
+    assert.equal(saved.status, 200);
+    const current = (await voter('/api/bootstrap')).body.participant;
+    assert.equal(current.submitted.byob, true);
+    assert.notEqual(current.detailVersion, initial.detailVersion);
+    assert.equal(current.ballotVersion, saved.body.ballotVersion);
+    assert.deepEqual((await voter('/api/activities/byob')).body.mine, { ranking });
   } finally { await mf.dispose(); }
 });
 
