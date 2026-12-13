@@ -310,7 +310,7 @@ export function Progress({ state, action, busy, wineDirty = false, changePasswor
     {<section className="panel destructive-panel">
       <h2>투표 전체 초기화</h2>
       <p className="muted">제출·미제출 참가 기록과 와인·사진, 응답·결과를 모두 지우고 투표를 대기로 되돌립니다. 투표 정보와 참가 링크는 유지됩니다.</p>
-      <DestructiveAction label="투표 전체 초기화" action={resetAll} busy={busy} request={{
+      <DestructiveAction label="투표 전체 초기화" action={resetAll} busy={busy} focusFallback="activity-progress-heading" request={{
                 title: '현재 투표를 전체 초기화할까요?',
                 description: `이 투표의 제출·미제출 참가 기록과 참가 세션, 와인 ${state.candidates?.length ?? 0}개와 사진, 투표 ${responseCount}건과 현재 결과를 삭제합니다. 투표 제목·메모·방식·배점과 참가 링크, 호스트 로그인은 유지됩니다. 결과 공개는 ‘호스트만 보기’로 바뀝니다. 참가자는 같은 링크에서 이름을 다시 입력해 입장할 수 있습니다. 이 작업은 되돌릴 수 없습니다.`,
                 path: '/admin/reset-all', method: 'POST', body: { confirm: 'reset-all', expectedRevision: byob.revision, ...participation, expectedCandidateCount: state.candidates.length },
@@ -322,7 +322,7 @@ export function Progress({ state, action, busy, wineDirty = false, changePasswor
     {pollSlug && removePoll && <section className="panel destructive-panel">
       <h2>투표 삭제</h2>
       <p className="muted">삭제하면 이 투표의 참가 링크가 닫히고 응답과 결과를 다시 볼 수 없습니다.</p>
-      <DestructiveAction label="투표 삭제" accessibleLabel={state.event.title + ' 투표 삭제'} action={removePoll} busy={busy} request={{
+      <DestructiveAction label="투표 삭제" accessibleLabel={state.event.title + ' 투표 삭제'} action={removePoll} busy={busy} focusFallback="activity-progress-heading" request={{
         title: '‘' + state.event.title + '’ 투표를 삭제할까요?',
         description: (state.activities.some(activity => activity.status === 'open') ? '지금 진행 중인 투표입니다. 삭제하면 참가자가 더 이상 투표할 수 없습니다. ' : '')
           + '삭제하면 이 투표의 참가 링크가 닫히고 응답과 결과를 다시 볼 수 없습니다. 이 작업은 되돌릴 수 없습니다.',

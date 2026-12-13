@@ -619,8 +619,40 @@ test('poll list opens independent polls and creates once with a stable retry req
   } finally { app.close(); restore(); }
 });
 
+test('confirmed removal restores focus on the next frame only if the user has not moved it', async () => {
+  const restore = environment();
+  try {
+    for (const delayed of [false, true]) for (const moved of [false, true]) {
+      const frames = [], heading = {}, other = {};
+      window.requestAnimationFrame = fn => frames.push(fn);
+      document.body = {}; document.activeElement = document.body;
+      document.getElementById = id => {
+        assert.equal(id, 'registered-wines-heading');
+        return { focus() { document.activeElement = heading; } };
+      };
+      const dialog = mount(() => uploadApi.DestructiveAction({
+        label: '삭제', request: { title: '와인 삭제', method: 'DELETE' }, busy: false,
+        action: async () => true, focusFallback: 'registered-wines-heading',
+      }));
+      const trigger = button(dialog.render(), '삭제');
+      const target = { isConnected: true, focus() { document.activeElement = target; } };
+      trigger.props.ref.current = target;
+      trigger.props.onClick();
+      await nodes(dialog.render()).find(node => node.type === 'form').props.onSubmit({ preventDefault });
+      if (delayed) {
+        dialog.render(); assert.equal(document.activeElement, target);
+      } else trigger.props.ref.current = null;
+      dialog.close();
+      assert.equal(frames.length, 1); assert.notEqual(document.activeElement, heading);
+      document.activeElement = moved ? other : document.body;
+      frames[0](); assert.equal(document.activeElement, moved ? other : heading);
+    }
+  } finally { restore(); }
+});
+
 test('selected poll deletion confirms its title, retries failures and returns to the list only for a matching acknowledgement', async () => {
   const restore = environment(); const requests = [];
+  window.requestAnimationFrame = () => {};
   const isolated = await import('data:text/javascript;base64,' + Buffer.from(uploadBundle.outputFiles[0].text).toString('base64') + '#poll-deletion');
   const state = { event: { title: '삭제할 와인 모임' }, participantUrl: 'https://vote.example/v/managed-poll', activities: [{ id: 'byob', title: '선택', revision: 1, started: false, status: 'waiting', published: false, resultsLocked: false, resultVisibility: 'private' }], participants: [], submittedCount: 0, rosterRevision: 1, candidates: [], photoCleanupPending: 0 };
   let deletes = 0; let progress; let confirmation;
@@ -643,6 +675,7 @@ test('selected poll deletion confirms its title, retries failures and returns to
     const progressNode = named(adminTree, 'Progress'); progress = mount(() => isolated.Progress(progressNode.props));
     const progressTree = progress.render(); const controls = nodes(progressTree).filter(node => node.type?.name === 'DestructiveAction');
     const deletion = controls.find(node => node.props.label === '투표 삭제'); assert.ok(deletion);
+    assert.equal(deletion.props.focusFallback, 'activity-progress-heading');
     assert.equal(controls.at(-1), deletion); assert.ok(deletion.props.request.title.includes('‘삭제할 와인 모임’'));
     assert.equal(deletion.props.request.phrase, '투표 삭제'); assert.match(deletion.props.request.description, /되돌릴 수 없습니다/); assert.doesNotMatch(deletion.props.request.description, /진행 중/);
     const openProgress = mount(() => isolated.Progress({ ...progressNode.props, state: { ...state, activities: [{ ...state.activities[0], status: 'open', started: true }] } }));
@@ -1042,6 +1075,7 @@ test('submission status is read-only and aggregate controls use server counts wi
       assert.ok(recordReset.props.request.success.includes('투표 기록을 초기화'));
       assert.deepEqual(recordReset.props.request.body, { confirm: 'reset', expectedRevision: 1, expectedRosterRevision: 7, expectedSubmittedCount: 1 });
       const reset = nodes(progressTree).find(node => node.type?.name === 'DestructiveAction' && node.props.label === '투표 전체 초기화'); assert.ok(reset.props.request.description.includes('이 투표의 제출·미제출 참가 기록과 참가 세션'));
+      assert.equal(reset.props.focusFallback, 'activity-progress-heading');
       assert.equal(reset.props.request.phrase, '투표 전체 초기화');
       assert.equal(reset.props.request.body.expectedRosterRevision, 7);
       assert.ok(!JSON.stringify(progressTree).includes('이전에 저장된 기록'));
