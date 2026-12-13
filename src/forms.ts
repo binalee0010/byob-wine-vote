@@ -51,6 +51,18 @@ export function isCompleteRanking(ranking: string[], candidates: { id: string }[
     && ranking.every(id => candidates.some(candidate => candidate.id === id));
 }
 
+export function sameRanking(selection: string[], saved?: string[] | null) {
+  return Array.isArray(saved) && selection.length === saved.length && selection.every((id, index) => id === saved[index]);
+}
+
+export type PendingBallot = { sentRanking?: string[]; unresolvedRankings?: string[][]; observedBallotVersion?: string };
+export function draftMatchesBallot(draft: PendingBallot & { submittedRanking: string[] | null }, saved?: string[], ballotVersion?: string) {
+  if (!saved) return draft.submittedRanking === null;
+  if (ballotVersion && draft.observedBallotVersion === ballotVersion) return true;
+  const unresolved = draft.unresolvedRankings ?? [draft.sentRanking];
+  return sameRanking(saved, draft.submittedRanking) || (Array.isArray(unresolved) && unresolved.some(sent => sameRanking(saved, sent)));
+}
+
 export function selectCustomRank(ranking: string[], candidateId: string, place: number | null, count: number) {
   if (place !== null && (place < 0 || place >= count || !Number.isInteger(place))) return ranking;
   const previous = ranking.indexOf(candidateId);

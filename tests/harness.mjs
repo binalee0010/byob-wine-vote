@@ -40,6 +40,11 @@ export async function createApp({ publicOrigin, persist = false, persistenceRoot
   }
 }
 
+export async function dumpPoll(db) {
+  const tables = ['event', 'activities', 'participants', 'sessions', 'participant_entries', 'participant_round_entries', 'answers', 'candidates', 'candidate_photo_cleanup', 'vote_history'];
+  return Object.fromEntries(await Promise.all(tables.map(async table => [table, (await db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results])));
+}
+
 export function client(mf, initialCookie = '') {
   let cookie = initialCookie;
   return async function request(path, method = 'GET', data, options = {}) {

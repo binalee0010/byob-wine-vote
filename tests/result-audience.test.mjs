@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
-import { createApp, client, TEST_PASSWORD, photo } from './harness.mjs';
+import { createApp, client, dumpPoll, TEST_PASSWORD, photo, PNG } from './harness.mjs';
 
 const state = async admin => (await admin('/api/admin/state')).body;
 const scope = async (admin, resultVisibility, revision = 0) => {
@@ -251,6 +251,24 @@ test('a wine registration reset keeps an audience saved while it runs, and a ref
     assert.equal(stale.status, 409); assert.equal(stale.body.code, 'candidate_list_changed');
     assert.deepEqual((await state(admin)).candidates, [{ ...wine, name: 'Changed during reset' }]);
     assert.deepEqual(await stored(), { revision: 0, result_visibility: 'public', publish_on_close: 1 });
+
+    assert.equal((await client(local.mf)('/api/session', 'POST', { name: 'Guest' })).status, 200);
+    let afterAudience, afterReplacement;
+    meanwhile = [async () => {
+      const saved = await scope(admin, 'private');
+      afterAudience = await dumpPoll(local.db);
+      return saved;
+    }, async () => {
+      assert.deepEqual(await dumpPoll(local.db), afterAudience, 'the first attempt wrote nothing');
+      assert.equal((await admin('/api/admin/candidates/' + wine.id, 'DELETE', { revision: 0 })).status, 200);
+      const added = await admin('/api/admin/candidates', 'POST', photo('Replacement'));
+      afterReplacement = await dumpPoll(local.db);
+      return added;
+    }];
+    const replaced = await reset(0);
+    assert.equal(attempts, 2); assert.equal(replaced.status, 409); assert.equal(replaced.body.code, 'candidate_list_changed');
+    assert.deepEqual(await dumpPoll(local.db), afterReplacement);
+    assert.deepEqual(Buffer.from(await (await env.PHOTOS.get(afterReplacement.candidates[0].object_key)).arrayBuffer()), PNG);
 
     meanwhile = [() => scope(admin, 'participants')];
     const done = await reset(0);

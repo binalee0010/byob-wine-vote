@@ -273,11 +273,18 @@ function rankedResults(rows: RankedCandidate[], method: VotingMethod, env: Env) 
   return ranked.map(c => ({ ...candidatePublic(c, env), candidateId: c.id, rank: c.rank, ...(method === 'winner' ? { votes: c.score } : { points: c.score }) }));
 }
 const participantJoin = "FROM sessions s JOIN participants p ON p.id=s.participant_id AND s.token_hash=? AND s.role='participant' AND s.expires_at>?";
+// This binds a draft to a session and round, never authenticates a request.
+function draftSessionKey(request: Request, env: Env, revision: number, hash: string) {
+  return digest(JSON.stringify(['byob-local-draft:v1', new URL(request.url).origin, env.WORKSPACE?.namespace ?? env.WORKSPACE?.slug ?? 'standalone', 'byob', revision, hash]));
+}
+function ballotVersion(hash: string, answer: { payload: string | null; updated_at: string | null } | null) {
+  return answer?.payload ? digest(JSON.stringify([hash, answer.updated_at, answer.payload])) : undefined;
+}
 async function bootstrap(request: Request, env: Env) {
   const [all, event, hash] = await Promise.all([
     activityRows(env).all<Activity>(), eventInfo(env), sessionHash(request, env, 'participant')
   ]);
-  let participant: (Participant & { submitted: { byob: boolean }; draftSessionKey: string; detailVersion?: string }) | null = null;
+  let participant: (Participant & { submitted: { byob: boolean }; draftSessionKey: string; ballotVersion?: string; detailVersion?: string }) | null = null;
   const round = all.results[0];
   if (hash && round) {
     const person = await env.DB.prepare(`SELECT p.id,p.name,a.payload,a.updated_at,
@@ -289,11 +296,11 @@ async function bootstrap(request: Request, env: Env) {
       if (!person.entered && round.status !== 'closed') await env.DB.prepare(`INSERT OR IGNORE INTO participant_round_entries(participant_id,revision)
         SELECT ?,revision FROM activities WHERE id='byob' AND revision=? AND status IN ('waiting','open') AND ${activeParticipant} AND ${activePoll(env)}`)
         .bind(person.id, round.revision, hash, person.id, Date.now()).run();
-      // This domain-separated one-way value only binds local drafts; no endpoint accepts it as a credential.
-      const draftSessionKey = await digest(JSON.stringify(['byob-local-draft:v1', new URL(request.url).origin, env.WORKSPACE?.namespace ?? env.WORKSPACE?.slug ?? 'standalone', 'byob', round.revision, hash]));
-      // A hidden tab can miss closing, editing names and reopening the same round.
-      const detailVersion = round.status === 'open' ? await digest(JSON.stringify([hash, person.updated_at, person.payload, round.candidate_version])) : undefined;
-      participant = { id: person.id, name: person.name, submitted: { byob: person.payload !== null }, draftSessionKey, detailVersion };
+      // A wine edit invalidates detail without superseding an unsent ballot.
+      const ballot = round.status === 'open' ? await ballotVersion(hash, person) : undefined;
+      const detailVersion = round.status === 'open' ? await digest(JSON.stringify([hash, ballot, round.candidate_version])) : undefined;
+      participant = { id: person.id, name: person.name, submitted: { byob: person.payload !== null },
+        draftSessionKey: await draftSessionKey(request, env, round.revision, hash), ballotVersion: ballot, detailVersion };
     }
   }
   return json({ event, activities: all.results.map(activityPublic), participant, admin: false, mode: 'ranked-byob' });
@@ -302,14 +309,16 @@ async function detail(request: Request, env: Env, id: ActivityId) {
   const participant = await requireParticipant(request, env);
   const initial = await activity(env, id);
   if (initial.status !== 'open' || initial.published) fail(403, '현재 참여할 수 없는 투표입니다.', 'activity_unavailable');
-  const row = await env.DB.prepare("SELECT payload FROM answers WHERE activity_id=? AND participant_id=? AND EXISTS(SELECT 1 FROM activities WHERE id=? AND status='open' AND published=0)")
-    .bind(id, participant.id, id).first<{ payload: string }>();
+  const row = await env.DB.prepare('SELECT payload,updated_at FROM answers WHERE activity_id=? AND participant_id=?')
+    .bind(id, participant.id).first<{ payload: string; updated_at: string }>();
   const candidateRows = (await candidates(env)).map(c => candidatePublic(c, env));
   const displayedCandidates = initial.candidate_order === 'random' ? await randomCandidateOrder(candidateRows, env, initial, participant.id) : candidateRows;
   const current = await activity(env, id);
   sameRevision(current, initial.revision);
   if (current.status !== 'open' || current.published) fail(403, '현재 참여할 수 없는 투표입니다.', 'activity_unavailable');
-  return json({ activity: activityPublic(current), mine: row ? JSON.parse(row.payload) : null, candidates: displayedCandidates,
+  return json({ activity: activityPublic(current), participantId: participant.id,
+    draftSessionKey: await draftSessionKey(request, env, current.revision, participant.token_hash), ballotVersion: await ballotVersion(participant.token_hash, row),
+    mine: row ? JSON.parse(row.payload) : null, candidates: displayedCandidates,
     selectionCount: current.voting_method === 'winner' ? 1 : current.voting_method === 'top2' ? rankPoints(current).length : candidateRows.length });
 }
 async function randomCandidateOrder<T extends { id: string }>(rows: T[], env: Env, a: Activity, participantId: string): Promise<T[]> {
@@ -323,7 +332,12 @@ async function submit(request: Request, env: Env, id: ActivityId) {
   const participant = await requireParticipant(request, env), data = await body(request);
   checkParticipantIdentity(data.expectedParticipantId, participant.id);
   const revision = requestRevision(data.revision), ranking = data.ranking;
-  if (Object.keys(data).some(key => key !== 'ranking' && key !== 'revision' && key !== 'expectedParticipantId')
+  if (data.expectedDraftSessionKey !== undefined) {
+    if (typeof data.expectedDraftSessionKey !== 'string' || !/^[a-f0-9]{64}$/.test(data.expectedDraftSessionKey)) fail(400, '참여 세션을 확인해 주세요.');
+    if (data.expectedDraftSessionKey !== await draftSessionKey(request, env, revision, participant.token_hash))
+      fail(409, '참여 세션이 변경되었습니다. 현재 이름을 확인한 뒤 다시 시도해 주세요.', 'participant_changed');
+  }
+  if (Object.keys(data).some(key => key !== 'ranking' && key !== 'revision' && key !== 'expectedParticipantId' && key !== 'expectedDraftSessionKey')
     || !Array.isArray(ranking) || !ranking.length
     || ranking.some(candidateId => typeof candidateId !== 'string' || !candidateId.length || candidateId.length > 80)
     || new Set(ranking).size !== ranking.length) {

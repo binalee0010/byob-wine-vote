@@ -65,6 +65,38 @@ test('individual BYOB configuration rejects an admin session revoked just before
   } finally { await local.mf.dispose(); }
 });
 
+test('closing during the answer read cannot erase mine if the same round reopens before detail returns', async () => {
+  const { mf, db } = await createApp();
+  try {
+    const admin = client(mf), person = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    const wine = await addName(admin, 'Reopened');
+    const joined = await person('/api/session', 'POST', { name: 'Guest' });
+    assert.equal((await control(admin, 'open', 0)).status, 200);
+    assert.equal((await vote(person, [wine.id], 0)).status, 200);
+    const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
+    const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
+    let reopen = true, reads = 0;
+    const DB = { prepare(sql) {
+      const statement = db.prepare(sql);
+      if (!sql.includes('FROM answers WHERE activity_id=? AND participant_id=?')) return statement;
+      return { bind: (...args) => ({ async first() {
+        reads++;
+        assert.equal((await control(admin, 'close', 0)).status, 200);
+        const row = await statement.bind(...args).first();
+        if (reopen) assert.equal((await control(admin, 'open', 0)).status, 200);
+        return row;
+      } }) };
+    } };
+    const read = () => worker.fetch(new Request('https://vote.test' + detail, { headers: { Cookie: joined.headers.get('set-cookie').split(';')[0] } }), { DB });
+    const response = await read();
+    assert.equal(response.status, 200); assert.equal(reads, 1);
+    assert.deepEqual((await response.json()).mine, { ranking: [wine.id] });
+    reopen = false;
+    assert.equal((await read()).status, 403); assert.equal(reads, 2);
+  } finally { await mf.dispose(); }
+});
+
 test('winner and top-two voting validate ballots, share the correct totals, and preserve settings after reset', async () => {
   const canonical = 'https://vote.example.test';
   const local = await createApp({ publicOrigin: canonical });

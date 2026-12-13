@@ -281,6 +281,19 @@ test('hashed scripts and styles stay immutable on 200 and 304; other files keep 
   }), runs(200));
 });
 
+test('a pending draft survives only the observed ballot, its baseline or one of its unresolved sends', async () => {
+  const bundle = await build({ entryPoints: ['src/forms.ts'], bundle: true, write: false, format: 'esm', platform: 'browser' });
+  const { draftMatchesBallot } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+  const ranking = fc.shuffledSubarray(['a', 'b', 'c'], { minLength: 3 });
+  fc.assert(fc.property(fc.option(ranking), fc.array(ranking, { maxLength: 6 }), ranking, (submittedRanking, unresolvedRankings, saved) => {
+    const draft = { submittedRanking, unresolvedRankings, observedBallotVersion: 'observed', editedWhileChecking: true };
+    assert.equal(draftMatchesBallot(draft, saved, 'observed'), true);
+    const known = [submittedRanking, ...unresolvedRankings].some(row => JSON.stringify(row) === JSON.stringify(saved));
+    assert.equal(draftMatchesBallot(draft, saved, 'newer'), known);
+    assert.equal(draftMatchesBallot(draft, saved, undefined), known);
+  }), runs(200));
+});
+
 test('any candidate change invalidates both reset confirmations, even when the list returns to its old contents', async () => {
   const local = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
   try {

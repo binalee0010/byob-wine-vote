@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { client, createApp, photo, PNG, TEST_PASSWORD } from './harness.mjs';
+import { build } from 'esbuild';
+import { client, createApp, dumpPoll as dump, photo, PNG, TEST_PASSWORD } from './harness.mjs';
 
 const state = async admin => (await admin('/api/admin/state')).body;
 const reset = async (admin, revision, aggregate = false) => {
@@ -9,8 +10,6 @@ const reset = async (admin, revision, aggregate = false) => {
     { confirm: 'reset', expectedRosterRevision: rosterRevision, expectedSubmittedCount: submittedCount,
       ...(aggregate ? { expectedRevisions: { byob: revision } } : { expectedRevision: revision }) });
 };
-const dump = async db => Object.fromEntries(await Promise.all(['event', 'activities', 'participants', 'sessions', 'participant_entries', 'participant_round_entries', 'answers', 'candidates', 'vote_history']
-  .map(async table => [table, (await db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results])));
 
 for (const legacy of [false, true]) test(`record reset clears submitted and unsubmitted entry, revokes sessions, preserves identities, photos, settings and history (${legacy ? 'legacy aggregate' : 'fresh activity'})`, async () => {
   const local = await createApp({ legacy });
@@ -132,6 +131,41 @@ for (const full of [false, true]) test(`${full ? 'full' : 'wine'} reset refuses 
     assert.deepEqual(after.candidates, []); assert.ok(after.candidateVersion > current.candidateVersion);
     assert.equal(after.activities[0].revision, 1); assert.equal(after.participants.length, full ? 0 : 1);
     assert.equal((await bucket.list()).objects.length, 0);
+  } finally { await mf.dispose(); }
+});
+
+test('a wine replaced immediately before the full reset UPDATE survives with the roster, sessions and photo', async () => {
+  const { db, mf } = await createApp({ legacy: true });
+  try {
+    const admin = client(mf), other = client(mf);
+    const login = await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    await other('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    assert.equal((await client(mf)('/api/session', 'POST', { name: 'Guest' })).status, 200);
+    const first = (await other('/api/admin/candidates', 'POST', photo('A'))).body.candidate;
+    const seen = await state(admin), bucket = await mf.getR2Bucket('PHOTOS');
+    const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
+    const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
+    let before;
+    const DB = { prepare(sql) {
+      const statement = db.prepare(sql);
+      if (!sql.includes('full_reset_revision=revision+1')) return statement;
+      return { bind: (...args) => ({ async first() {
+        assert.equal((await other('/api/admin/candidates/' + first.id, 'DELETE', { revision: 0 })).status, 200);
+        assert.equal((await other('/api/admin/candidates', 'POST', photo('B'))).status, 200);
+        before = await dump(db);
+        return statement.bind(...args).first();
+      } }) };
+    } };
+    const response = await worker.fetch(new Request('https://vote.test/api/admin/reset-all', { method: 'POST',
+      headers: { Cookie: login.headers.get('set-cookie').split(';')[0], Origin: 'https://vote.test', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: 'reset-all', expectedRevision: 0, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: 0,
+        expectedCandidateCount: seen.candidates.length, expectedCandidateVersion: seen.candidateVersion }) }),
+    { DB, PHOTOS: bucket, PASSWORD_VERIFIER: await mf.getDurableObjectNamespace('PASSWORD_VERIFIER') });
+    assert.equal(response.status, 409); assert.equal((await response.json()).code, 'candidate_list_changed');
+    assert.deepEqual(await dump(db), before);
+    const key = before.candidates[0].object_key;
+    assert.deepEqual((await bucket.list()).objects.map(row => row.key), [key]);
+    assert.deepEqual(Buffer.from(await (await bucket.get(key)).arrayBuffer()), PNG);
   } finally { await mf.dispose(); }
 });
 

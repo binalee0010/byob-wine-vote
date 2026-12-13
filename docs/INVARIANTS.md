@@ -26,15 +26,21 @@ Record-only resets keep the wines and need no list confirmation.
 
 ## Participant polling and drafts
 
-While voting is open, `detailVersion` combines the session hash, the participant's saved ballot and update time,
-and the candidate version already read with the activity. Bootstrap never reads the candidate list. Unchanged
-polls keep the same version. A wine edit followed by an undo still invalidates the detail view.
+While voting is open, bootstrap and detail derive `ballotVersion` from the session hash, saved answer and update
+time. Bootstrap includes the candidate version in `detailVersion` and never reads the candidate list. A wine
+edit followed by an undo still invalidates detail while leaving `ballotVersion` unchanged.
 
-A tab stores its latest selection separately from the last submitted and sent rankings. An edit made while a
-save or detail read is unresolved survives reload under the same poll, revision and `draftSessionKey`. The next
-current detail read clears a matching draft or records the saved ranking alongside the unsent edit. Restoring
-never submits a ballot. Once the saved ranking is known, a later server change while the tab is away supersedes
-the old draft. See `tests/participant-draft.test.mjs` and `tests/participant-status.test.mjs`.
+Detail must match the bootstrap participant ID and `draftSessionKey` before the client uses the ballot or its
+draft. A mismatch triggers a new bootstrap. Submissions from the client carry both values for the Worker to
+check against the authenticated session. Detail checks the round and availability again after reading the answer.
+
+A tab stores its latest selection separately from the last confirmed ranking and unresolved submissions.
+Within the same poll, revision and session, an edit made while checking survives reload only if the ballot
+version observed at the edit still matches, or the saved ranking matches the last confirmed ranking or any
+unresolved submission. Otherwise the newer server ballot wins. A matching detail read clears an identical
+draft or records the saved ranking alongside the unsent edit and retires the pending submissions. Restoring
+never submits a ballot. See `tests/participant-draft.test.mjs`, `tests/participant-status.test.mjs` and
+`tests/bug-properties.test.mjs`.
 
 ## Not invariants (by design)
 

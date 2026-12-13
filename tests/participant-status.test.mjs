@@ -26,23 +26,28 @@ test('bootstrap skips candidate reads and invalidates detail even when an edit i
     assert.equal((await change('open')).status, 200);
     const joined = await person('/api/session', 'POST', { name: 'Polling guest' });
     const cookie = joined.headers.get('set-cookie').split(';')[0];
+    assert.equal((await person('/api/activities/byob/answer', 'PUT', { revision: 0, ranking: [id] })).status, 200);
     const bundle = await build({ entryPoints: ['worker/index.ts'], bundle: true, write: false, format: 'esm', platform: 'node', external: ['node:*'], loader: { '.sql': 'text' } });
     const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
     const queries = [];
     const DB = { prepare(sql) { queries.push(sql); return db.prepare(sql); } };
-    const version = async () => {
+    const poll = async () => {
       const response = await worker.fetch(new Request('https://vote.test/api/bootstrap', { headers: { Cookie: cookie } }), { DB });
       assert.equal(response.status, 200);
-      return (await response.json()).participant.detailVersion;
+      return (await response.json()).participant;
     };
-    const initial = await version(); assert.match(initial, /^[a-f0-9]{64}$/);
+    const initial = await poll(); assert.match(initial.detailVersion, /^[a-f0-9]{64}$/);
+    assert.match(initial.ballotVersion, /^[a-f0-9]{64}$/);
     await client(mf)('/api/session', 'POST', { name: 'Another guest' });
-    assert.equal(await version(), initial);
+    assert.deepEqual(await poll(), initial);
     assert.equal((await change('close')).status, 200);
     for (const name of ['Corrected', 'Aggregate candidate'])
       assert.equal((await admin('/api/admin/candidates/' + id, 'PATCH', { name, revision: 0 })).status, 200);
     assert.equal((await change('open')).status, 200);
-    const edited = await version(); assert.notEqual(edited, initial); assert.equal(await version(), edited);
+    const edited = await poll();
+    assert.notEqual(edited.detailVersion, initial.detailVersion); assert.deepEqual(await poll(), edited);
+    assert.equal(edited.ballotVersion, initial.ballotVersion);
+    assert.equal((await person('/api/activities/byob')).body.ballotVersion, initial.ballotVersion);
     assert.doesNotMatch(queries.join('\n'), /\bcandidates\b/i);
   } finally { await mf.dispose(); }
 });
@@ -193,7 +198,8 @@ for(const legacy of [false,true])test(`a participant renames in place and keeps 
     assert.deepEqual(after.participants.map(row=>row.name).sort(),['New name','Taken name']);
     assert.deepEqual(after.participants.find(row=>row.id===id),{id,name:'New name',submitted:{byob:true}});
     assert.deepEqual(await dump(),{...stored,participants:stored.participants.map(row=>row.id===id?{...row,name:'New name',name_key:'new name'}:row)});
-    const {draftSessionKey,detailVersion,...bootstrapped}=(await person('/api/bootstrap')).body.participant;
+    const {draftSessionKey,detailVersion,ballotVersion,...bootstrapped}=(await person('/api/bootstrap')).body.participant;
+    assert.match(ballotVersion,/^[a-f0-9]{64}$/);
     assert.match(detailVersion,/^[a-f0-9]{64}$/);
     assert.match(draftSessionKey,/^[a-f0-9]{64}$/);assert.deepEqual(bootstrapped,{id,name:'New name',submitted:{byob:true}});
     assert.deepEqual((await person('/api/activities/byob')).body.mine,{ranking:[wine]});
@@ -274,7 +280,8 @@ for(const mode of ['fresh','legacy','member poll'])test(`renaming to a name an e
     assert.deepEqual(await held(typo.id),{sessions:0,participant_entries:0,participant_round_entries:1,answers:0});
     assert.deepEqual(await held(minsu.id),{sessions:2,participant_entries:1,participant_round_entries:2,answers:1});
     for(const [index,device] of [guest,tablet].entries()){
-      const {draftSessionKey,detailVersion,...bootstrapped}=(await device.api(base+'/bootstrap')).body.participant;
+      const {draftSessionKey,detailVersion,ballotVersion,...bootstrapped}=(await device.api(base+'/bootstrap')).body.participant;
+      assert.equal((await device.api(base+'/activities/byob')).body.ballotVersion,ballotVersion);
       assert.match(detailVersion,/^[a-f0-9]{64}$/);
       assert.match(draftSessionKey,/^[a-f0-9]{64}$/);assert.equal(draftSessionKey,draftKeys[index]);
       assert.deepEqual(bootstrapped,{id:minsu.id,name:'MINSU',submitted:{byob:true}});

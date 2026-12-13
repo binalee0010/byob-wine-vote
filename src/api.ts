@@ -10,12 +10,12 @@ export type AdminSettingsPatch = {
   event?: Partial<AdminEventInfo>;
   activities?: (Pick<Activity, 'id' | 'revision'> & { title?: string; votingMethod?: VotingMethod; candidateOrder?: CandidateOrder; rankPoints?: number[]; resultVisibility?: ResultVisibility; expectedStatus?: Activity['status']; expectedResultVisibility?: ResultVisibility })[];
 };
-export type Participant = { id: string; name: string; submitted?: Record<Id, boolean>; draftSessionKey?: string; detailVersion?: string };
+export type Participant = { id: string; name: string; submitted?: Record<Id, boolean>; draftSessionKey?: string; ballotVersion?: string; detailVersion?: string };
 export type Bootstrap = { mode?: 'ranked-byob'; event: EventInfo; activities: Activity[]; participant: Participant | null; admin: boolean };
 export type Candidate = { id: string; number: number; name: string; description?: string; photoUrl: string | null };
 export type ByobResult = Candidate & { candidateId: string; rank: number } & ({ votes: number } | { points: number });
 export type AdminState = { mode?: 'ranked-byob'; participantUrl?: string; event: AdminEventInfo; activities: AdminActivity[]; participants: Participant[]; submittedCount: number; rosterRevision: number; candidateVersion: number; candidates: Candidate[]; photoCleanupPending: number; byobResults?: ByobResult[] };
-export type Detail = { activity: Activity; mine: { ranking?: string[] } | null; candidates?: Candidate[]; selectionCount?: number };
+export type Detail = { activity: Activity; participantId: string; draftSessionKey: string; ballotVersion?: string; mine: { ranking?: string[] } | null; candidates?: Candidate[]; selectionCount?: number };
 export type Results = { title: string; id: 'byob'; revision?: number; votingMethod?: VotingMethod; participantId?: string; rows: ByobResult[] };
 export class ApiError extends Error { constructor(message: string, public status: number, public code?: string) { super(message); } }
 export type Member = { id: string; email: string; role: 'owner' | 'member'; status: 'pending' | 'approved' | 'rejected'; workspaceSlug: string | null };
@@ -33,8 +33,9 @@ export function apiPath(path: string) {
 }
 export const participantChangedMessage = '다른 화면에서 참가자 이름이 바뀌었습니다. 현재 이름을 확인한 뒤 다시 참여해 주세요.';
 export function isParticipantChanged(error: unknown) { return error instanceof ApiError && error.code === 'participant_changed'; }
-export function saveActivityAnswer(activity: Pick<Activity, 'id' | 'revision'>, expectedParticipantId: string, answer: { ranking: string[] }) {
-  return api('/activities/' + activity.id + '/answer', 'PUT', { ...answer, revision: activity.revision, expectedParticipantId });
+export function saveActivityAnswer(detail: Detail, answer: { ranking: string[] }) {
+  return api('/activities/' + detail.activity.id + '/answer', 'PUT', { ...answer, revision: detail.activity.revision,
+    expectedParticipantId: detail.participantId, expectedDraftSessionKey: detail.draftSessionKey });
 }
 type Prefetch = { url: string; response: Promise<Response>; at?: number; abort?: () => void };
 // startup.js starts the first read early; only the very first API call may use it, so a later read never gets a stale answer.
