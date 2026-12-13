@@ -42,6 +42,40 @@ test('observations after the last edit cannot legitimize a superseding ballot', 
   assert.deepEqual(lost.attempts[0].observedVersions, []);
 });
 
+test('a delayed bootstrap does not hide the version already confirmed by detail', () => {
+  const edited = run(start, detail('b', 'b2'), poll('a1'), edit('c'));
+  for (const [id, version, keep] of [['b', 'b2', true], ['a', 'a1', true], ['b', 'b3', false]]) {
+    const reply = detail(id, version);
+    const restored = run(initialBallot(), poll(version), { ...reply, restore: structuredClone(edited.draft) });
+    for (const next of [run(edited, reply), restored]) assert.deepEqual(next.draft?.ranking ?? null, keep ? ['c'] : null);
+  }
+});
+
+test('rejecting an unchanged ballot clears only an uncontested resubmission', () => {
+  const reject = { type: 'reject' };
+  const unchanged = run(start, send('a'), poll('a1'), reject);
+  assert.equal(unchanged.draft, null);
+  assert.equal(unchanged.active, false);
+  for (const state of [run(start, poll('b2'), send('a')), run(start, send('a'), poll('b2')), run(start, send('b'), send('a'))]) {
+    assert.deepEqual(run(state, reject).draft.ranking, ['a']);
+  }
+  const delayed = run(start, send('b'), poll('a2'), ack('b1'));
+  const retry = run(delayed, edit('b'), send('b'), reject);
+  assert.deepEqual(run(initialBallot(), poll('a2'), { ...detail('a', 'a2'), restore: retry.draft }).draft.ranking, ['b']);
+  assert.equal(run(delayed, poll('b1'), send('b'), reject).draft, null);
+});
+
+test('retries retain one unresolved ranking and bounded observations, even after a rejected retry', () => {
+  let state = run(start, send('b'), { type: 'lost' });
+  for (let n = 0; n < 100; n++) state = run(state, poll('v' + n), send('b'), { type: 'lost' });
+  state = run(state, send('b'), { type: 'reject' }, edit('c'));
+  assert.equal(state.attempts.length, 1);
+  assert.ok(state.attempts[0].observedVersions.length <= 32);
+  assert.deepEqual(run(state, detail('b', 'late')).draft.ranking, ['c']);
+  assert.deepEqual(run(state, detail('a', 'v98')).draft.ranking, ['c']);
+  assert.equal(run(state, detail('a', 'new')).draft, null);
+});
+
 test('rejection removes just the last attempt, and a live active edit only rebases on verified detail', () => {
   const rejected = run(start, send('a'), ack('a2'), edit('b'), send('b'), { type: 'reject' });
   assert.equal(rejected.active, true);

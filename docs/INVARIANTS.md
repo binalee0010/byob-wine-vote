@@ -43,11 +43,18 @@ requires an explicit edit or confirmation before submission. Verified detail can
 `updateBallot` in `src/forms.ts` numbers each applied bootstrap and detail read. It tracks the confirmed
 ranking and version, and each PUT's ranking, acknowledgement, returned version and versions seen while
 outstanding. An edit freezes that evidence. Retry timing never determines whether a PUT is unresolved.
-On reload or pending refresh, an exact known version or an unresolved PUT matching the saved ranking
-preserves the edit. An unexplained newer ballot supersedes it. Live ordinary edits survive polling,
-including after a definite rejection with no unresolved PUT left. Verified detail retires the attempts
-and clears an identical draft or rebases the surviving edit. Restoration never submits a ballot.
+On reload or pending refresh, either the confirmed or observed version can match, even if a stale poll
+arrived last. An unresolved PUT matching the saved ranking also preserves the edit. An unexplained newer
+ballot supersedes a pending or restored edit. Live ordinary edits survive polling. A definite rejection
+of an unchanged ballot leaves no edit unless evidence conflicts.
+Verified detail retires the attempts and clears an identical draft or rebases the surviving edit.
+Repeated uncertain sends of one ranking share evidence. Each PUT retains up to 32 distinct recent poll
+versions. A failed storage write warns the voter and keeps the verified draft in memory for that session
+and round. Restoration never submits a ballot.
 See `tests/ballot-state.test.mjs`, `tests/participant-draft.test.mjs` and `tests/bug-properties.test.mjs`.
+
+**Known limitations** — A successful detail read can retire an uncertain PUT before it commits.
+The late commit can then replace a newer local edit. Resolving this requires server-side write ordering or submission IDs.
 
 ## Not invariants (by design)
 

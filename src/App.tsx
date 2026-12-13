@@ -74,13 +74,23 @@ function clearBallotDraft(key: string | null) {
     if (!key) return;
     try { sessionStorage.removeItem(key); } catch { /* Voting remains available when browser storage is blocked. */ }
 }
-function storeBallotDraft(key: string | null, method: VotingMethod, count: number, draft: BallotDraft | null) {
+type DraftBackup = { key: string; draft: BallotDraft | null };
+function storeBallotDraft(key: string | null, method: VotingMethod, count: number, draft: BallotDraft | null, backup: React.RefObject<DraftBackup | null>) {
     if (!key) return;
-    if (!draft) return clearBallotDraft(key);
+    backup.current = null;
     try {
-        const unresolvedRankings = draft.attempts?.filter(put => !put.acknowledged).map(put => put.ranking);
-        sessionStorage.setItem(key, JSON.stringify({ method, count, ...draft, unresolvedRankings }));
-    } catch { /* Voting remains available when browser storage is full or blocked. */ }
+        if (!draft) return sessionStorage.removeItem(key);
+        // On restore we only need the distinct possible answers and versions, not the PUT history.
+        const { attempts, sentRanking, ...snapshot } = draft;
+        const unresolvedRankings = attempts?.filter(put => !put.acknowledged && !sameRanking(put.ranking, draft.ranking)).map(put => put.ranking);
+        const observedVersions = attempts && [...new Set(attempts.flatMap(put => put.observedVersions))];
+        // Keep the legacy single-choice field without duplicating a full order.
+        sessionStorage.setItem(key, JSON.stringify({ method, count, ...snapshot, unresolvedRankings, observedVersions,
+            sentRanking: method === 'winner' && !sameRanking(draft.ranking, sentRanking) ? sentRanking : undefined }));
+    } catch {
+        backup.current = { key, draft };
+        if (draft) clearBallotDraft(key);
+    }
 }
 function readBallotDraft(key: string, legacyKey: string, method: VotingMethod, count: number, candidates: Candidate[]): BallotDraft | null {
     try {
@@ -93,6 +103,7 @@ function readBallotDraft(key: string, legacyKey: string, method: VotingMethod, c
             || !draft.ranking.every((id: unknown) => typeof id === 'string' && ((id === '' && method === 'custom') || candidates.some(candidate => candidate.id === id)))
             || new Set(draft.ranking.filter(Boolean)).size !== draft.ranking.filter(Boolean).length
             || (method === 'full' && !isCompleteRanking(draft.ranking, candidates, count))
+            || (draft.observedVersions !== undefined && !Array.isArray(draft.observedVersions))
             || (draft.attempts !== undefined && (!Array.isArray(draft.attempts) || !draft.attempts.every((put: BallotState['attempts'][number]) =>
                 put && Array.isArray(put.ranking) && typeof put.acknowledged === 'boolean' && Array.isArray(put.observedVersions))))) {
             clearBallotDraft(sourceKey);
@@ -110,6 +121,7 @@ function readBallotDraft(key: string, legacyKey: string, method: VotingMethod, c
 function ParticipantApp() {
     const [data, setData] = useState<Bootstrap | null>(null);
     const ballot = useRef(initialBallot());
+    const draftBackup = useRef<DraftBackup | null>(null);
     const eventTitle = data?.event.title;
     useEffect(() => { document.title = eventTitle || siteTitle; }, [eventTitle]);
     const [error, setError] = useState('');
@@ -171,6 +183,7 @@ function ParticipantApp() {
     const draftKey = bootstrapDraftKey(data);
     const submitting = !!(draftKey && pendingSubmissions[draftKey]);
     useEffect(() => {
+        if (draftBackup.current?.key !== draftKey) draftBackup.current = null;
         if (previousDraft.current && previousDraft.current !== draftKey)
             clearBallotDraft(previousDraft.current);
         previousDraft.current = draftKey;
@@ -293,16 +306,17 @@ function ParticipantApp() {
     <main id="main-content">
       <Notice error>{connectionError}</Notice>{connectionError && <button type="button" className="ballot-retry" disabled={busy} onClick={() => refresh().catch(() => { })}>다시 불러오기</button>}<Notice error>{error}</Notice><Notice>{notice}</Notice>
       {!closedGuest && identity}
-      {rankedActivity && !(rankedActivity.published && connectionError) && <RankedVote key={rankedActivity.revision + ':' + rankedActivity.published + ':' + (rankedActivity.published ? rankedActivity.resultVisibility : '') + ':' + (data.participant?.id ?? '') + ':' + (data.participant?.draftSessionKey ?? '')} activity={rankedActivity} eventTitle={eventTitle} participant={data.participant} ballot={ballot} refresh={refresh} onRevisionChanged={refreshRankedView} onSessionMatched={sessionMatched} submitting={submitting} onSubmissionStart={beginSubmission}/>}
+      {rankedActivity && !(rankedActivity.published && connectionError) && <RankedVote key={rankedActivity.revision + ':' + rankedActivity.published + ':' + (rankedActivity.published ? rankedActivity.resultVisibility : '') + ':' + (data.participant?.id ?? '') + ':' + (data.participant?.draftSessionKey ?? '')} activity={rankedActivity} eventTitle={eventTitle} participant={data.participant} ballot={ballot} draftBackup={draftBackup} refresh={refresh} onRevisionChanged={refreshRankedView} onSessionMatched={sessionMatched} submitting={submitting} onSubmissionStart={beginSubmission}/>}
       {closedGuest && entry && identity}
     </main>
   </div>;
 }
-export function RankedVote({ activity, eventTitle, participant, ballot, refresh, onRevisionChanged, onSessionMatched, submitting = false, onSubmissionStart }: {
+export function RankedVote({ activity, eventTitle, participant, ballot, draftBackup, refresh, onRevisionChanged, onSessionMatched, submitting = false, onSubmissionStart }: {
     activity: Activity;
     eventTitle?: string;
     participant: Participant | null;
     ballot?: React.RefObject<BallotState>;
+    draftBackup?: React.RefObject<DraftBackup | null>;
     refresh: () => Promise<Bootstrap>;
     onRevisionChanged: (view: EventView, reason?: ViewChangeReason) => void;
     onSessionMatched?: () => void;
@@ -313,7 +327,7 @@ export function RankedVote({ activity, eventTitle, participant, ballot, refresh,
     if (activity.status === 'closed' && activity.published && (activity.resultVisibility !== 'participants' || participant))
         return <PublicResults view={view} activity={activity} eventTitle={eventTitle} submitted={participant?.submitted?.byob} participantId={activity.resultVisibility === 'participants' ? participant?.id : undefined} onRevisionChanged={onRevisionChanged}/>;
     if (activity.status === 'open' && participant)
-        return <AnswerForm key={participant.id} activity={activity} eventTitle={eventTitle} view={view} participant={participant} ballot={ballot} submitting={submitting} onSubmissionStart={onSubmissionStart} onRevisionChanged={onRevisionChanged} onSessionMatched={onSessionMatched} onSaved={async () => {
+        return <AnswerForm key={participant.id} activity={activity} eventTitle={eventTitle} view={view} participant={participant} ballot={ballot} draftBackup={draftBackup} submitting={submitting} onSubmissionStart={onSubmissionStart} onRevisionChanged={onRevisionChanged} onSessionMatched={onSessionMatched} onSaved={async () => {
                 const next = await refresh();
                 if (!isCurrentView(next.activities.find(row => row.id === view.id), view))
                     return false;
@@ -342,12 +356,13 @@ function matchesSession(detail: Detail, participant: Participant) {
 function canUseDraft(detail: Detail, participant: Participant) {
     return !participant.draftSessionKey || (detail.participantId === participant.id && detail.draftSessionKey === participant.draftSessionKey);
 }
-function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBallot, onSaved, onRevisionChanged, onSessionMatched, submitting, onSubmissionStart }: {
+function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBallot, draftBackup, onSaved, onRevisionChanged, onSessionMatched, submitting, onSubmissionStart }: {
     activity: Activity;
     eventTitle?: string;
     view: EventView;
     participant: Participant;
     ballot?: React.RefObject<BallotState>;
+    draftBackup?: React.RefObject<DraftBackup | null>;
     onSaved: () => Promise<boolean | void>;
     onRevisionChanged: (view: EventView, reason?: ViewChangeReason) => void;
     onSessionMatched?: () => void;
@@ -369,6 +384,8 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
     const submissionKey = ballotDraftKey(view, participant.id, participant.draftSessionKey);
     const localBallot = useRef(initialBallot(submissionKey));
     const ballot = sharedBallot ?? localBallot;
+    const localBackup = useRef<DraftBackup | null>(null);
+    const backup = draftBackup ?? localBackup;
     const activeDraftKey = detail && canUseDraft(detail, participant) ? submissionKey : null;
     const verifiedDetail = useRef(false);
     const sessionRetry = useRef(false);
@@ -418,13 +435,14 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
             const draftKey = verified ? submissionKey : null;
             let restore: BallotDraft | null | undefined;
             if (!loadedBootstrap.current || (verified !== verifiedDetail.current && (!verified || !ballot.current.draft))) {
-                restore = draftKey ? readBallotDraft(draftKey, ballotDraftKey(view, participant.id), method, count, candidates) : null;
+                restore = !draftKey ? null : backup.current?.key === draftKey ? backup.current.draft
+                    : readBallotDraft(draftKey, ballotDraftKey(view, participant.id), method, count, candidates);
             }
             verifiedDetail.current = verified;
             loadedBootstrap.current = observed;
             ballot.current = updateBallot(ballot.current, { type: 'detail', ranking: saved, ballotVersion: next.ballotVersion, restore });
             const { draft } = ballot.current;
-            storeBallotDraft(draftKey, method, count, draft);
+            storeBallotDraft(draftKey, method, count, draft, backup);
             setPhoto(current => current && (candidates.find(row => row.id === current.id) ?? null));
             const same = sameRanking(currentRanking.current, saved);
             setSubmission(result => {
@@ -447,7 +465,7 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
         finally {
             if (epoch === loadEpoch.current) loading.current = false;
         }
-    }, [view, onRevisionChanged, onSessionMatched, submissionKey, refreshSession, ballot]);
+    }, [view, onRevisionChanged, onSessionMatched, submissionKey, refreshSession, ballot, backup]);
     useEffect(() => { if (canLoad) { waitsForSubmission.current = false; void load(); } return () => { ++loadEpoch.current; }; }, [load, canLoad]);
     const busy = submitting || submission?.state === 'sending' || submission?.state === 'confirming';
     const participantChanged = submission?.state === 'participantChanged';
@@ -488,7 +506,7 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
     function applyBallot(event: BallotEvent) {
         if (ballot.current.key !== submissionKey) return;
         ballot.current = updateBallot(ballot.current, event);
-        storeBallotDraft(activeDraftKey, method, selectionCount, ballot.current.draft);
+        storeBallotDraft(activeDraftKey, method, selectionCount, ballot.current.draft, backup);
     }
     function changeRanking(update: SetStateAction<string[]>) {
         const next = typeof update === 'function' ? update(currentRanking.current) : update;
@@ -536,7 +554,7 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
         catch (e) {
             if (ballot.current.key !== submissionKey) return;
             const rejected = e instanceof ApiError && e.status < 500;
-            if (rejected) applyBallot({ type: 'reject' });
+            applyBallot({ type: rejected ? 'reject' : 'lost' });
             if (isParticipantChanged(e)) refreshSession('submissionRejected');
             else if (e instanceof ApiError && e.code === 'revision_changed') {
                 setSubmission(null);
@@ -568,6 +586,7 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
           </>}
         </section>
         {detail && <div className="form-footer">
+          {backup.current?.key === activeDraftKey && backup.current.draft && <Notice error>선택을 임시 저장하지 못했습니다. 새로고침하면 사라질 수 있습니다.</Notice>}
           {submission?.state === 'failed' && <Notice error>{submission.message}</Notice>}
           {submission?.state === 'unconfirmed' && <Notice error>투표는 저장됐지만 최신 저장본은 확인 중입니다. 연결을 확인해 주세요.</Notice>}
           {submission?.state === 'saved' && !hasDraft && sameRanking(ranking, savedRanking) && <Notice>투표를 저장했습니다.</Notice>}

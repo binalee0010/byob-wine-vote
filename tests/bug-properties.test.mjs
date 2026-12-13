@@ -289,6 +289,7 @@ test('only an unresolved send can explain a conflicting ballot version, even whe
     const baseline = { submittedRanking, unresolvedRankings, submittedBallotVersion: 'confirmed' };
     const draft = { ...baseline, observedBallotVersion: 'observed' };
     assert.equal(draftMatchesBallot(draft, saved, 'observed'), true);
+    assert.equal(draftMatchesBallot(draft, saved, 'confirmed'), true);
     const unresolved = unresolvedRankings.some(row => JSON.stringify(row) === JSON.stringify(saved));
     assert.equal(draftMatchesBallot(draft, saved, 'newer'), unresolved);
     assert.equal(draftMatchesBallot(baseline, saved, 'newer'), unresolved);
@@ -297,110 +298,179 @@ test('only an unresolved send can explain a conflicting ballot version, even whe
 });
 
 test('ballot interleavings preserve the latest edit, truthful submission status and session isolation', async t => {
-  const { environment, open, named, settle, submit } = await import('./participant-harness.mjs');
+  const { environment, open, named, ranking, settle, submit } = await import('./participant-harness.mjs');
   let now = 100000;
   t.mock.method(Date, 'now', () => now);
   const step = fc.constantFrom('edit a', 'edit b', 'edit c', 'edit b', 'send', 'send', 'commit', 'commit',
-    'ack', 'ack', 'delay', 'lose', 'reject', 'poll', 'poll', 'poll failure', 'detail', 'detail failure',
-    'other a', 'other b', 'other c', 'reload', 'close', 'reopen', 'login');
-  const prefix = fc.constantFrom([], ['edit b', 'send', 'commit'], ['edit b', 'send', 'commit', 'lose', 'edit c'],
-    ['edit b', 'send', 'commit', 'other a', 'delay', 'poll failure', 'ack', 'edit c'],
+    'ack', 'lose', 'reject', 'poll', 'poll failure', 'read poll', 'deliver poll', 'start detail', 'read detail',
+    'detail', 'detail', 'detail failure', 'other a', 'other b', 'other c', 'reload', 'close', 'reopen', 'login');
+  const prefix = fc.constantFrom([], ['edit b', 'other c', 'detail'], ['edit b', 'send', 'lose', 'edit c', 'login'],
+    ['start detail', 'read poll', 'other b', 'detail', 'deliver poll', 'edit c', 'detail'],
+    ['edit b', 'send', 'lose', 'edit c', 'commit', 'reload'],
+    ['edit b', 'send', 'commit', 'other a', 'poll', 'poll failure', 'ack', 'edit c'],
+    ['edit b', 'send', 'commit', 'other a', 'poll', 'poll failure', 'ack', 'edit b', 'send', 'reject', 'reload'],
     ['edit b', 'poll failure', 'send', 'commit', 'ack', 'edit a', 'send', 'close', 'reject', 'reopen'],
-    ['other c', 'detail failure', 'edit b']);
-  await fc.assert(fc.asyncProperty(prefix, fc.array(step, { minLength: 24, maxLength: 64 }), async (start, steps) => {
-    const env = environment('winner', ['a']), { state } = env;
+    ['other c', 'detail failure', 'edit b'], ['edit b', 'read detail', 'other c', 'detail']);
+  const methods = { winner: 'SingleWineBallot', custom: 'CustomRankBallot', full: 'RankedBallot' };
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...Object.keys(methods)), prefix,
+    fc.array(step, { minLength: 24, maxLength: 64 }), async (method, start, steps) => {
+    const order = id => ({ a: ['a', 'b', 'c'], b: ['b', 'c', 'a'], c: ['c', 'a', 'b'] })[id]
+      .slice(0, method === 'winner' ? 1 : method === 'custom' ? 2 : 3);
+    const env = environment(method, order('a')), { state } = env;
     const original = fetch;
-    // The oracle knows the actual commit order. The component sees only opaque version strings.
-    const model = { version: 0, seen: 0, confirmed: 'a', confirmedAt: 0, reads: 0, intent: null, possible: [] };
-    let app, request, saving, sessions = 0, changes = 0, restoring = false;
+    let server = { choice: 'a', version: 0 }, sessions = 0, changes = 0;
     const invalidate = () => { state.participant.detailVersion = 'detail-' + ++changes; };
     invalidate();
-    globalThis.fetch = async (path, init) => {
-      if (init.method === 'PUT') return new Promise((resolve, reject) => {
-        request = { path, init, resolve, reject, choice: JSON.parse(init.body).ranking[0] };
-      });
-      const result = await original(path, init);
-      if (result.ok && state.activity.status === 'open') {
-        model.seen = model.version;
-        if (path.endsWith('/activities/byob')) {
-          model.confirmed = state.saved[0]; model.confirmedAt = model.version; model.reads++;
-        }
+
+    // The voter knows only delivered reads and acknowledgements. The oracle can order their commits.
+    let confirmed = server, seen = 0, polled, awaiting = false, intent, restoring = true;
+    const uncertain = new Set();
+    const remember = (choice, sending = false) => {
+      const pending = uncertain.size || (polled === undefined ? awaiting : polled !== confirmed.version);
+      intent = !sending && !pending && choice === confirmed.choice ? null
+        : { choice, active: !sending && !pending, seen, possible: new Set(uncertain), key: state.participant.draftSessionKey };
+    };
+    const confirm = ballot => {
+      seen = Math.max(seen, ballot.version);
+      confirmed = ballot; polled = undefined; awaiting = false; uncertain.clear();
+      if (intent) {
+        const superseded = ballot.version > intent.seen && !intent.possible.has(ballot.choice);
+        if (intent.choice === ballot.choice || (superseded && (restoring || !intent.active))) intent = null;
+        else remember(intent.choice);
       }
-      return result;
+      restoring = false;
+    };
+
+    let app, request, saving, late, hold, poll, detail, lastDetailVersion;
+    const discardDetail = () => {
+      detail?.resolve(Response.json({ error: 'cancelled' }, { status: 503 }));
+      detail = null;
+    };
+    globalThis.fetch = async (path, init) => {
+      if (init.method === 'PUT') {
+        request = { path, init, ...Promise.withResolvers() };
+        return request.promise;
+      }
+      if (path.endsWith('/activities/byob')) {
+        detail = { path, init, since: lastDetailVersion, ...Promise.withResolvers() };
+        return detail.promise;
+      }
+      const snapshot = server, status = state.activity.status, version = state.participant.detailVersion, gate = hold;
+      const reply = await original(path, init);
+      if (gate) await gate.promise;
+      if (reply.ok) {
+        seen = Math.max(seen, snapshot.version); polled = snapshot.version; lastDetailVersion = version;
+        if (status === 'closed') { restoring = true; discardDetail(); }
+      }
+      return reply;
+    };
+    const render = async () => { app.render(); await settle(); app.render(); };
+    const deliverPoll = async () => {
+      if (!poll) return;
+      poll.resolve(); await poll.done; poll = null;
+    };
+    const readDetail = async action => {
+      if (!detail) return;
+      if (!detail.reply) {
+        state.detailFailure = action === 'detail failure';
+        detail.snapshot = server;
+        detail.reply = await original(detail.path, detail.init);
+        // Known limitation (Astra P2-2): never commit a lost PUT after a successful pre-commit detail read.
+        if (detail.reply.ok) late = null;
+      }
+      if (action === 'read detail') return;
+      if (detail.reply.ok && detail.since === lastDetailVersion) confirm(detail.snapshot);
+      detail.resolve(detail.reply); detail = null;
+      await settle();
     };
     const deliver = async kind => {
-      if (kind === 'lose') request.reject(new Error('lost reply'));
-      else {
-        model.possible.pop();
-        if (kind === 'ack') {
-          model.seen = Math.max(model.seen, request.version);
-          model.confirmed = request.choice; model.confirmedAt = request.version; model.intent = null;
-          request.resolve(request.reply);
-        } else request.resolve(Response.json({ error: '마감', code: 'activity_closed' }, { status: 409 }));
+      if (kind === 'lose') {
+        uncertain.add(intent.choice); intent.possible.add(intent.choice);
+        if (!request.committed) late = request;
+        request.reject(new Error('lost reply'));
+      } else if (kind === 'ack') {
+        confirmed = request.committed; seen = Math.max(seen, confirmed.version);
+        polled = undefined; awaiting = true; intent = null;
+        request.resolve(request.reply);
+      } else {
+        intent.active = !uncertain.size;
+        const unchanged = seen === confirmed.version && (polled === undefined || polled === confirmed.version);
+        if (intent.active && intent.choice === confirmed.choice && unchanged) intent = null;
+        request.resolve(Response.json({ error: '마감', code: 'activity_closed' }, { status: 409 }));
       }
       await saving; request = null;
     };
-    const ballot = () => named(app.render().tree, 'SingleWineBallot')?.props;
-    const record = choice => ({ choice, seen: model.seen, key: state.participant.draftSessionKey });
     try {
-      app = await open();
+      app = await open(); await readDetail('detail');
       for (const action of [...start, ...steps, 'reopen', 'reload', 'detail']) {
         now += 31000;
-        const before = model.reads, view = ballot();
-        if (action.startsWith('edit') && view && !view.disabled) {
-          const choice = action.at(-1);
-          view.onSelect(choice);
-          model.intent = choice === model.confirmed && model.seen === model.confirmedAt && !model.possible.length ? null : record(choice);
-        } else if (action === 'send' && view && !view.disabled && !request) {
-          model.intent = record(view.selectedId);
-          saving = submit(app); await settle();
-          assert.equal(request.choice, view.selectedId);
-          assert.equal(JSON.parse(request.init.body).expectedDraftSessionKey, model.intent.key);
-          model.possible.push(request.choice);
-        } else if (action === 'commit' && request && !request.reply && state.activity.status === 'open') {
-          request.reply = await original(request.path, request.init);
-          assert.equal(request.reply.status, 200); request.version = ++model.version; invalidate();
-        } else if ((action === 'ack' && request?.reply) || (action === 'reject' && request && !request.reply) || (action === 'lose' && request)) {
+        if (action.startsWith('edit') && !restoring && !request) {
+          const choice = action.at(-1), props = named(app.render().tree, methods[method]).props;
+          remember(choice);
+          if (method === 'winner') props.onSelect(choice);
+          else order(choice).forEach((id, place) => method === 'custom' ? props.onSelect(id, place) : props.onMove(id, place));
+        } else if (action === 'send' && !restoring && !request) {
+          const choice = intent?.choice ?? confirmed.choice;
+          remember(choice, true);
+          late = null; // Do not reorder two writes from this tab (A3).
+          saving = submit(app); discardDetail(); await settle();
+          const body = JSON.parse(request.init.body);
+          assert.deepEqual(body.ranking, order(choice));
+          assert.equal(body.expectedDraftSessionKey, intent.key);
+          request.choice = choice;
+        } else if (action === 'commit' && (request || late) && !request?.committed && state.activity.status === 'open') {
+          const write = request ?? late;
+          write.reply = await original(write.path, write.init);
+          assert.equal(write.reply.status, 200);
+          write.committed = server = { choice: write.choice, version: server.version + 1 };
+          late = null; invalidate();
+        } else if ((action === 'ack' && request?.committed && !poll) || (action === 'reject' && request && !request.committed) || (action === 'lose' && request)) {
           await deliver(action);
         } else if (action.startsWith('other') && state.activity.status === 'open') {
-          state.saved = [action.at(-1)]; model.version++; invalidate();
+          server = { choice: action.at(-1), version: server.version + 1 };
+          state.saved = order(server.choice); invalidate();
         } else if (action === 'close' || action === 'reopen') {
           state.activity.status = action === 'close' ? 'closed' : 'open';
         } else if (action === 'reload' || action === 'login') {
           if (request) await deliver('lose');
-          state.bootstrapFailure = state.detailFailure = false;
-          restoring = true;
+          await deliverPoll(); discardDetail();
+          state.bootstrapFailure = false; restoring = true;
           if (action === 'reload') { app.close(); app = await open(); }
           else {
             state.participant.draftSessionKey = (++sessions).toString(16).padStart(64, '0');
-            model.intent = null; model.possible = [];
+            intent = late = null; uncertain.clear();
             await env.poll();
+            // Check before a matching detail can mask a leaked draft or PUT from the old session.
+            const session = named(app.render().appTree, 'RankedVote').props.ballot.current;
+            assert.equal(session.draft, null);
+            assert.deepEqual(session.attempts, []);
           }
-        } else if (action.startsWith('poll') || action.startsWith('detail') || (action === 'delay' && request?.reply)) {
+          await readDetail('detail');
+        } else if (action === 'read poll' && !poll) {
+          state.bootstrapFailure = false; hold = Promise.withResolvers();
+          poll = { ...hold, done: env.poll() }; hold = null;
+        } else if (action === 'deliver poll') await deliverPoll();
+        else if (!poll && (action === 'poll' || action === 'poll failure')) {
           state.bootstrapFailure = action === 'poll failure';
-          state.detailFailure = action === 'detail failure';
-          if (action.startsWith('detail')) invalidate();
           await env.poll();
+        } else if (action.includes('detail')) {
+          if (!detail && !poll) {
+            state.bootstrapFailure = false; invalidate(); await env.poll(); await render();
+          }
+          if (action !== 'start detail') await readDetail(action);
         }
-        app.render(); await settle(); app.render(); await settle();
-        const current = ballot();
-        if (!current) { restoring = true; continue; }
-        const { intent, confirmed } = model;
+        await render();
+        if (restoring) {
+          assert.equal(named(app.render().tree, methods[method]), undefined, 'wait for detail in this session');
+          continue;
+        }
         if (intent) assert.equal(intent.key, state.participant.draftSessionKey);
-        if (model.reads !== before) {
-          const newer = intent && model.version > intent.seen && !model.possible.includes(confirmed);
-          if (intent && current.selectedId !== intent.choice) assert.ok(newer, 'no newer ballot explains the lost edit');
-          if (restoring && newer) assert.equal(current.selectedId, confirmed, 'a superseded stored draft must retire');
-          if (!intent) assert.equal(current.selectedId, confirmed, 'no edit belongs to this session');
-          model.intent = current.selectedId === confirmed ? null : record(intent.choice);
-          model.possible = []; restoring = false;
-        }
-        assert.equal(current.selectedId, model.intent?.choice ?? confirmed);
-        if (model.intent && (model.intent.choice !== confirmed || model.seen > model.confirmedAt))
-          assert.doesNotMatch(JSON.stringify(app.render().tree), /제출 완료|투표를 저장했습니다/);
+        assert.deepEqual(ranking(app, method), order(intent?.choice ?? confirmed.choice), action);
+        if (intent) assert.doesNotMatch(JSON.stringify(app.render().tree), /제출 완료|투표를 저장했습니다/);
       }
     } finally {
       if (request) await deliver('lose');
+      await deliverPoll(); discardDetail();
       app?.close(); env.restore();
     }
   }), runs(400));

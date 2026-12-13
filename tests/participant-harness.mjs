@@ -61,7 +61,7 @@ function environment(method = 'winner', saved = null) {
     }
     if (init.method === 'GET' && state.activity.status !== 'open') return Response.json({ error: '투표 마감', code: 'activity_unavailable' }, { status: 403 });
     if (init.method === 'GET' && state.detailFailure) return Response.json({ error: '상세 조회 실패' }, { status: 503 });
-    if (init.method === 'GET') return Response.json({ activity: state.activity, participantId: state.participant?.id, draftSessionKey: state.participant?.draftSessionKey, ballotVersion, candidates, selectionCount: method === 'full' ? 3 : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
+    if (init.method === 'GET') return Response.json({ activity: state.activity, participantId: state.participant?.id, draftSessionKey: state.participant?.draftSessionKey, ballotVersion, candidates, selectionCount: method === 'full' ? candidates.length : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
     const { expectedDraftSessionKey } = JSON.parse(init.body);
     if (expectedDraftSessionKey !== undefined && expectedDraftSessionKey !== state.participant.draftSessionKey)
       return Response.json({ error: '참여 세션이 변경되었습니다.', code: 'participant_changed' }, { status: 409 });

@@ -321,6 +321,38 @@ for (const superseded of [false, true]) test(`${method}: delayed PUT acknowledge
   } finally { app?.close(); env.restore(); }
 });
 
+for (const recovery of ['poll', 'reload']) test(`a delayed bootstrap cannot hide a newer detail confirmation on ${recovery}`, async () => {
+  const env = environment('winner', ['a']); let app, releaseDetail, releasePoll;
+  const original = fetch;
+  try {
+    app = await open();
+    env.state.participant.detailVersion = 'refresh';
+    await env.poll();
+    globalThis.fetch = async (path, init) => {
+      if (path.endsWith('/bootstrap')) {
+        const snapshot = await original(path, init);
+        await new Promise(resolve => { releasePoll = resolve; });
+        return snapshot;
+      }
+      await new Promise(resolve => { releaseDetail = resolve; });
+      return original(path, init);
+    };
+    app.render();
+    const delayed = env.poll(); await settle();
+    env.state.saved = ['b'];
+    releaseDetail(); await settle();
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    releasePoll(); await delayed;
+    globalThis.fetch = original;
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    if (recovery === 'reload') { app.close(); app = await open(); }
+    else { await settle(); await env.poll(); app.render(); await settle(); }
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'));
+    assert.deepEqual(env.state.saved, ['b']);
+  } finally { app?.close(); env.restore(); }
+});
+
 test('a pre-commit poll applied in the same render as the acknowledgement cannot invalidate the next edit', async () => {
   const env = environment('winner', ['a']); let app, releasePoll, releaseAck, releaseConfirmation;
   const original = fetch;
@@ -374,6 +406,20 @@ test('returning to an acknowledged ranking after a newer poll does not label the
     env.state.detailFailure = false;
     app.close(); app = await open();
     assert.deepEqual(ranking(app, 'winner'), ['b']); assert.deepEqual(env.state.saved, ['a']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a rejected unchanged resubmission shows the error without inventing an unsent edit', async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    app = await open();
+    env.state.activity.status = 'closed'; await submit(app);
+    env.state.activity.status = 'open'; await env.poll();
+    assert.ok(hasText(app, '투표 마감'));
+    assert.equal(hasText(app, '수정 중'), false);
+    assert.equal(env.storage.size, 0);
+    assert.deepEqual(ranking(app, 'winner'), ['a']);
+    assert.deepEqual(env.state.saved, ['a']);
   } finally { app?.close(); env.restore(); }
 });
 
@@ -1271,6 +1317,70 @@ for (const changedScope of ['round', 'participant', 'session']) test(`an old ${c
     assert.equal(named(app.render().tree, 'SingleWineBallot').props.disabled, false);
     named(app.render().tree, 'SingleWineBallot').props.onSelect('a');
     app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['a']); assert.deepEqual(env.state.saved, ['c']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('identical failed full ballots stay small enough to persist a later edit with 200 wines', async () => {
+  const env = environment('full'); let app, largest = 0;
+  const ids = Array.from({ length: 200 }, () => crypto.randomUUID());
+  env.state.candidates.splice(0, 3, ...ids.map((id, index) => ({ id, number: index + 1, name: id })));
+  const write = sessionStorage.setItem;
+  sessionStorage.setItem = (key, value) => {
+    largest = Math.max(largest, value.length);
+    if (value.length > 5 * 1024 * 1024) throw new Error('quota');
+    write(key, value);
+  };
+  try {
+    app = await open(); env.state.saveFailure = true;
+    const move = id => named(app.render().tree, 'RankedBallot').props.onMove(id, 0);
+    move(ids[1]);
+    for (let i = 0; i < 350; i++) await submit(app);
+    assert.equal(env.requests.filter(([, method]) => method === 'PUT').length, 350);
+    move(ids[2]);
+    // One copy each of the edited order and the single distinct uncertain order.
+    assert.ok(largest < 3 * JSON.stringify(ids).length, `largest draft was ${largest} characters`);
+    assert.equal([...env.storage.values()][0].split(ids[0]).length - 1, 2);
+    await submit(app); move(ids[3]);
+    assert.equal([...env.storage.values()][0].split(ids[0]).length - 1, 3, 'a second distinct uncertain order adds one copy');
+    app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'full'), [ids[3], ids[2], ids[1], ids[0], ...ids.slice(4)]);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a quota failure removes the obsolete stored draft and never transfers the in-memory edit to a new login', async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    app = await open(); choose(app, 'winner');
+    sessionStorage.setItem = () => { throw new Error('quota'); };
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    assert.equal(env.storage.size, 0);
+    assert.ok(hasText(app, '임시 저장하지 못했습니다'));
+    env.state.participant.draftSessionKey = 'b'.repeat(64);
+    await env.poll(); app.render(); await settle();
+    assert.deepEqual(ranking(app, 'winner'), ['a']);
+    assert.equal(hasText(app, '임시 저장하지 못했습니다'), false);
+    app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['a']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a failed storage write cannot resurrect a stale choice on a same-round remount', async () => {
+  const env = environment('winner', ['a']); let app;
+  const storage = sessionStorage;
+  try {
+    app = await open(); choose(app, 'winner');
+    globalThis.sessionStorage = { ...storage, setItem() { throw new Error('full'); }, removeItem() { throw new Error('blocked'); } };
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    assert.deepEqual(JSON.parse([...env.storage.values()][0]).ranking, ['b']);
+    env.state.activity.status = 'closed'; await env.poll(); app.render();
+    env.state.activity.status = 'open'; await env.poll(); app.render(); await settle();
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.ok(hasText(app, '임시 저장하지 못했습니다'));
+    globalThis.sessionStorage = storage;
+    env.state.participant.detailVersion = 'retry'; await env.poll(); app.render(); await settle();
+    assert.equal(hasText(app, '임시 저장하지 못했습니다'), false);
+    app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
   } finally { app?.close(); env.restore(); }
 });
 
