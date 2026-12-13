@@ -197,7 +197,8 @@ for (const edit of [null, 'c', 'a']) test(`a lost PUT response preserves the nex
     assert.ok(hasText(app, '연결을 확인한 뒤')); assert.deepEqual(env.state.saved, ['b']);
     if (edit) named(app.render().tree, 'SingleWineBallot').props.onSelect(edit);
     assert.ok(hasText(app, '확인 중'));
-    assert.doesNotMatch(JSON.stringify(app.render().tree), /제출 완료|미제출|아직 제출되지 않았습니다/);
+    assert.doesNotMatch(JSON.stringify(app.render().tree), /제출 완료|미제출/);
+    assert.equal(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'), !!edit);
     if (edit === 'a') env.state.participant.detailVersion = 'changed';
     await env.poll(); app.render(); await settle(); app.render();
     assert.equal(hasText(app, '연결을 확인한 뒤'), false);
@@ -207,6 +208,23 @@ for (const edit of [null, 'c', 'a']) test(`a lost PUT response preserves the nex
       app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), [edit]);
       assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'));
     } else assert.equal(env.storage.size, 0);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 1);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const committed of [true, false]) test(`reload before the next poll keeps an edit after an uncertain PUT (committed: ${committed})`, async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    env.state.lostResponse = committed; env.state.saveFailure = !committed;
+    app = await open(); choose(app, 'winner'); await submit(app);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    assert.deepEqual(env.state.saved, [committed ? 'b' : 'a']);
+    app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'));
+    // After confirmation, a later change to the other possible answer must supersede the draft.
+    app.close(); env.state.saved = [committed ? 'a' : 'b']; app = await open();
+    assert.deepEqual(ranking(app, 'winner'), env.state.saved); assert.equal(env.storage.size, 0);
     assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 1);
   } finally { app?.close(); env.restore(); }
 });
@@ -270,6 +288,12 @@ for (const own of [false, true]) test(`a failed detail read keeps the status neu
     assert.equal(JSON.stringify(footer).includes('투표를 저장했습니다.'), own);
     assert.doesNotMatch(JSON.stringify(footer), /미제출|아직 제출되지 않았습니다|제출 완료/);
     assert.deepEqual(ranking(app, 'winner'), ['b']);
+    if (own) {
+      named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+      assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'));
+      named(app.render().tree, 'SingleWineBallot').props.onSelect('b');
+      assert.equal(hasText(app, '수정 중'), false);
+    }
     now += 6000; env.state.detailFailure = false; await env.poll(); app.render(); await settle(); app.render();
     assert.equal(hasText(app, '확인 중'), false); assert.equal(hasText(app, '상세 조회 실패'), false);
     assert.ok(hasText(app, own ? '투표를 저장했습니다.' : '제출 완료')); assert.equal(env.storage.size, 0);
@@ -852,7 +876,7 @@ test('confirmation recovery preserves a newer unsaved draft and never presents i
     app = await open(); choose(app, 'winner'); env.state.bootstrapFailure = true; await submit(app); app.render();
     named(app.render().tree, 'SingleWineBallot').props.onSelect('c'); app.render();
     assert.equal(hasText(app, '투표는 저장됐지만'), true);
-    assert.equal(hasText(app, '확인 중'), true); assert.equal(hasText(app, '아직 제출되지 않았습니다.'), false);
+    assert.equal(hasText(app, '확인 중'), true); assert.equal(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'), true);
     env.state.bootstrapFailure = false; env.state.participant = { ...env.state.participant, submitted: { byob: false } };
     await env.poll(); app.render(); assert.equal(hasText(app, '투표는 저장됐지만'), true);
     env.state.participant = { ...env.state.participant, submitted: { byob: true } };
