@@ -37,19 +37,17 @@ Detail joins the active session, participant and optional answer, then rechecks 
 Before using a ballot or draft, the client checks the participant ID and `draftSessionKey` against bootstrap.
 A mismatch or lost session triggers a new bootstrap. Only the form that reported the mismatch clears the notice
 when its retry matches. A session-bound draft requires both matching fields to restore, update, clear or submit
-it. If older detail responses omit the binding, a participant can still vote manually. Those selections stay
-in memory and the client omits a missing session key from the submission.
+it. With unbound detail from an older Worker, manual selections stay in memory. A substituted full ranking
+requires an explicit edit or confirmation before submission. Verified detail can restore the bound draft.
 
-A tab stores its latest selection separately from the confirmed ranking, its version and unresolved submissions.
-Within the same poll, revision and session, both reload and refresh compare a pending draft with the ballot
-version observed at the edit, falling back to the confirmed version. Only an unresolved submission matching
-the saved ranking can explain a conflicting version. Ranking equality alone is a fallback when versions are
-unavailable. After a successful PUT, the next successful bootstrap counts as a new observation even when its
-version was also seen before the acknowledgement. Ordinary active edits survive polling, including a definite
-rejection with no earlier submission pending. A matching detail read clears an identical draft or
-records the saved ranking and version alongside the unsent edit and retires the pending submissions.
-Restoring never submits a ballot. See `tests/participant-draft.test.mjs`, `tests/participant-status.test.mjs`,
-`tests/voting.test.mjs` and `tests/bug-properties.test.mjs`.
+`updateBallot` in `src/forms.ts` numbers each applied bootstrap and detail read. It tracks the confirmed
+ranking and version, and each PUT's ranking, acknowledgement, returned version and versions seen while
+outstanding. An edit freezes that evidence. Retry timing never determines whether a PUT is unresolved.
+On reload or pending refresh, an exact known version or an unresolved PUT matching the saved ranking
+preserves the edit. An unexplained newer ballot supersedes it. Live ordinary edits survive polling,
+including after a definite rejection with no unresolved PUT left. Verified detail retires the attempts
+and clears an identical draft or rebases the surviving edit. Restoration never submits a ballot.
+See `tests/ballot-state.test.mjs`, `tests/participant-draft.test.mjs` and `tests/bug-properties.test.mjs`.
 
 ## Not invariants (by design)
 
