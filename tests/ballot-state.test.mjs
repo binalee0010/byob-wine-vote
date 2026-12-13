@@ -65,6 +65,20 @@ test('rejecting an unchanged ballot clears only an uncontested resubmission', ()
   assert.equal(run(delayed, poll('b1'), send('b'), reject).draft, null);
 });
 
+test('polls repeating versions known before dispatch cannot turn a rejected retry into an edit', () => {
+  for (const before of [start, run(start, poll('b1'))]) {
+    const saved = run(before, send('a'), poll('a1'), poll(before.bootstrap.ballotVersion), ack('a2'));
+    const rejected = run(saved, send('a'), { type: 'reject' });
+    assert.equal(rejected.draft, null);
+    assert.equal(rejected.active, false);
+    assert.equal(run(rejected, poll('c1'), detail('c', 'c1')).draft, null);
+  }
+  const olderPoll = run(start, detail('b', 'b1'), send('b'), poll('a1'), ack('b2'), send('b'), { type: 'reject' });
+  assert.equal(olderPoll.draft, null);
+  const competing = run(start, send('a'), poll('a1'), poll('b1'), ack('a2'), send('a'), { type: 'reject' });
+  assert.deepEqual(competing.draft.ranking, ['a']);
+});
+
 test('retries retain one unresolved ranking and bounded observations, even after a rejected retry', () => {
   let state = run(start, send('b'), { type: 'lost' });
   for (let n = 0; n < 100; n++) state = run(state, poll('v' + n), send('b'), { type: 'lost' });

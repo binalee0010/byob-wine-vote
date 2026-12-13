@@ -46,14 +46,16 @@ outstanding. An edit freezes that evidence. Retry timing never determines whethe
 On reload or pending refresh, either the confirmed or observed version can match, even if a stale poll
 arrived last. An unresolved PUT matching the saved ranking also preserves the edit. An unexplained newer
 ballot supersedes a pending or restored edit. Live ordinary edits survive polling. A definite rejection
-of an unchanged ballot leaves no edit unless evidence conflicts.
+of an unchanged ballot leaves no edit unless evidence conflicts. A poll repeating a version known before
+dispatch cannot conflict with that PUT's acknowledgement.
 Verified detail retires the attempts and clears an identical draft or rebases the surviving edit.
 Repeated uncertain sends of one ranking share evidence. Each PUT retains up to 32 distinct recent poll
-versions. A failed storage write warns the voter and keeps the verified draft in memory for that session
-and round. Restoration never submits a ballot.
+versions. Within the same session and round, a remounted form prefers the last verified in-memory choice
+or removal. A blocked read leaves storage untouched. A failed removal warns the voter and retries on
+polls and page exit. Restoration never submits a ballot.
 See `tests/ballot-state.test.mjs`, `tests/participant-draft.test.mjs` and `tests/bug-properties.test.mjs`.
 
-**Known limitations** — A successful detail read can retire an uncertain PUT before it commits.
+**Known limitations** — Applying a pre-commit detail snapshot can retire an uncertain PUT too early.
 The late commit can then replace a newer local edit. Resolving this requires server-side write ordering or submission IDs.
 
 ## Not invariants (by design)

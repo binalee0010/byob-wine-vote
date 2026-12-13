@@ -56,7 +56,7 @@ export function sameRanking(selection: string[], saved?: string[] | null) {
 }
 
 type PutAttempt = {
-  ranking: string[]; acknowledged: boolean; ballotVersion?: string; observedVersions: string[];
+  ranking: string[]; acknowledged: boolean; ballotVersion?: string; pollAtSend?: string; observedVersions: string[];
 };
 // shortcut: keep the 32 most recent distinct observations per PUT until writes have server-side ordering.
 const observationLimit = 32;
@@ -83,7 +83,7 @@ type BallotPoll = { ballotVersion?: string; detailVersion?: string; submitted?: 
 export type BallotState = {
   key: string; sequence: number;
   bootstrap: BallotPoll & { sequence: number };
-  confirmed: { sequence: number; ranking: string[] | null; ballotVersion?: string };
+  confirmed: { sequence: number; ranking: string[] | null; ballotVersion?: string; conflict?: boolean };
   attempts: PutAttempt[];
   draft: BallotDraft | null;
   active: boolean;
@@ -137,15 +137,20 @@ export function updateBallot(state: BallotState, event: BallotEvent): BallotStat
       return withDraft(state, event.ranking, !pending, draft?.sentRanking);
     }
     case 'send': {
-      const put = { ranking: event.ranking, acknowledged: false, observedVersions: [] };
+      const put = { ranking: event.ranking, acknowledged: false, pollAtSend: bootstrap.ballotVersion, observedVersions: [] };
       return withDraft({ ...state, attempts: [...attempts, put] }, event.ranking, false, event.ranking);
     }
     case 'ack': {
       const sent = attempts.at(-1);
       if (!sent || sent.acknowledged) return state;
-      const ack = { ...sent, acknowledged: true, ballotVersion: event.ballotVersion };
+      const { pollAtSend, ...attempt } = sent;
+      const ack = { ...attempt, acknowledged: true, ballotVersion: event.ballotVersion };
+      // Polls that repeat the dispatch snapshot cannot be competing writes.
+      const conflict = sent.observedVersions.some(version => version !== event.ballotVersion
+        && version !== confirmed.ballotVersion && version !== pollAtSend
+        && !attempts.some(put => put.acknowledged && put.observedVersions.includes(version)));
       const next = { ...state, attempts: [...attempts.slice(0, -1).filter(put => !put.acknowledged), ack], active: false, draft: null,
-        confirmed: { sequence: state.sequence, ranking: sent.ranking, ballotVersion: event.ballotVersion } };
+        confirmed: { sequence: state.sequence, ranking: sent.ranking, ballotVersion: event.ballotVersion, conflict } };
       return draft && !sameRanking(draft.ranking, sent.ranking) ? withDraft(next, draft.ranking, false) : next;
     }
     case 'lost':
@@ -156,9 +161,7 @@ export function updateBallot(state: BallotState, event: BallotEvent): BallotStat
       // An earlier unresolved send of the same ranking already covers every poll during this retry.
       if (event.type === 'lost' && !remaining.some(put => !put.acknowledged && sameRanking(put.ranking, sent.ranking))) return state;
       const unresolved = remaining.some(put => !put.acknowledged);
-      const conflict = bootstrap.sequence > confirmed.sequence
-        ? bootstrap.ballotVersion !== confirmed.ballotVersion
-        : remaining.some(put => put.observedVersions.some(version => version !== confirmed.ballotVersion));
+      const conflict = bootstrap.sequence > confirmed.sequence ? bootstrap.ballotVersion !== confirmed.ballotVersion : confirmed.conflict;
       if (draft && !unresolved && !conflict && sameRanking(draft.ranking, confirmed.ranking))
         return { ...state, attempts: remaining, active: false, draft: null };
       // A rejection removes evidence. It does not move the edit past an intervening poll.

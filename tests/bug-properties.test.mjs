@@ -301,7 +301,7 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
   const { environment, open, named, ranking, settle, submit } = await import('./participant-harness.mjs');
   let now = 100000;
   t.mock.method(Date, 'now', () => now);
-  const step = fc.constantFrom('edit a', 'edit b', 'edit c', 'edit b', 'send', 'send', 'commit', 'commit',
+  const step = fc.constantFrom('edit a', 'edit b', 'edit c', 'edit b', 'send', 'send', 'commit', 'commit oldest',
     'ack', 'lose', 'reject', 'poll', 'poll failure', 'read poll', 'deliver poll', 'start detail', 'read detail',
     'detail', 'detail', 'detail failure', 'other a', 'other b', 'other c', 'reload', 'close', 'reopen', 'login');
   const prefix = fc.constantFrom([], ['edit b', 'other c', 'detail'], ['edit b', 'send', 'lose', 'edit c', 'login'],
@@ -312,8 +312,7 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
     ['edit b', 'poll failure', 'send', 'commit', 'ack', 'edit a', 'send', 'close', 'reject', 'reopen'],
     ['other c', 'detail failure', 'edit b'], ['edit b', 'read detail', 'other c', 'detail']);
   const methods = { winner: 'SingleWineBallot', custom: 'CustomRankBallot', full: 'RankedBallot' };
-  await fc.assert(fc.asyncProperty(fc.constantFrom(...Object.keys(methods)), prefix,
-    fc.array(step, { minLength: 24, maxLength: 64 }), async (method, start, steps) => {
+  async function runSchedule(method, steps) {
     const order = id => ({ a: ['a', 'b', 'c'], b: ['b', 'c', 'a'], c: ['c', 'a', 'b'] })[id]
       .slice(0, method === 'winner' ? 1 : method === 'custom' ? 2 : 3);
     const env = environment(method, order('a')), { state } = env;
@@ -341,7 +340,8 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
       restoring = false;
     };
 
-    let app, request, saving, late, hold, poll, detail, lastDetailVersion;
+    const writes = [];
+    let app, request, saving, hold, poll, detail, lastDetailVersion;
     const discardDetail = () => {
       detail?.resolve(Response.json({ error: 'cancelled' }, { status: 503 }));
       detail = null;
@@ -375,24 +375,27 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
         state.detailFailure = action === 'detail failure';
         detail.snapshot = server;
         detail.reply = await original(detail.path, detail.init);
-        // Known limitation (Astra P2-2): never commit a lost PUT after a successful pre-commit detail read.
-        if (detail.reply.ok) late = null;
       }
       if (action === 'read detail') return;
-      if (detail.reply.ok && detail.since === lastDetailVersion) confirm(detail.snapshot);
+      if (detail.reply.ok && detail.since === lastDetailVersion) {
+        // Astra P2-2: only an applied pre-commit snapshot retires a still-uncertain PUT.
+        fc.pre(!detail.commitSinceRead);
+        writes.length = 0;
+        confirm(detail.snapshot);
+      }
       detail.resolve(detail.reply); detail = null;
       await settle();
     };
     const deliver = async kind => {
       if (kind === 'lose') {
         uncertain.add(intent.choice); intent.possible.add(intent.choice);
-        if (!request.committed) late = request;
         request.reject(new Error('lost reply'));
       } else if (kind === 'ack') {
         confirmed = request.committed; seen = Math.max(seen, confirmed.version);
         polled = undefined; awaiting = true; intent = null;
         request.resolve(request.reply);
       } else {
+        assert.equal(writes.pop(), request);
         intent.active = !uncertain.size;
         const unchanged = seen === confirmed.version && (polled === undefined || polled === confirmed.version);
         if (intent.active && intent.choice === confirmed.choice && unchanged) intent = null;
@@ -402,7 +405,7 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
     };
     try {
       app = await open(); await readDetail('detail');
-      for (const action of [...start, ...steps, 'reopen', 'reload', 'detail']) {
+      for (const action of [...steps, 'reopen', 'reload', 'detail']) {
         now += 31000;
         if (action.startsWith('edit') && !restoring && !request) {
           const choice = action.at(-1), props = named(app.render().tree, methods[method]).props;
@@ -412,18 +415,20 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
         } else if (action === 'send' && !restoring && !request) {
           const choice = intent?.choice ?? confirmed.choice;
           remember(choice, true);
-          late = null; // Do not reorder two writes from this tab (A3).
           saving = submit(app); discardDetail(); await settle();
           const body = JSON.parse(request.init.body);
           assert.deepEqual(body.ranking, order(choice));
           assert.equal(body.expectedDraftSessionKey, intent.key);
           request.choice = choice;
-        } else if (action === 'commit' && (request || late) && !request?.committed && state.activity.status === 'open') {
-          const write = request ?? late;
+          writes.push(request);
+        } else if ((action === 'commit' || action === 'commit oldest') && writes.length && state.activity.status === 'open') {
+          const write = action === 'commit oldest' ? writes.shift() : writes.pop();
           write.reply = await original(write.path, write.init);
           assert.equal(write.reply.status, 200);
           write.committed = server = { choice: write.choice, version: server.version + 1 };
-          late = null; invalidate();
+          if (action === 'commit') writes.length = 0; // A3: an older PUT cannot follow a newer commit from this tab.
+          if (detail?.snapshot) detail.commitSinceRead = true;
+          invalidate();
         } else if ((action === 'ack' && request?.committed && !poll) || (action === 'reject' && request && !request.committed) || (action === 'lose' && request)) {
           await deliver(action);
         } else if (action.startsWith('other') && state.activity.status === 'open') {
@@ -438,7 +443,7 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
           if (action === 'reload') { app.close(); app = await open(); }
           else {
             state.participant.draftSessionKey = (++sessions).toString(16).padStart(64, '0');
-            intent = late = null; uncertain.clear();
+            intent = null; writes.length = 0; uncertain.clear();
             await env.poll();
             // Check before a matching detail can mask a leaked draft or PUT from the old session.
             const session = named(app.render().appTree, 'RankedVote').props.ballot.current;
@@ -468,12 +473,27 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
         assert.deepEqual(ranking(app, method), order(intent?.choice ?? confirmed.choice), action);
         if (intent) assert.doesNotMatch(JSON.stringify(app.render().tree), /제출 완료|투표를 저장했습니다/);
       }
+      return { saved: state.saved, selected: ranking(app, method) };
     } finally {
       if (request) await deliver('lose');
       await deliverPoll(); discardDetail();
       app?.close(); env.restore();
     }
-  }), runs(400));
+  }
+
+  for (const [name, schedule] of [
+    ['after a rejected retry', ['send', 'reject', 'commit']],
+    ['before a retry is rejected', ['send', 'commit oldest', 'reject']],
+    ['after a discarded detail snapshot', ['read detail', 'other a', 'poll', 'detail', 'commit']],
+    ['before a stale detail snapshot is discarded', ['read detail', 'commit', 'poll', 'detail']],
+  ]) await t.test('a lost PUT can still commit ' + name, async () => {
+    const result = await runSchedule('winner', ['edit b', 'send', 'lose', 'edit c', ...schedule]);
+    assert.deepEqual(result, { saved: ['b'], selected: ['c'] });
+  });
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...Object.keys(methods)), prefix,
+    fc.array(step, { minLength: 24, maxLength: 64 }), async (method, start, steps) => {
+      await runSchedule(method, [...start, ...steps]);
+    }), runs(400));
 });
 
 test('any candidate change invalidates both reset confirmations, even when the list returns to its old contents', async () => {

@@ -71,15 +71,21 @@ function bootstrapDraftKey(data: Bootstrap | null) {
     return activity && data?.participant ? ballotDraftKey(activity, data.participant.id, data.participant.draftSessionKey) : null;
 }
 function clearBallotDraft(key: string | null) {
-    if (!key) return;
-    try { sessionStorage.removeItem(key); } catch { /* Voting remains available when browser storage is blocked. */ }
+    if (!key) return true;
+    try { sessionStorage.removeItem(key); return true; } catch { return false; }
 }
-type DraftBackup = { key: string; draft: BallotDraft | null };
+type DraftBackup = { key: string; draft: BallotDraft | null; error?: 'read' | 'write'; removalFailed?: boolean };
+function retryDraftRemoval(backup: DraftBackup | null) {
+    if (backup?.removalFailed) backup.removalFailed = !clearBallotDraft(backup.key);
+}
 function storeBallotDraft(key: string | null, method: VotingMethod, count: number, draft: BallotDraft | null, backup: React.RefObject<DraftBackup | null>) {
     if (!key) return;
-    backup.current = null;
+    backup.current = { key, draft };
+    if (!draft) {
+        backup.current.removalFailed = !clearBallotDraft(key);
+        return;
+    }
     try {
-        if (!draft) return sessionStorage.removeItem(key);
         // On restore we only need the distinct possible answers and versions, not the PUT history.
         const { attempts, sentRanking, ...snapshot } = draft;
         const unresolvedRankings = attempts?.filter(put => !put.acknowledged && !sameRanking(put.ranking, draft.ranking)).map(put => put.ranking);
@@ -88,16 +94,17 @@ function storeBallotDraft(key: string | null, method: VotingMethod, count: numbe
         sessionStorage.setItem(key, JSON.stringify({ method, count, ...snapshot, unresolvedRankings, observedVersions,
             sentRanking: method === 'winner' && !sameRanking(draft.ranking, sentRanking) ? sentRanking : undefined }));
     } catch {
-        backup.current = { key, draft };
-        if (draft) clearBallotDraft(key);
+        backup.current.error = 'write';
+        backup.current.removalFailed = !clearBallotDraft(key);
     }
 }
-function readBallotDraft(key: string, legacyKey: string, method: VotingMethod, count: number, candidates: Candidate[]): BallotDraft | null {
+function readBallotDraft(key: string, legacyKey: string, method: VotingMethod, count: number, candidates: Candidate[]): BallotDraft | null | undefined {
     try {
         const current = sessionStorage.getItem(key);
         const sourceKey = current !== null ? key : legacyKey;
         const serialized = current ?? sessionStorage.getItem(legacyKey);
-        const draft = JSON.parse(serialized ?? 'null');
+        let draft;
+        try { draft = JSON.parse(serialized ?? 'null'); } catch { clearBallotDraft(sourceKey); return null; }
         if (!draft) return null;
         if (draft.method !== method || draft.count !== count || !Array.isArray(draft.ranking) || draft.ranking.length > count
             || !draft.ranking.every((id: unknown) => typeof id === 'string' && ((id === '' && method === 'custom') || candidates.some(candidate => candidate.id === id)))
@@ -116,7 +123,7 @@ function readBallotDraft(key: string, legacyKey: string, method: VotingMethod, c
             delete draft.observedBallotVersion;
         }
         return draft;
-    } catch { clearBallotDraft(key); return null; }
+    } catch { return undefined; } // An unreadable slot may still contain a valid draft.
 }
 function ParticipantApp() {
     const [data, setData] = useState<Bootstrap | null>(null);
@@ -159,6 +166,7 @@ function ParticipantApp() {
             if (typeof next.event?.title !== 'string' || !Array.isArray(next.activities))
                 throw new Error('투표 정보를 불러오지 못했습니다. 다시 시도해 주세요.');
             if (epoch === pollEpoch.current) {
+                retryDraftRemoval(draftBackup.current);
                 // Polls and PUT replies can be batched into one render. Record the read on receipt.
                 ballot.current = updateBallot(ballot.current, { type: 'bootstrap', key: bootstrapDraftKey(next) ?? '',
                     ballotVersion: next.participant?.ballotVersion, detailVersion: next.participant?.detailVersion, submitted: next.participant?.submitted?.byob });
@@ -182,6 +190,11 @@ function ParticipantApp() {
     const previousDraft = useRef<string | null>(null);
     const draftKey = bootstrapDraftKey(data);
     const submitting = !!(draftKey && pendingSubmissions[draftKey]);
+    useEffect(() => {
+        const retry = () => retryDraftRemoval(draftBackup.current);
+        window.addEventListener?.('pagehide', retry);
+        return () => { window.removeEventListener?.('pagehide', retry); retry(); };
+    }, []);
     useEffect(() => {
         if (draftBackup.current?.key !== draftKey) draftBackup.current = null;
         if (previousDraft.current && previousDraft.current !== draftKey)
@@ -433,16 +446,21 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
             const count = next.selectionCount ?? (method === 'custom' ? next.activity.rankPoints?.length ?? 0 : method === 'winner' ? 1 : candidates.length);
             const initial = method === 'full' ? candidates.map(candidate => candidate.id) : [];
             const draftKey = verified ? submissionKey : null;
+            const memory = backup.current?.key === draftKey ? backup.current : null;
             let restore: BallotDraft | null | undefined;
-            if (!loadedBootstrap.current || (verified !== verifiedDetail.current && (!verified || !ballot.current.draft))) {
-                restore = !draftKey ? null : backup.current?.key === draftKey ? backup.current.draft
+            const restoring = !loadedBootstrap.current || memory?.error === 'read'
+                || (verified !== verifiedDetail.current && (!verified || !ballot.current.draft));
+            if (restoring) {
+                restore = !draftKey ? null : memory && memory.error !== 'read' ? memory.draft
                     : readBallotDraft(draftKey, ballotDraftKey(view, participant.id), method, count, candidates);
             }
+            const unreadable = restoring && restore === undefined;
             verifiedDetail.current = verified;
             loadedBootstrap.current = observed;
-            ballot.current = updateBallot(ballot.current, { type: 'detail', ranking: saved, ballotVersion: next.ballotVersion, restore });
+            ballot.current = updateBallot(ballot.current, { type: 'detail', ranking: saved, ballotVersion: next.ballotVersion, restore: unreadable ? null : restore });
             const { draft } = ballot.current;
-            storeBallotDraft(draftKey, method, count, draft, backup);
+            if (unreadable) backup.current = { key: submissionKey, draft: null, error: 'read' };
+            else storeBallotDraft(draftKey, method, count, draft, backup);
             setPhoto(current => current && (candidates.find(row => row.id === current.id) ?? null));
             const same = sameRanking(currentRanking.current, saved);
             setSubmission(result => {
@@ -472,20 +490,25 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
     const checkAfter = submission && 'after' in submission ? submission.after : undefined;
     const { bootstrap, confirmed } = ballot.current;
     const previous = loadedBootstrap.current;
+    const storage = backup.current?.key === activeDraftKey ? backup.current : null;
+    const retryRead = storage?.error === 'read' && bootstrap.sequence > (previous?.sequence ?? 0);
     const stale = !!previous && (bootstrap.detailVersion !== previous.detailVersion || !!detailError
         || (bootstrap.sequence > confirmed.sequence && bootstrap.ballotVersion !== confirmed.ballotVersion)
         || (submission?.state === 'failed' && checkAfter !== undefined)
         || (!previous.submitted && bootstrap.submitted && !confirmed.ranking && !detail?.mine));
     useEffect(() => {
         if (busy || (checkAfter !== undefined && bootstrap.sequence <= checkAfter)) return;
-        if (participantChanged || stale) {
+        if (participantChanged || stale || retryRead) {
             if (!loading.current && Date.now() >= retry.current.at) {
+                if (retryRead && !stale && !participantChanged) {
+                    try { sessionStorage.getItem(submissionKey); } catch { return; }
+                }
                 if (participantChanged) setSubmission(null);
                 void load();
             }
         } else if (submission?.state === 'unconfirmed' && bootstrap.submitted)
             setSubmission(null);
-    }, [bootstrap.sequence, bootstrap.submitted, stale, detail, busy, participantChanged, checkAfter, submission, load]);
+    }, [bootstrap.sequence, bootstrap.submitted, stale, detail, busy, participantChanged, checkAfter, submission, load, retryRead, submissionKey]);
     const candidates = detail?.candidates ?? [];
     const method = detail?.activity.votingMethod ?? activity.votingMethod ?? 'full';
     const rankPoints = detail?.activity.rankPoints ?? activity.rankPoints ?? [];
@@ -586,7 +609,9 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
           </>}
         </section>
         {detail && <div className="form-footer">
-          {backup.current?.key === activeDraftKey && backup.current.draft && <Notice error>선택을 임시 저장하지 못했습니다. 새로고침하면 사라질 수 있습니다.</Notice>}
+          {storage?.error === 'read' && <Notice error>임시 저장한 선택을 불러오지 못했습니다. 다시 시도할게요.</Notice>}
+          {storage?.error === 'write' && <Notice error>선택을 임시 저장하지 못했습니다. 새로고침하면 사라질 수 있습니다.</Notice>}
+          {storage?.removalFailed && <Notice error>임시 저장한 선택을 지우지 못했습니다. 새로고침하면 이전 선택이 다시 나타날 수 있습니다.</Notice>}
           {submission?.state === 'failed' && <Notice error>{submission.message}</Notice>}
           {submission?.state === 'unconfirmed' && <Notice error>투표는 저장됐지만 최신 저장본은 확인 중입니다. 연결을 확인해 주세요.</Notice>}
           {submission?.state === 'saved' && !hasDraft && sameRanking(ranking, savedRanking) && <Notice>투표를 저장했습니다.</Notice>}

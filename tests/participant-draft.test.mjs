@@ -423,6 +423,29 @@ test('a rejected unchanged resubmission shows the error without inventing an uns
   } finally { app?.close(); env.restore(); }
 });
 
+test('a pre-commit poll and failed confirmation cannot make an unchanged rejected retry hide another vote', async () => {
+  const env = environment('winner', ['a']); let app;
+  const original = fetch, gate = Promise.withResolvers();
+  try {
+    app = await open();
+    globalThis.fetch = async (path, init) => {
+      if (init.method === 'PUT') await gate.promise;
+      return original(path, init);
+    };
+    const saving = submit(app);
+    await env.poll(); app.render();
+    env.state.bootstrapFailure = true; gate.resolve(); await saving;
+    assert.ok(hasText(app, '투표는 저장됐지만'));
+    env.state.saveFailure = 409; await submit(app);
+    assert.ok(hasText(app, '실제 저장 실패'));
+    assert.equal(env.storage.size, 0);
+    env.state.bootstrapFailure = false; env.state.saved = ['c'];
+    await env.poll(); app.render(); await settle();
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.ok(hasText(app, '제출 완료'));
+  } finally { gate.resolve(); app?.close(); env.restore(); }
+});
+
 test('a definite activity_closed rejection after a failed confirmation leaves the rejected choice active', async () => {
   const env = environment(); let app;
   try {
@@ -1361,6 +1384,91 @@ test('a quota failure removes the obsolete stored draft and never transfers the 
     assert.equal(hasText(app, '임시 저장하지 못했습니다'), false);
     app.close(); app = await open();
     assert.deepEqual(ranking(app, 'winner'), ['a']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a successful write keeps a verified in-memory edit through a blocked read on remount', async () => {
+  const env = environment('winner', ['a']); let app;
+  const storage = sessionStorage;
+  const reopen = async () => {
+    env.state.activity.status = 'closed'; await env.poll(); app.render();
+    env.state.activity.status = 'open'; await env.poll(); app.render(); await settle();
+  };
+  try {
+    app = await open(); choose(app, 'winner');
+    assert.equal(hasText(app, '임시 저장하지 못했습니다'), false);
+    globalThis.sessionStorage = { ...storage, getItem() { throw new Error('blocked'); } };
+    await reopen();
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.ok(hasText(app, '수정 중'));
+    globalThis.sessionStorage = storage; await reopen();
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.deepEqual(JSON.parse([...env.storage.values()][0]).ranking, ['b']);
+    assert.deepEqual(env.state.saved, ['a']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a blocked initial read never clears the unread draft and retries after access returns', async () => {
+  const env = environment('winner', ['a']); let app;
+  const storage = sessionStorage;
+  try {
+    app = await open(); choose(app, 'winner'); app.close();
+    const saved = [...env.storage];
+    globalThis.sessionStorage = { ...storage, getItem() { throw new Error('blocked'); } };
+    app = await open();
+    assert.deepEqual([...env.storage], saved);
+    assert.ok(hasText(app, '임시 저장한 선택을 불러오지 못했습니다'));
+    const detailReads = () => env.requests.filter(([path]) => path.endsWith('/activities/byob')).length;
+    const before = detailReads();
+    await env.poll(); app.render(); await settle();
+    assert.equal(detailReads(), before, 'blocked storage alone does not refetch detail on every poll');
+    globalThis.sessionStorage = storage;
+    await env.poll(); app.render(); await settle();
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.equal(hasText(app, '임시 저장한 선택을 불러오지 못했습니다'), false);
+    assert.deepEqual(env.state.saved, ['a']);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const recovery of ['poll', 'pagehide', 'reload']) test(`a failed draft removal warns and retries on ${recovery}`, async () => {
+  const env = environment('winner', ['a']); let app;
+  const storage = sessionStorage;
+  const page = new EventTarget();
+  window.addEventListener = page.addEventListener.bind(page);
+  window.removeEventListener = page.removeEventListener.bind(page);
+  try {
+    app = await open(); choose(app, 'winner');
+    globalThis.sessionStorage = { ...storage, removeItem() { throw new Error('blocked'); } };
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('a');
+    assert.equal(env.storage.size, 1);
+    assert.ok(hasText(app, '이전 선택이 다시 나타날 수 있습니다'));
+    assert.equal(hasText(app, '수정 중'), false);
+    globalThis.sessionStorage = storage;
+    if (recovery === 'poll') {
+      await env.poll(); app.render();
+      assert.equal(env.storage.size, 0);
+      assert.equal(hasText(app, '이전 선택이 다시 나타날 수 있습니다'), false);
+    } else if (recovery === 'pagehide') {
+      page.dispatchEvent(new Event('pagehide'));
+      assert.equal(env.storage.size, 0);
+    }
+    app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['a']);
+    assert.equal(env.storage.size, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a newer verified edit cancels a pending removal before the next retry', async () => {
+  const env = environment('winner', ['a']); let app;
+  const storage = sessionStorage;
+  try {
+    app = await open(); choose(app, 'winner');
+    globalThis.sessionStorage = { ...storage, removeItem() { throw new Error('blocked'); } };
+    const pick = id => named(app.render().tree, 'SingleWineBallot').props.onSelect(id);
+    pick('a'); globalThis.sessionStorage = storage; pick('c');
+    await env.poll(); app.render(); app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.deepEqual(env.state.saved, ['a']);
   } finally { app?.close(); env.restore(); }
 });
 
