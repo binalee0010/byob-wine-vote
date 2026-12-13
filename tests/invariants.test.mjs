@@ -79,6 +79,8 @@ async function checkInvariants(state, previous, admin, viewers, label) {
   if (previous) {
     assert.ok(a.revision >= previous.activity.revision, `${label}: B5 revision never decreases`);
     assert.ok(state.rosterRevision >= previous.rosterRevision, `${label}: B5 roster revision never decreases`);
+    assert.ok(a.candidate_version >= previous.activity.candidate_version, `${label}: B5 candidate version never decreases`);
+    if (a.candidate_version === previous.activity.candidate_version) assert.deepEqual(candidates, previous.candidates, `${label}: B5 same version, same wines`);
     // B6 while a round is started the candidate set and numbering are frozen; names and descriptions may be corrected only once closed.
     if (previous.activity.started_at !== null && a.started_at !== null && a.revision === previous.activity.revision) {
       assert.deepEqual(state.candidates.map(c => [c.id, c.number]), previous.candidates.map(c => [c.id, c.number]), `${label}: B6 candidate ids and numbers frozen after start`);
@@ -94,6 +96,7 @@ async function checkInvariants(state, previous, admin, viewers, label) {
   // B2 tally conservation and B3 ranking, read through the admin API.
   const view = await admin('/api/admin/state');
   assert.equal(view.status, 200);
+  assert.equal(view.body.candidateVersion, a.candidate_version, `${label}: B5 admin sees the current candidate version`);
   const rows = view.body.byobResults;
   const score = row => row.votes ?? row.points;
   assert.equal(rows.length, candidates.length);
@@ -161,7 +164,10 @@ async function walk(seed, steps) {
         const { candidates } = await snapshot(db);
         if (candidates.length > 1) await admin('/api/admin/candidates/order', 'PUT', { ids: shuffle(random, candidates.map(c => c.id)), revision: await revisionFor() });
       },
-      async resetWines() { await admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision: await revisionFor(), expectedCandidateCount: (await snapshot(db)).candidates.length }); },
+      async resetWines() {
+        const state = await snapshot(db);
+        await admin('/api/admin/candidates/reset', 'POST', { confirm: 'reset-wines', revision: await revisionFor(), expectedCandidateCount: state.candidates.length, expectedCandidateVersion: state.activity.candidate_version });
+      },
       async renamePerson() {
         const joined = people.filter(p => p.joined);
         if (!joined.length) return;
@@ -187,7 +193,7 @@ async function walk(seed, steps) {
       },
       async resetAll() {
         const state = await snapshot(db);
-        const response = await admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: state.activity.revision, expectedRosterRevision: state.rosterRevision, expectedSubmittedCount: state.answers.length, expectedCandidateCount: state.candidates.length });
+        const response = await admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: state.activity.revision, expectedRosterRevision: state.rosterRevision, expectedSubmittedCount: state.answers.length, expectedCandidateCount: state.candidates.length, expectedCandidateVersion: state.activity.candidate_version });
         if (response.status === 200) for (const person of people) person.joined = false;
       },
       async join() {

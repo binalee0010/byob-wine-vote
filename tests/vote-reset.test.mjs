@@ -70,7 +70,7 @@ for (const legacy of [false, true]) test(`record reset clears submitted and unsu
     assert.equal(rejoinedDuplicate.status, 200); assert.deepEqual(rejoinedDuplicate.body.participant, joined.body.participant);
     assert.equal((await state(admin)).rosterRevision, cleared.rosterRevision + 1);
     const afterRejoin = await dump(local.db);
-    const staleFullReset = await admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: 1, expectedRosterRevision: cleared.rosterRevision, expectedCandidateCount: cleared.candidates.length, expectedSubmittedCount: cleared.submittedCount });
+    const staleFullReset = await admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: 1, expectedRosterRevision: cleared.rosterRevision, expectedCandidateCount: cleared.candidates.length, expectedCandidateVersion: cleared.candidateVersion, expectedSubmittedCount: cleared.submittedCount });
     assert.equal(staleFullReset.status, 409); assert.equal(staleFullReset.body.code, 'roster_changed');
     assert.deepEqual(await dump(local.db), afterRejoin);
     assert.deepEqual((await bucket.list()).objects.map(row => row.key), photos);
@@ -103,6 +103,38 @@ test('record reset rolls back entries, sessions and ballots when its final revis
   } finally { await local.mf.dispose(); }
 });
 
+for (const full of [false, true]) test(`${full ? 'full' : 'wine'} reset refuses a replacement wine even when the count is unchanged`, async () => {
+  const { db, mf } = await createApp({ legacy: full });
+  try {
+    const admin = client(mf), other = client(mf);
+    for (const host of [admin, other]) assert.equal((await host('/api/admin/login', 'POST', { password: TEST_PASSWORD })).status, 200);
+    await client(mf)('/api/session', 'POST', { name: 'Guest' });
+    const first = (await other('/api/admin/candidates', 'POST', photo('A'))).body.candidate;
+    const seen = await state(admin);
+    const reset = expectedCandidateVersion => admin(full ? '/api/admin/reset-all' : '/api/admin/candidates/reset', 'POST', {
+      expectedCandidateCount: seen.candidates.length, expectedCandidateVersion,
+      ...(full ? { confirm: 'reset-all', expectedRevision: 0, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: 0 }
+        : { confirm: 'reset-wines', revision: 0 })
+    });
+    assert.equal((await other('/api/admin/candidates/' + first.id, 'DELETE', { revision: 0 })).status, 200);
+    const replacement = (await other('/api/admin/candidates', 'POST', photo('B'))).body.candidate;
+    const before = await dump(db), bucket = await mf.getR2Bucket('PHOTOS');
+    const stale = await reset(seen.candidateVersion);
+    assert.equal(stale.status, 409); assert.equal(stale.body.code, 'candidate_list_changed');
+    assert.match(stale.body.error, /와인 목록/);
+    const current = await state(admin);
+    assert.deepEqual(current.candidates, [replacement]); assert.ok(current.candidateVersion > seen.candidateVersion);
+    for (const invalid of [undefined, null, -1, 1.5, String(current.candidateVersion)]) assert.equal((await reset(invalid)).status, 400);
+    assert.deepEqual(await dump(db), before);
+    assert.deepEqual(Buffer.from(await (await bucket.get(before.candidates[0].object_key)).arrayBuffer()), PNG);
+    assert.equal((await reset(current.candidateVersion)).status, 200);
+    const after = await state(admin);
+    assert.deepEqual(after.candidates, []); assert.ok(after.candidateVersion > current.candidateVersion);
+    assert.equal(after.activities[0].revision, 1); assert.equal(after.participants.length, full ? 0 : 1);
+    assert.equal((await bucket.list()).objects.length, 0);
+  } finally { await mf.dispose(); }
+});
+
 test('stale counts refuse the entire reset including entries, photos and sessions', async () => {
   const { db, mf } = await createApp({ legacy: true });
   try {
@@ -112,7 +144,7 @@ test('stale counts refuse the entire reset including entries, photos and session
     const wine = (await admin('/api/admin/candidates', 'POST', photo())).body.candidate;
     const seen = await state(admin);
     const record = { expectedRevision: 0, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: 0 };
-    const full = { ...record, confirm: 'reset-all', expectedCandidateCount: 1 };
+    const full = { ...record, confirm: 'reset-all', expectedCandidateCount: 1, expectedCandidateVersion: seen.candidateVersion };
     const reject = async (path, confirmation) => {
       const before = await dump(db);
       assert.equal((await admin('/api/admin/' + path, 'POST', confirmation)).status, 409);
@@ -120,13 +152,13 @@ test('stale counts refuse the entire reset including entries, photos and session
       assert.equal((await (await mf.getR2Bucket('PHOTOS')).list()).objects.length, 1);
     };
     await admin('/api/admin/candidates', 'POST', { name: 'Late wine', requestId: 'late-wine', revision: 0 });
-    await reject('candidates/reset', { confirm: 'reset-wines', revision: 0, expectedCandidateCount: 1 });
+    await reject('candidates/reset', { confirm: 'reset-wines', revision: 0, expectedCandidateCount: 1, expectedCandidateVersion: seen.candidateVersion });
     await reject('reset-all', full);
     await admin('/api/admin/activities/byob/state', 'POST', { action: 'open', revision: 0 });
     const ranking = [wine.id, (await state(admin)).candidates[1].id];
     assert.equal((await person('/api/activities/byob/answer', 'PUT', { ranking, revision: 0 })).status, 200);
     await reject('activities/byob/reset', { ...record, confirm: 'reset' });
-    await reject('reset-all', { ...full, expectedCandidateCount: 2 });
+    await reject('reset-all', { ...full, expectedCandidateCount: 2, expectedCandidateVersion: (await state(admin)).candidateVersion });
     await client(mf)('/api/session', 'POST', { name: 'Late guest' });
     await reject('reset', { confirm: 'reset', expectedRevisions: { byob: 0 }, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: 1 });
   } finally { await mf.dispose(); }

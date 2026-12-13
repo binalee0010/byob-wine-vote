@@ -5,6 +5,7 @@ import eventMemo from '../migrations/0008_event_memo.sql';
 import resultAudience from '../migrations/0009_result_audience.sql';
 import candidatePhotoReplace from '../migrations/0011_candidate_photo_replace.sql';
 import candidateOrder from '../migrations/0013_candidate_order.sql';
+import candidateVersion from '../migrations/0014_candidate_version.sql';
 import { publicAliasPattern } from './public-links';
 
 export type Workspace = { slug: string; namespace: string | null; memberId?: string; publicSlug?: string; publicAlias?: string };
@@ -14,7 +15,7 @@ export async function workspaceDeleted(env: {DB:D1Database}, workspace:Workspace
 }
 
 const namespacePattern = /^m_[a-f0-9]{32}$/;
-const objectNames = new Set(Array.from(`${initialSchema}\n${participantEntries}\n${resultAudience}\n${candidatePhotoReplace}\n${candidateOrder}`.matchAll(/CREATE\s+(?:TABLE|INDEX|TRIGGER)\s+(\w+)/gi), match => match[1].toLowerCase()));
+const objectNames = new Set(Array.from(`${initialSchema}\n${participantEntries}\n${resultAudience}\n${candidatePhotoReplace}\n${candidateOrder}\n${candidateVersion}`.matchAll(/CREATE\s+(?:TABLE|INDEX|TRIGGER)\s+(\w+)/gi), match => match[1].toLowerCase()));
 // SQL values and comments must stay literal, including JSON paths and the BYOB activity ID.
 const sqlTokens = /'(?:''|[^'])*'|--[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*/g;
 
@@ -63,15 +64,15 @@ export async function ensureWorkspace(env: { DB: D1Database }, workspace: Worksp
   const memoReady = async () => /\bmemo\b/i.test((await env.DB.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").bind(table).first<{sql:string}>())?.sql ?? '');
   const activityReady = async () => {
     const sql = (await env.DB.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").bind(`${workspace.namespace}_activities`).first<{sql:string}>())?.sql ?? '';
-    return { audience: /\bresult_visibility\b/i.test(sql), order: /\bcandidate_order\b/i.test(sql) };
+    return { audience: /\bresult_visibility\b/i.test(sql), order: /\bcandidate_order\b/i.test(sql), version: /\bcandidate_version\b/i.test(sql) };
   };
   const photoReplaceReady = async () => Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?").bind(`${workspace.namespace}_candidate_photo_replace_cleanup`).first());
   const descriptionExists = exists && await descriptionReady(), entriesExist = exists && await entriesReady(), memoExists = exists && await memoReady();
-  const activityColumns = exists ? await activityReady() : { audience: false, order: false };
-  const audienceExists = activityColumns.audience, orderExists = activityColumns.order;
+  const activityColumns = exists ? await activityReady() : { audience: false, order: false, version: false };
+  const audienceExists = activityColumns.audience, orderExists = activityColumns.order, versionExists = activityColumns.version;
   const photoReplaceExists = exists && await photoReplaceReady();
-  if (descriptionExists && entriesExist && memoExists && audienceExists && photoReplaceExists && orderExists) { readyNamespaces.add(workspace.namespace); return; }
-  const statements = `${exists ? '' : initialSchema}\n${descriptionExists ? '' : candidateDescription}\n${entriesExist ? '' : participantEntries}\n${memoExists ? '' : eventMemo}\n${audienceExists ? '' : resultAudience}\n${photoReplaceExists ? '' : candidatePhotoReplace}\n${orderExists ? '' : candidateOrder}`.split(/;\s*(?:\r?\n|$)/).map(statement => statement.trim()).filter(statement => statement && !/^PRAGMA\b/i.test(statement));
+  if (descriptionExists && entriesExist && memoExists && audienceExists && photoReplaceExists && orderExists && versionExists) { readyNamespaces.add(workspace.namespace); return; }
+  const statements = `${exists ? '' : initialSchema}\n${descriptionExists ? '' : candidateDescription}\n${entriesExist ? '' : participantEntries}\n${memoExists ? '' : eventMemo}\n${audienceExists ? '' : resultAudience}\n${photoReplaceExists ? '' : candidatePhotoReplace}\n${orderExists ? '' : candidateOrder}\n${versionExists ? '' : candidateVersion}`.split(/;\s*(?:\r?\n|$)/).map(statement => statement.trim()).filter(statement => statement && !/^PRAGMA\b/i.test(statement));
   // D1 batches are atomic; IF NOT EXISTS and seed conflicts also allow concurrent first access.
   try {
     await env.DB.batch([env.DB.prepare('UPDATE member_polls SET initialized=initialized WHERE slug=?').bind(workspace.slug), ...statements.map(statement => env.DB.prepare(workspaceSql(statement
@@ -81,7 +82,7 @@ export async function ensureWorkspace(env: { DB: D1Database }, workspace: Worksp
     // Another first request may have completed the same atomic schema upgrade.
     if(await workspaceDeleted(env,workspace))throw error;
     const currentActivity = await activityReady();
-    if (!await descriptionReady() || !await entriesReady() || !await memoReady() || !currentActivity.audience || !currentActivity.order || !await photoReplaceReady()) throw error;
+    if (!await descriptionReady() || !await entriesReady() || !await memoReady() || !currentActivity.audience || !currentActivity.order || !currentActivity.version || !await photoReplaceReady()) throw error;
   }
   readyNamespaces.add(workspace.namespace);
 }

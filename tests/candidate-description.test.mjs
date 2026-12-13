@@ -34,6 +34,7 @@ for(const legacy of [false,true])test(`closed candidate descriptions preserve vo
     assert.equal(after.candidates[0].name,'Corrected wine');assert.equal(after.candidates[0].description,'Bordeaux, 2010, Cabernet');
     assert.deepEqual(after.byobResults.map(({name,description,...row})=>row),state.byobResults.map(({name,description,...row})=>row));
     assert.deepEqual((await local.db.prepare('SELECT * FROM candidates').all()).results.map(({name,description,...row})=>row),before.candidates.map(({name,description,...row})=>row));
+    before.activities.find(row=>row.id==='byob').candidate_version++;
     for(const table of ['answers','participants','activities'])assert.deepEqual((await local.db.prepare(`SELECT * FROM ${table}${table==='activities'?' ORDER BY id':''}`).all()).results,before[table]);
     assert.equal((await admin('/api/admin/candidates','POST',{name:'New forbidden',requestId:'forbidden-upload',revision:0})).status,409);
     assert.equal((await admin(`/api/admin/candidates/${id}`,'DELETE',{revision:0})).status,409);

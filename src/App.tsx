@@ -67,9 +67,9 @@ function ballotDraftKey(activity: Pick<Activity, 'id' | 'revision'>, participant
 function clearBallotDraft(key: string) {
     try { sessionStorage.removeItem(key); } catch { /* Voting remains available when browser storage is blocked. */ }
 }
-function storeBallotDraft(key: string, ranking: string[], submittedRanking: string[] | undefined, method: VotingMethod, count: number, sentRanking?: string[]) {
+function storeBallotDraft(key: string, ranking: string[], submittedRanking: string[] | undefined, method: VotingMethod, count: number, sentRanking?: string[], editedWhileChecking?: boolean) {
     try {
-        sessionStorage.setItem(key, JSON.stringify({ ranking, submittedRanking: submittedRanking ?? null, method, count, sentRanking }));
+        sessionStorage.setItem(key, JSON.stringify({ ranking, submittedRanking: submittedRanking ?? null, method, count, sentRanking, editedWhileChecking }));
     } catch { /* Voting remains available when browser storage is full or blocked. */ }
 }
 function ParticipantApp() {
@@ -369,8 +369,10 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
                 const sourceKey = current !== null ? draftKey : legacyKey;
                 const serialized = current ?? sessionStorage.getItem(legacyKey);
                 const draft = JSON.parse(serialized ?? 'null');
+                // An earlier PUT or another device may have saved a ballot we haven't read yet.
+                const pendingEdit = sourceKey === draftKey && draft?.editedWhileChecking === true;
                 if (draft && draft.method === method && draft.count === count
-                    && (saved ? sameRanking(saved, draft.submittedRanking) || sameRanking(saved, draft.sentRanking) : draft.submittedRanking === null)
+                    && (pendingEdit || (saved ? sameRanking(saved, draft.submittedRanking) || sameRanking(saved, draft.sentRanking) : draft.submittedRanking === null))
                     && Array.isArray(draft.ranking) && draft.ranking.length <= count
                     && draft.ranking.every((id: unknown) => typeof id === 'string' && ((id === '' && method === 'custom') || candidates.some(candidate => candidate.id === id)))
                     && new Set(draft.ranking.filter(Boolean)).size === draft.ranking.filter(Boolean).length
@@ -379,8 +381,7 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
                 {
                     restored = draft.ranking;
                     if (sourceKey !== draftKey && serialized !== null) { sessionStorage.setItem(draftKey, serialized); clearBallotDraft(sourceKey); }
-                    // Once the read resolves the uncertain PUT, only this answer is the new baseline.
-                    if (draft.sentRanking) storeBallotDraft(draftKey, draft.ranking, saved, method, count);
+                    if (pendingEdit || draft.sentRanking) storeBallotDraft(draftKey, draft.ranking, saved, method, count);
                 }
                 else if (draft)
                     clearBallotDraft(sourceKey);
@@ -438,7 +439,7 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
         setSelectionNotice('');
         // A choice made during confirmation can match the old answer but differ from the new one.
         dirty.current = status === 'checking' || !sameRanking(next, savedRanking);
-        if (dirty.current) storeBallotDraft(draftKey, next, savedRanking, method, selectionCount, sentRanking);
+        if (dirty.current) storeBallotDraft(draftKey, next, savedRanking, method, selectionCount, sentRanking, status === 'checking');
         else clearBallotDraft(draftKey);
         if (!dirty.current || (submission?.state === 'saved' && status !== 'checking')) setSubmission(null);
     }
@@ -458,6 +459,7 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
         event.preventDefault();
         if (!detail || disabled || !ready) return;
         const answer = { ranking };
+        storeBallotDraft(draftKey, ranking, savedRanking, method, selectionCount, ranking, status === 'checking');
         ++loadEpoch.current;
         loading.current = false;
         setSubmission({ state: 'sending' });
@@ -488,7 +490,7 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
                 onRevisionChanged(view);
             }
             else {
-                const after = e instanceof ApiError && e.status < 500 ? undefined : currentParticipant.current;
+                const after = e instanceof ApiError && e.status < 500 && !checkAfter ? undefined : currentParticipant.current;
                 setSubmission({ state: 'failed', ranking, message: (e as Error).message, after });
             }
         }
@@ -516,7 +518,7 @@ function AnswerForm({ activity, eventTitle, view, participant, onSaved, onRevisi
           {participantChanged && <Notice error>{participantChangedMessage}</Notice>}
           {submission?.state === 'failed' && <Notice error>{submission.message}</Notice>}
           {submission?.state === 'unconfirmed' && <Notice error>투표는 저장됐지만 최신 저장본은 확인 중입니다. 연결을 확인해 주세요.</Notice>}
-          {submission?.state === 'saved' && <Notice>투표를 저장했습니다.</Notice>}
+          {submission?.state === 'saved' && sameRanking(ranking, savedRanking) && <Notice>투표를 저장했습니다.</Notice>}
           {status === 'checking' && !disabled && submission?.state !== 'unconfirmed' && <p className="submission" role="status">최신 저장본 확인 중…</p>}
           {(status === 'editing' || (sentRanking && !sameRanking(ranking, sentRanking))) && <p className="submission editing">수정 중 · 아직 제출되지 않았습니다.</p>}
           {status === 'done' && !submission && <p className="submission done">제출 완료</p>}

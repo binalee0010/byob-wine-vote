@@ -281,6 +281,53 @@ test('hashed scripts and styles stay immutable on 200 and 304; other files keep 
   }), runs(200));
 });
 
+test('any candidate change invalidates both reset confirmations, even when the list returns to its old contents', async () => {
+  const local = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
+  try {
+    const owner = await ownerClient(local.mf);
+    const changes = ['insert', 'delete', 'name', 'description', 'photo', 'reorder'];
+    let poll = 0;
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...changes), { minLength: 1, maxLength: 5 }), async steps => {
+      const created = await owner('/api/members/polls', 'POST', { title: 'Reset', requestId: `reset-poll-${poll++}` });
+      assert.equal(created.status, 201);
+      const base = `/v/${created.body.poll.slug}/api`;
+      const host = (path, method, data) => owner(base + '/admin' + path, method, data);
+      const state = async () => (await host('/state')).body;
+      const add = () => host('/candidates', 'POST', { name: 'Wine', requestId: crypto.randomUUID(), revision: 0 });
+      assert.equal((await client(local.mf)(base + '/session', 'POST', { name: 'Guest' })).status, 200);
+      for (let i = 0; i <= steps.length; i++) assert.equal((await add()).status, 200);
+      const seen = await state();
+      let current = seen;
+      for (const change of steps) {
+        const wine = current.candidates[0], path = '/candidates/' + wine.id;
+        let response;
+        if (change === 'insert') response = await add();
+        if (change === 'delete') response = await host(path, 'DELETE', { revision: 0 });
+        if (change === 'name') response = await host(path, 'PATCH', { revision: 0, name: wine.name + '!' });
+        if (change === 'description') response = await host('/candidates/names', 'PUT', { revision: 0, names: [{ id: wine.id, name: wine.name, description: wine.description + '!' }] });
+        if (change === 'photo') {
+          const form = photo(); form.set('revision', '0'); form.set('expectedPhotoUrl', wine.photoUrl ?? '');
+          response = await host(path + '/photo', 'PUT', form);
+        }
+        if (change === 'reorder') response = await host('/candidates/order', 'PUT', { revision: 0, ids: current.candidates.map(w => w.id).reverse() });
+        assert.equal(response.status, 200, JSON.stringify(response.body));
+        const next = await state();
+        assert.ok(next.candidateVersion > current.candidateVersion, change);
+        current = next;
+      }
+      const expected = { expectedCandidateCount: seen.candidates.length, expectedCandidateVersion: seen.candidateVersion };
+      for (const [path, fields] of [
+        ['/candidates/reset', { confirm: 'reset-wines', revision: 0 }],
+        ['/reset-all', { confirm: 'reset-all', expectedRevision: 0, expectedRosterRevision: seen.rosterRevision, expectedSubmittedCount: seen.submittedCount }]
+      ]) {
+        const response = await host(path, 'POST', { ...fields, ...expected });
+        assert.equal(response.status, 409); assert.equal(response.body.code, 'candidate_list_changed');
+        assert.deepEqual(await state(), current, path);
+      }
+    }), { ...runs(12), examples: [...changes.map(change => [[change]]), [['delete', 'insert']], [['reorder', 'reorder']]] });
+  } finally { await local.mf.dispose(); }
+});
+
 // 909de48 — resetting the wine registration dropped the host's result audience back to "private".
 // For any audience choices, wines, opens and resets: a reset keeps the last saved audience, and a refused reset changes nothing.
 // (The later fixes f9b46a5 / f80429a are about a setting saved while a reset runs; that race is covered in result-audience.test.mjs.)
@@ -302,7 +349,7 @@ test('a wine registration reset keeps the chosen result audience', async () => {
       const host = (path, method, data) => owner(`${base}/admin${path}`, method, data);
       const round = async () => (await host('/state')).body.activities[0];
       const stored = async () => ({
-        activity: await local.db.prepare(`SELECT result_visibility,publish_on_close,published,status,revision FROM ${prefix}activities WHERE id='byob'`).first(),
+        activity: await local.db.prepare(`SELECT result_visibility,publish_on_close,published,status,revision,candidate_version FROM ${prefix}activities WHERE id='byob'`).first(),
         wines: (await local.db.prepare(`SELECT id FROM ${prefix}candidates ORDER BY id`).all()).results,
       });
       let saved = 'private', wines = 0;
@@ -317,7 +364,7 @@ test('a wine registration reset keeps the chosen result audience', async () => {
           await host('/activities/byob/state', 'POST', { action: 'open', revision: current.revision });
         } else {
           const before = await stored();
-          const reset = await host('/candidates/reset', 'POST', { confirm: 'reset-wines', expectedCandidateCount: before.wines.length, revision: current.revision - (action.stale ? 1 : 0) });
+          const reset = await host('/candidates/reset', 'POST', { confirm: 'reset-wines', expectedCandidateCount: before.wines.length, expectedCandidateVersion: before.activity.candidate_version, revision: current.revision - (action.stale ? 1 : 0) });
           if (reset.status === 200) {
             assert.equal((await round()).resultVisibility, saved, 'the reset kept the saved audience');
             assert.equal((await stored()).activity.publish_on_close, Number(saved !== 'private'), 'and its publishing on close');

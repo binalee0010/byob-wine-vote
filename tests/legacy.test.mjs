@@ -98,7 +98,7 @@ test('legacy dormant activities permit full reset while active other activity da
     const id = join.body.participant.id;
     assert.equal((await admin('/api/admin/candidates', 'POST', { name: 'Current wine', requestId: 'reset-wine', revision: 0 })).status, 200);
     const state = async () => (await admin('/api/admin/state')).body;
-    const reset = current => admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: current.activities[0].revision, expectedRosterRevision: current.rosterRevision, expectedSubmittedCount: current.submittedCount, expectedCandidateCount: current.candidates.length });
+    const reset = current => admin('/api/admin/reset-all', 'POST', { confirm: 'reset-all', expectedRevision: current.activities[0].revision, expectedRosterRevision: current.rosterRevision, expectedSubmittedCount: current.submittedCount, expectedCandidateCount: current.candidates.length, expectedCandidateVersion: current.candidateVersion });
     await local.db.prepare("UPDATE activities SET status='open',started_at='2026-01-01T00:00:00Z',actual=100 WHERE id='price'").run();
     await local.db.prepare("INSERT INTO answers VALUES('price',?,?,?)").bind(id, '{"price":100}', '2026-01-01T00:00:00Z').run();
     const before = await dump(local.db);

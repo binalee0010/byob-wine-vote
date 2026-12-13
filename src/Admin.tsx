@@ -313,7 +313,7 @@ export function Progress({ state, action, busy, wineDirty = false, changePasswor
       <DestructiveAction label="투표 전체 초기화" action={resetAll} busy={busy} focusFallback="activity-progress-heading" request={{
                 title: '현재 투표를 전체 초기화할까요?',
                 description: `이 투표의 제출·미제출 참가 기록과 참가 세션, 와인 ${state.candidates?.length ?? 0}개와 사진, 투표 ${responseCount}건과 현재 결과를 삭제합니다. 투표 제목·메모·방식·배점과 참가 링크, 호스트 로그인은 유지됩니다. 결과 공개는 ‘호스트만 보기’로 바뀝니다. 참가자는 같은 링크에서 이름을 다시 입력해 입장할 수 있습니다. 이 작업은 되돌릴 수 없습니다.`,
-                path: '/admin/reset-all', method: 'POST', body: { confirm: 'reset-all', expectedRevision: byob.revision, ...participation, expectedCandidateCount: state.candidates.length },
+                path: '/admin/reset-all', method: 'POST', body: { confirm: 'reset-all', expectedRevision: byob.revision, ...participation, expectedCandidateCount: state.candidates.length, expectedCandidateVersion: state.candidateVersion },
                 phrase: '투표 전체 초기화', success: result => photoCleanupPending(result)
                     ? '투표 전체를 초기화했습니다. 후보 등록 화면에서 남은 사진을 정리할 수 있습니다.'
                     : '투표 전체를 초기화했습니다.',
@@ -759,7 +759,7 @@ export function Candidates({ state, action, busy, refresh, onUploadBusy, markWin
       <DestructiveAction label="와인 등록 초기화" action={resetWines} busy={busy || uploading} disabled={locked} focusFallback="registered-wines-heading" request={{
             title: '와인 등록을 초기화할까요?',
             description: `등록된 와인 ${state.candidates.length}개와 첨부 사진을 모두 삭제합니다. 다음 와인은 01번부터 등록됩니다. 참여 정보는 유지됩니다.`,
-            path: '/admin/candidates/reset', method: 'POST', body: { confirm: 'reset-wines', revision: byob.revision, expectedCandidateCount: state.candidates.length },
+            path: '/admin/candidates/reset', method: 'POST', body: { confirm: 'reset-wines', revision: byob.revision, expectedCandidateCount: state.candidates.length, expectedCandidateVersion: state.candidateVersion },
             success: result => photoCleanupPending(result)
                 ? '와인 등록을 초기화했습니다. 일부 사진은 삭제 대기 중입니다.'
                 : '와인 등록을 초기화했습니다. 다음 와인은 01번부터 등록됩니다.',

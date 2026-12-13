@@ -8,7 +8,7 @@ import { hashPassword } from '../scripts/password.mjs';
 const bindings = { SUPERADMIN_EMAIL: 'superadmin@example.test' };
 const digest = value => createHash('sha256').update(value).digest('hex');
 const memberPassword = 'Synthetic-member-password!';
-const expected = state => ({ expectedRevision: state.activities[0].revision, expectedRosterRevision: state.rosterRevision, expectedCandidateCount: state.candidates.length, expectedSubmittedCount: state.submittedCount });
+const expected = state => ({ expectedRevision: state.activities[0].revision, expectedRosterRevision: state.rosterRevision, expectedCandidateCount: state.candidates.length, expectedCandidateVersion: state.candidateVersion, expectedSubmittedCount: state.submittedCount });
 function memberClient(mf) {
   const request = client(mf); let csrf = '';
   return async (path, method = 'GET', data, options = {}) => {

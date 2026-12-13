@@ -209,7 +209,7 @@ test('old namespaces upgrade concurrently without rewriting data or adding stead
     await local.db.prepare(`UPDATE ${other.namespace}_activities SET candidate_order='random'`).run();
     const otherBefore = await dump(other.namespace + '_');
     await Promise.all(Array.from({ length: 4 }, () => ensureWorkspace({ DB: local.db }, workspace)));
-    assert.deepEqual(await dump(prefix), { ...before, activities: before.activities.map(row => ({ ...row, candidate_order: 'registered' })) });
+    assert.deepEqual(await dump(prefix), { ...before, activities: before.activities.map(row => ({ ...row, candidate_order: 'registered', candidate_version: 0 })) });
     assert.deepEqual(await dump(''), rootBefore); assert.deepEqual(await dump(other.namespace + '_'), otherBefore);
     const queriedTables = [];
     const observed = { prepare(sql) { const statement = local.db.prepare(sql); return { bind(...values) { queriedTables.push(values[0]); return statement.bind(...values); } }; }, batch() { assert.fail('ready workspace must not write'); } };

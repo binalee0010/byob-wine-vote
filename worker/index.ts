@@ -28,7 +28,7 @@ type VotingMethod = 'winner' | 'top2' | 'full';
 type CandidateOrder = 'registered' | 'random';
 type ParticipationMode = 'open' | 'restricted';
 type ResultVisibility = 'private' | 'participants' | 'public';
-type Activity = { id: ActivityId; title: string; status: 'waiting' | 'open' | 'closed'; published: number; publish_on_close: number; started_at: string | null; revision: number; results_locked: number; result_visibility: ResultVisibility; voting_method?: VotingMethod; rank_points?: string; candidate_order: CandidateOrder };
+type Activity = { id: ActivityId; title: string; status: 'waiting' | 'open' | 'closed'; published: number; publish_on_close: number; started_at: string | null; revision: number; results_locked: number; result_visibility: ResultVisibility; voting_method?: VotingMethod; rank_points?: string; candidate_order: CandidateOrder; candidate_version: number };
 type Participant = { id: string; name: string };
 type Candidate = { id: string; number: number; name: string; description?: string; object_key: string; content_type: string; request_id: string };
 type RankedCandidate = Candidate & { score: number };
@@ -281,12 +281,10 @@ async function bootstrap(request: Request, env: Env) {
   const round = all.results[0];
   if (hash && round) {
     const person = await env.DB.prepare(`SELECT p.id,p.name,a.payload,a.updated_at,
-        EXISTS(SELECT 1 FROM participant_round_entries e WHERE e.participant_id=p.id AND e.revision=?) AS entered,
-        CASE WHEN ?='open' THEN (SELECT json_group_array(json_array(name,description,object_key)) FROM
-          (SELECT name,description,object_key FROM candidates ORDER BY number,id)) END AS wines
+        EXISTS(SELECT 1 FROM participant_round_entries e WHERE e.participant_id=p.id AND e.revision=?) AS entered
       ${participantJoin} LEFT JOIN answers a ON a.participant_id=p.id AND a.activity_id='byob' WHERE ${activePoll(env)}`)
-      .bind(round.revision, round.status, hash, Date.now())
-      .first<Participant & { payload: string | null; updated_at: string | null; entered: number; wines: string | null }>();
+      .bind(round.revision, hash, Date.now())
+      .first<Participant & { payload: string | null; updated_at: string | null; entered: number }>();
     if (person) {
       if (!person.entered && round.status !== 'closed') await env.DB.prepare(`INSERT OR IGNORE INTO participant_round_entries(participant_id,revision)
         SELECT ?,revision FROM activities WHERE id='byob' AND revision=? AND status IN ('waiting','open') AND ${activeParticipant} AND ${activePoll(env)}`)
@@ -294,7 +292,7 @@ async function bootstrap(request: Request, env: Env) {
       // This domain-separated one-way value only binds local drafts; no endpoint accepts it as a credential.
       const draftSessionKey = await digest(JSON.stringify(['byob-local-draft:v1', new URL(request.url).origin, env.WORKSPACE?.namespace ?? env.WORKSPACE?.slug ?? 'standalone', 'byob', round.revision, hash]));
       // A hidden tab can miss closing, editing names and reopening the same round.
-      const detailVersion = round.status === 'open' ? await digest(JSON.stringify([hash, person.updated_at, person.payload, person.wines])) : undefined;
+      const detailVersion = round.status === 'open' ? await digest(JSON.stringify([hash, person.updated_at, person.payload, round.candidate_version])) : undefined;
       participant = { id: person.id, name: person.name, submitted: { byob: person.payload !== null }, draftSessionKey, detailVersion };
     }
   }
@@ -393,7 +391,7 @@ async function adminState(request: Request, env: Env) {
   const { rosterRevision, ...metadata } = event.results[0] as { title: string; memo: string; startsAt: string; timezone: string; participationMode: ParticipationMode; rosterRevision: number };
   const activityList = activities.results as Activity[];
   return json({
-    mode: 'ranked-byob', event: metadata, rosterRevision, participantUrl: await participantUrl(request, env),
+    mode: 'ranked-byob', event: metadata, rosterRevision, candidateVersion: activityList[0].candidate_version, participantUrl: await participantUrl(request, env),
     photoCleanupPending: (cleanup.results[0] as { count: number }).count,
     activities: activityList.map(a => ({ ...activityPublic(a), resultsLocked: Boolean(a.results_locked) })),
     participants: (participants.results as {id:string;name:string;submitted:number}[]).map(person => ({id:person.id,name:person.name,submitted:{byob:Boolean(person.submitted)}})),
@@ -615,16 +613,20 @@ async function resetRankedVote(request: Request, env: Env, admin: Session) {
   const data = await body(request);
   if (data.confirm !== 'reset-all') fail(400, '현재 투표 전체 초기화를 확인해 주세요.');
   const revision = revisionNumber(data.expectedRevision), rosterRevision = revisionNumber(data.expectedRosterRevision);
-  requireConfirmationFields(data.expectedSubmittedCount, data.expectedCandidateCount);
+  requireConfirmationFields(data.expectedCandidateVersion);
+  const expectedVersion = revisionNumber(data.expectedCandidateVersion);
   const rosterGuard = await sharedRosterGuard(env);
   const updated = await env.DB.prepare(`UPDATE activities SET status='waiting',published=0,publish_on_close=0,started_at=NULL,
     revision=revision+1,full_reset_revision=revision+1
-    WHERE id='byob' AND revision=? AND ${resetParticipationGuard} AND (SELECT count(*) FROM candidates)=?
+    WHERE id='byob' AND revision=? AND ${resetParticipationGuard} AND candidate_version=? AND (SELECT count(*) FROM candidates)=?
     AND ${rosterGuard} AND ${activeAdmin(env)} RETURNING revision`)
-    .bind(revision, rosterRevision, revisionNumber(data.expectedSubmittedCount), revisionNumber(data.expectedCandidateCount), admin.token_hash, Date.now()).first<{ revision: number }>();
+    .bind(revision, rosterRevision, revisionNumber(data.expectedSubmittedCount), expectedVersion, revisionNumber(data.expectedCandidateCount), admin.token_hash, Date.now()).first<{ revision: number }>();
   if (!updated) {
     await requireAdmin(request, env);
-    sameRevision(await activity(env, 'byob'), revision);
+    const current = await activity(env, 'byob');
+    sameRevision(current, revision);
+    if (current.candidate_version !== expectedVersion)
+      fail(409, '와인 목록이 변경되었습니다. 화면을 새로 고쳐 주세요.', 'candidate_list_changed');
     await requireExclusiveRoster(env, rosterGuard);
     fail(409, '참여 현황이나 와인 목록이 바뀌었습니다. 다시 확인해 주세요.', 'roster_changed');
   }
@@ -802,8 +804,8 @@ async function reorderCandidates(request: Request, env: Env, admin: Session) {
     WHERE EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND started_at IS NULL)
       AND (SELECT count(*) FROM candidates)=json_array_length(?)
       AND NOT EXISTS(SELECT 1 FROM candidates WHERE id NOT IN (SELECT value FROM json_each(?)))
-      AND ${activeAdmin(env)}`).bind(encoded, revision, encoded, encoded, admin.token_hash, Date.now()).run();
-  if (result.meta.changes !== list.length || !list.length) {
+      AND ${activeAdmin(env)} RETURNING id`).bind(encoded, revision, encoded, encoded, admin.token_hash, Date.now()).all();
+  if (result.results.length !== list.length || !list.length) {
     await requireAdmin(request, env);
     const current = await activity(env, 'byob');
     sameRevision(current, revision);
@@ -819,7 +821,7 @@ async function deleteCandidate(request: Request, env: Env, id: string, admin: Se
       AND ${activeAdmin(env)} RETURNING object_key`).bind(id, revision, ...authorization),
     env.DB.prepare(`WITH ordering AS MATERIALIZED (SELECT id,row_number() OVER (ORDER BY number,id) AS n FROM candidates)
       UPDATE candidates SET number=(SELECT n FROM ordering WHERE ordering.id=candidates.id)
-      WHERE EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND started_at IS NULL) AND ${activeAdmin(env)}`).bind(revision, ...authorization)
+      WHERE changes()=1 AND EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND started_at IS NULL) AND ${activeAdmin(env)}`).bind(revision, ...authorization)
   ]);
   const removed = batch[0].results[0] as { object_key: string } | undefined;
   if (!removed) {
@@ -868,7 +870,8 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
   const data = await body(request);
   if (data.confirm !== 'reset-wines') fail(400, '와인 초기화를 확인해 주세요.');
   const revision = revisionNumber(data.revision);
-  requireConfirmationFields(data.expectedCandidateCount);
+  requireConfirmationFields(data.expectedCandidateVersion);
+  const expectedVersion = revisionNumber(data.expectedCandidateVersion);
   const expectedCount = revisionNumber(data.expectedCandidateCount);
   const waiting = "started_at IS NULL AND status='waiting' AND published=0";
   const attempt = async () => {
@@ -877,9 +880,9 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
     const kept = await env.DB.prepare("SELECT result_visibility,publish_on_close FROM activities WHERE id='byob'").first<Pick<Activity, 'result_visibility' | 'publish_on_close'>>();
     const audience = [kept?.result_visibility ?? 'private', kept?.publish_on_close ?? 0];
     const guard = `${activeAdmin(env)}
-      AND EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND ${waiting} AND result_visibility=? AND publish_on_close=?)
+      AND EXISTS(SELECT 1 FROM activities WHERE id='byob' AND revision=? AND candidate_version=? AND ${waiting} AND result_visibility=? AND publish_on_close=?)
       AND NOT EXISTS(SELECT 1 FROM answers WHERE activity_id='byob') AND (SELECT count(*) FROM candidates)=?`;
-    const bindings = [admin.token_hash, Date.now(), revision, ...audience, expectedCount];
+    const bindings = [admin.token_hash, Date.now(), revision, expectedVersion, ...audience, expectedCount];
     const [, updated, , removed] = await env.DB.batch([
       env.DB.prepare(`INSERT OR IGNORE INTO participant_round_entries(participant_id,revision)
         SELECT participant_id,revision+1 FROM participant_round_entries WHERE revision=? AND ${guard}`).bind(revision, ...bindings),
@@ -897,8 +900,8 @@ async function resetCandidates(request: Request, env: Env, admin: Session) {
     await requireAdmin(request, env);
     const current = await activity(env, 'byob');
     sameRevision(current, revision);
-    if (await env.DB.prepare('SELECT count(*) AS n FROM candidates').first<number>('n') !== expectedCount)
-      fail(409, '와인 수가 바뀌었습니다. 다시 확인해 주세요.', 'candidate_list_changed');
+    if (current.candidate_version !== expectedVersion || await env.DB.prepare('SELECT count(*) AS n FROM candidates').first<number>('n') !== expectedCount)
+      fail(409, '와인 목록이 변경되었습니다. 화면을 새로 고쳐 주세요.', 'candidate_list_changed');
     // Nothing is locked when settings were saved before both tries, and the same reset works a moment later.
     if (!current.started_at && current.status === 'waiting' && !current.published)
       fail(409, '다른 화면에서 설정을 저장하고 있어 초기화하지 못했습니다. 다시 시도해 주세요.', 'state_conflict');

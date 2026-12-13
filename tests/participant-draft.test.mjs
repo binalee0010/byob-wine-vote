@@ -57,7 +57,7 @@ function environment(method = 'winner', saved = null) {
     }
     if (init.method === 'GET' && state.detailFailure) return Response.json({ error: '상세 조회 실패' }, { status: 503 });
     if (init.method === 'GET') return Response.json({ activity: state.activity, candidates, selectionCount: method === 'full' ? 3 : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
-    if (state.saveFailure) return Response.json({ error: '실제 저장 실패' }, { status: 503 });
+    if (state.saveFailure) return Response.json({ error: '실제 저장 실패' }, { status: state.saveFailure === true ? 503 : state.saveFailure });
     state.saved = JSON.parse(init.body).ranking;
     state.participant = { ...state.participant, submitted: { byob: true } };
     if (state.lostResponse) throw new Error('lost response');
@@ -229,6 +229,46 @@ for (const committed of [true, false]) test(`reload before the next poll keeps a
   } finally { app?.close(); env.restore(); }
 });
 
+for (const failure of [400, 503]) test(`an edit after a lost PUT and a failed resubmission survives reload before confirmation (${failure})`, async () => {
+  const env = environment(); let app;
+  try {
+    app = await open(); choose(app, 'winner');
+    env.state.lostResponse = true; await submit(app);
+    assert.deepEqual(env.state.saved, ['b']);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    env.state.lostResponse = false; env.state.saveFailure = failure; await submit(app);
+    assert.ok(hasText(app, '실제 저장 실패'));
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('a');
+    const pending = JSON.parse([...env.storage.values()][0]);
+    assert.deepEqual(pending.ranking, ['a']); assert.deepEqual(pending.sentRanking, ['c']);
+    app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['a']);
+    assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.')); assert.equal(hasText(app, '제출 완료'), false);
+    assert.deepEqual(JSON.parse([...env.storage.values()][0]).submittedRanking, ['b']);
+    assert.deepEqual(env.state.saved, ['b']);
+    assert.deepEqual(env.requests.filter(([, verb]) => verb === 'PUT').map(([, , data]) => data.ranking), [['b'], ['c']]);
+  } finally { app?.close(); env.restore(); }
+});
+
+test("an edit after a failed read of another device's submission survives reload", async () => {
+  const env = environment(); let app;
+  try {
+    app = await open();
+    env.state.saved = ['a']; env.state.participant.submitted.byob = true;
+    env.state.participant.detailVersion = 'other-device'; env.state.detailFailure = true;
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.ok(hasText(app, '상세 조회 실패'));
+    choose(app, 'winner'); assert.equal(hasText(app, '제출 완료'), false);
+    app.close(); env.state.detailFailure = false; app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.')); assert.equal(hasText(app, '제출 완료'), false);
+    assert.deepEqual(JSON.parse([...env.storage.values()][0]).submittedRanking, ['a']);
+    app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.deepEqual(env.state.saved, ['a']);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
 test('a confirmed current choice clears the error for a different failed submission', async () => {
   const env = environment('winner', ['a']); let app;
   try {
@@ -291,6 +331,7 @@ for (const own of [false, true]) test(`a failed detail read keeps the status neu
     if (own) {
       named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
       assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'));
+      assert.equal(hasText(app, '투표를 저장했습니다.'), false);
       named(app.render().tree, 'SingleWineBallot').props.onSelect('b');
       assert.equal(hasText(app, '수정 중'), false);
     }

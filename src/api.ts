@@ -14,7 +14,7 @@ export type Participant = { id: string; name: string; submitted?: Record<Id, boo
 export type Bootstrap = { mode?: 'ranked-byob'; event: EventInfo; activities: Activity[]; participant: Participant | null; admin: boolean };
 export type Candidate = { id: string; number: number; name: string; description?: string; photoUrl: string | null };
 export type ByobResult = Candidate & { candidateId: string; rank: number } & ({ votes: number } | { points: number });
-export type AdminState = { mode?: 'ranked-byob'; participantUrl?: string; event: AdminEventInfo; activities: AdminActivity[]; participants: Participant[]; submittedCount: number; rosterRevision: number; candidates: Candidate[]; photoCleanupPending: number; byobResults?: ByobResult[] };
+export type AdminState = { mode?: 'ranked-byob'; participantUrl?: string; event: AdminEventInfo; activities: AdminActivity[]; participants: Participant[]; submittedCount: number; rosterRevision: number; candidateVersion: number; candidates: Candidate[]; photoCleanupPending: number; byobResults?: ByobResult[] };
 export type Detail = { activity: Activity; mine: { ranking?: string[] } | null; candidates?: Candidate[]; selectionCount?: number };
 export type Results = { title: string; id: 'byob'; revision?: number; votingMethod?: VotingMethod; participantId?: string; rows: ByobResult[] };
 export class ApiError extends Error { constructor(message: string, public status: number, public code?: string) { super(message); } }
