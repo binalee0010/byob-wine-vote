@@ -72,7 +72,7 @@ test('each ballot keeps distinct host questions and gives matching-title partici
     try {
       const tree = ranking.render(); assert.equal(nodes(tree).find(node => node.type === 'legend').props.children, '왼쪽 순위를 끌거나 화살표로 옮기세요.');
       assert.equal(nodes(tree).find(node => node.props?.className === 'rank-draft').props.children, '미제출 · 화면에 보이는 순서로 제출됩니다.');
-      submitted = true; assert.equal(nodes(ranking.render()).find(node => node.props?.className === 'rank-draft'), undefined);
+    for (submitted of [true, undefined]) assert.equal(nodes(ranking.render()).find(node => node.props?.className === 'rank-draft'), undefined);
     } finally { ranking.close(); }
   } finally { env.restore(); }
 });

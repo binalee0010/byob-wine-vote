@@ -81,10 +81,10 @@ GitHub Actions는 푸시와 PR에서 자동 검사만 수행합니다. 위 배�
 이미 12개 마이그레이션을 적용해 운영하던 투표 DB는 그대로 연결할 수 있습니다. **기존 DB에 새 설치용 `migrations/0001_initial.sql`을 적용하지 마세요.** 기존 Worker 이름, 계정, D1·R2, `PasswordVerifier` 클래스와 관리자 비밀 `ADMIN_PASSWORD_HASH`를 유지해야 합니다. 기존 비밀번호를 새로 설정하거나 기존 DB를 새 DB로 바꾸지 마세요. 관리자 자격증명 버전·비밀번호 변경 이력과 참가자/관리자 세션은 기존 저장 형식을 그대로 사용합니다.
 
 1. [deploy-existing.example.json](deploy-existing.example.json)을 저장소 루트의 `.deploy-existing.json`으로 복사하고 모든 자리표시자를 기존 운영 값으로 바꿉니다. 이 비공개 파일은 Git에서 제외됩니다. `adminSessionCookie`와 `participantSessionCookie`에는 기존의 정확한 `__Host-` 쿠키 이름을 넣습니다. 값이 달라지면 기존 로그인은 인식되지 않습니다. `publicOrigin`은 정식 참가자 HTTPS origin, `routes`에는 그 호스트와 유지할 기존 별칭 호스트를 넣습니다.
-2. 기존 Worker의 **Settings → Variables and Secrets**에 위 두 Secret을 추가합니다. **첫 배포 전 한 번** 빌드와 같은 계정·토큰으로 기존 D1 이력을 조회하세요. 아래 명령의 `<databaseName>`은 기존 설정의 DB 이름으로 바꿉니다.
+2. 기존 Worker의 **Settings → Variables and Secrets**에 위 두 Secret을 추가합니다. **첫 배포 전 한 번** 빌드와 같은 계정·토큰으로 기존 D1 이력을 조회하세요. 기본 `wrangler.jsonc`에는 같은 이름의 DB에 자리표시자 ID가 지정되어 있습니다. 이 파일을 Git에서 제외되는 `wrangler.existing.local.jsonc`로 복사하고 배포 설정의 `accountId`를 `account_id`에, `databaseName`과 `databaseId`를 `DB` 바인딩의 `database_name`과 `database_id`에 각각 넣으세요. `migrations_dir`도 `migrations-existing`으로 맞춥니다.
 
    ```sh
-   npx wrangler d1 execute <databaseName> --remote --command "SELECT name FROM d1_migrations" --json
+   npx wrangler d1 execute DB --remote --config wrangler.existing.local.jsonc --command "SELECT name FROM d1_migrations" --json
    ```
 
    조회에 실패하면 대상 DB와 빌드 토큰 권한을 확인하세요. 조회된 `name`을 `migrations-existing/`의 SQL 파일명(확장자 포함)과 대조합니다. SQL을 직접 실행했다면 이력만 누락됐을 수 있습니다. 실제 스키마와 적용 기록을 대조해 이력을 먼저 바로잡고 이미 적용한 SQL은 다시 실행하지 마세요.

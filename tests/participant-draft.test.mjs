@@ -55,10 +55,12 @@ function environment(method = 'winner', saved = null) {
       // The server has renamed by now; holding the reply lets a reload overtake it.
       const reply = { participant: { id: state.participant.id, name: state.participant.name } }; await state.renameReply; return Response.json(reply);
     }
+    if (init.method === 'GET' && state.detailFailure) return Response.json({ error: '상세 조회 실패' }, { status: 503 });
     if (init.method === 'GET') return Response.json({ activity: state.activity, candidates, selectionCount: method === 'full' ? 3 : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
     if (state.saveFailure) return Response.json({ error: '실제 저장 실패' }, { status: 503 });
     state.saved = JSON.parse(init.body).ranking;
     state.participant = { ...state.participant, submitted: { byob: true } };
+    if (state.lostResponse) throw new Error('lost response');
     return Response.json({ ok: true });
   };
   return { state, storage, polls, requests, async poll() { let id; do { id = polls.shift(); } while (id !== undefined && !timers.has(id)); assert.ok(id !== undefined, 'an active poll is scheduled'); const fn = timers.get(id); timers.delete(id); await fn(); await settle(); }, restore() { Object.assign(globalThis, previous); } };
@@ -186,22 +188,91 @@ test('a failed detail reload suppresses stale confirmation and backs off indepen
   } finally { app?.close(); env.restore(); }
 });
 
-for (const edit of [false, true]) test(`a lost PUT response is reconciled against its saved ranking (new edit: ${edit})`, async () => {
-  const env = environment(); let app;
-  const original = fetch;
+for (const edit of [null, 'c', 'a']) test(`a lost PUT response preserves the next choice, even a return to the old answer (edit: ${edit})`, async () => {
+  const env = environment('winner', edit === 'a' ? ['a'] : null); let app;
   try {
-    globalThis.fetch = async (path, init) => {
-      const response = await original(path, init);
-      if (init.method === 'PUT') throw new Error('lost response');
-      return response;
-    };
+    if (edit === 'a') env.state.participant.detailVersion = 'original';
+    env.state.lostResponse = true;
     app = await open(); choose(app, 'winner'); await submit(app);
     assert.ok(hasText(app, '연결을 확인한 뒤')); assert.deepEqual(env.state.saved, ['b']);
-    if (edit) named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    if (edit) named(app.render().tree, 'SingleWineBallot').props.onSelect(edit);
+    assert.ok(hasText(app, '확인 중'));
+    assert.doesNotMatch(JSON.stringify(app.render().tree), /제출 완료|미제출|아직 제출되지 않았습니다/);
+    if (edit === 'a') env.state.participant.detailVersion = 'changed';
     await env.poll(); app.render(); await settle(); app.render();
     assert.equal(hasText(app, '연결을 확인한 뒤'), false);
-    assert.equal(hasText(app, '제출 완료'), !edit); assert.deepEqual(ranking(app, 'winner'), [edit ? 'c' : 'b']);
+    assert.equal(hasText(app, '제출 완료'), !edit); assert.deepEqual(ranking(app, 'winner'), [edit ?? 'b']);
+    if (edit) {
+      assert.deepEqual(JSON.parse([...env.storage.values()][0]).submittedRanking, ['b']);
+      app.close(); app = await open(); assert.deepEqual(ranking(app, 'winner'), [edit]);
+      assert.ok(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'));
+    } else assert.equal(env.storage.size, 0);
     assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 1);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a confirmed current choice clears the error for a different failed submission', async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    env.state.participant.detailVersion = 'first'; app = await open(); choose(app, 'winner');
+    env.state.saveFailure = true; await submit(app); assert.ok(hasText(app, '실제 저장 실패'));
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    env.state.saved = ['c']; env.state.participant.detailVersion = 'another-device';
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.deepEqual(ranking(app, 'winner'), ['c']); assert.equal(env.storage.size, 0);
+    assert.ok(hasText(app, '제출 완료')); assert.equal(hasText(app, '실제 저장 실패'), false);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 1);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('returning to the confirmed answer after a failed save clears the obsolete error and draft', async () => {
+  const env = environment('winner', ['a']); let app;
+  try {
+    app = await open(); choose(app, 'winner'); env.state.saveFailure = true; await submit(app);
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.ok(hasText(app, '실제 저장 실패'));
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('a');
+    assert.ok(hasText(app, '제출 완료')); assert.equal(hasText(app, '실제 저장 실패'), false);
+    assert.equal(env.storage.size, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a matching detail reply overtaken by a newer version cannot clear the active draft', async () => {
+  const env = environment('winner', ['a']); let app, release;
+  const original = fetch;
+  try {
+    env.state.participant.detailVersion = 'first'; app = await open(); choose(app, 'winner');
+    globalThis.fetch = async (path, init) => {
+      const reply = await original(path, init);
+      if (!release && path.endsWith('/activities/byob')) return new Promise(resolve => { release = () => resolve(reply); });
+      return reply;
+    };
+    env.state.saved = ['b']; env.state.participant.detailVersion = 'intermediate';
+    await env.poll(); app.render(); await settle();
+    env.state.saved = ['c']; env.state.participant.detailVersion = 'latest';
+    await env.poll(); app.render(); release(); await settle(); app.render(); await settle(); app.render();
+    assert.deepEqual(ranking(app, 'winner'), ['b']); assert.ok(hasText(app, '수정 중'));
+    assert.deepEqual(JSON.parse([...env.storage.values()][0]).submittedRanking, ['c']);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const own of [false, true]) test(`a failed detail read keeps the status neutral and identifies an acknowledged save (own: ${own})`, async t => {
+  const env = environment('winner', ['a']); let app, now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  try {
+    env.state.participant.detailVersion = 'first'; app = await open(); choose(app, 'winner');
+    env.state.detailFailure = true; env.state.participant.detailVersion = 'changed';
+    if (own) await submit(app);
+    else { env.state.saved = ['b']; await env.poll(); }
+    app.render(); await settle(); const tree = app.render().tree;
+    const footer = nodes(tree).find(node => node.props.className === 'form-footer');
+    assert.ok(hasText(app, '상세 조회 실패')); assert.match(JSON.stringify(footer), /최신 저장본 확인 중/);
+    assert.equal(JSON.stringify(footer).includes('투표를 저장했습니다.'), own);
+    assert.doesNotMatch(JSON.stringify(footer), /미제출|아직 제출되지 않았습니다|제출 완료/);
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    now += 6000; env.state.detailFailure = false; await env.poll(); app.render(); await settle(); app.render();
+    assert.equal(hasText(app, '확인 중'), false); assert.equal(hasText(app, '상세 조회 실패'), false);
+    assert.ok(hasText(app, own ? '투표를 저장했습니다.' : '제출 완료')); assert.equal(env.storage.size, 0);
   } finally { app?.close(); env.restore(); }
 });
 
@@ -781,7 +852,7 @@ test('confirmation recovery preserves a newer unsaved draft and never presents i
     app = await open(); choose(app, 'winner'); env.state.bootstrapFailure = true; await submit(app); app.render();
     named(app.render().tree, 'SingleWineBallot').props.onSelect('c'); app.render();
     assert.equal(hasText(app, '투표는 저장됐지만'), true);
-    assert.equal(hasText(app, '수정 중 · 아직 제출되지 않았습니다.'), true);
+    assert.equal(hasText(app, '확인 중'), true); assert.equal(hasText(app, '아직 제출되지 않았습니다.'), false);
     env.state.bootstrapFailure = false; env.state.participant = { ...env.state.participant, submitted: { byob: false } };
     await env.poll(); app.render(); assert.equal(hasText(app, '투표는 저장됐지만'), true);
     env.state.participant = { ...env.state.participant, submitted: { byob: true } };

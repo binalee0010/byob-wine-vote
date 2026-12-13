@@ -752,13 +752,21 @@ test('draft wine registrations and both name editors independently block startin
     const submitNames = async names => {
       register(names);
       nodes(candidates.render()).find(node => node.props.className === 'wine-name-form').props.onSubmit({ preventDefault });
+      candidates.render(); check(true);
       await settle(); candidates.render(); check(true);
     };
     await submitNames('성공\n폐기\n재시도');
     const action = label => nodes(candidates.render()).find(node => node.props['aria-label'] === label);
-    action('폐기 등록 실패 목록에서 버리기').props.onClick(); candidates.render(); check(true);
+    let frame, focused;
+    window.requestAnimationFrame = fn => { frame = fn; };
+    document.getElementById = id => ({ focus() { focused = id; } });
+    document.activeElement = action('폐기 등록 실패 목록에서 버리기');
+    document.activeElement.props.onClick({ currentTarget: document.activeElement }); candidates.render(); check(true);
+    document.activeElement = document.body = {}; frame();
+    assert.equal(focused, 'registered-wines-heading');
     assert.equal(action('폐기 다시 시도'), undefined);
-    action('재시도 다시 시도').props.onClick(); await settle(); candidates.render(); check(false);
+    action('재시도 다시 시도').props.onClick(); candidates.render(); check(true);
+    await settle(); candidates.render(); check(false);
     assert.equal(requests.length, 4); assert.deepEqual(requests[3], requests[2]);
     await submitNames('이전 회차');
     state.activities[0].revision++;
