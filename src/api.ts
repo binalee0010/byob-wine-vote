@@ -10,12 +10,14 @@ export type AdminSettingsPatch = {
   event?: Partial<AdminEventInfo>;
   activities?: (Pick<Activity, 'id' | 'revision'> & { title?: string; votingMethod?: VotingMethod; candidateOrder?: CandidateOrder; rankPoints?: number[]; resultVisibility?: ResultVisibility; expectedStatus?: Activity['status']; expectedResultVisibility?: ResultVisibility })[];
 };
-export type Participant = { id: string; name: string; submitted?: Record<Id, boolean>; draftSessionKey?: string; ballotVersion?: string; detailVersion?: string };
+export type BallotSubmission = { id: string; seq: number };
+export type BallotReceipt = { ballotVersion?: string; appliedSubmissionId?: string | null; sessionSubmission?: BallotSubmission | null };
+export type Participant = BallotReceipt & { id: string; name: string; submitted?: Record<Id, boolean>; draftSessionKey?: string; detailVersion?: string };
 export type Bootstrap = { mode?: 'ranked-byob'; event: EventInfo; activities: Activity[]; participant: Participant | null; admin: boolean };
 export type Candidate = { id: string; number: number; name: string; description?: string; photoUrl: string | null };
 export type ByobResult = Candidate & { candidateId: string; rank: number } & ({ votes: number } | { points: number });
 export type AdminState = { mode?: 'ranked-byob'; participantUrl?: string; event: AdminEventInfo; activities: AdminActivity[]; participants: Participant[]; submittedCount: number; rosterRevision: number; candidateVersion: number; candidates: Candidate[]; photoCleanupPending: number; byobResults?: ByobResult[] };
-export type Detail = { activity: Activity; participantId?: string; draftSessionKey?: string; ballotVersion?: string; mine: { ranking?: string[] } | null; candidates?: Candidate[]; selectionCount?: number };
+export type Detail = BallotReceipt & { activity: Activity; participantId?: string; draftSessionKey?: string; mine: { ranking?: string[] } | null; candidates?: Candidate[]; selectionCount?: number };
 export type Results = { title: string; id: 'byob'; revision?: number; votingMethod?: VotingMethod; participantId?: string; rows: ByobResult[] };
 export class ApiError extends Error { constructor(message: string, public status: number, public code?: string) { super(message); } }
 export type Member = { id: string; email: string; role: 'owner' | 'member'; status: 'pending' | 'approved' | 'rejected'; workspaceSlug: string | null };
@@ -33,9 +35,11 @@ export function apiPath(path: string) {
 }
 export const participantChangedMessage = '다른 화면에서 참가자 이름이 바뀌었습니다. 현재 이름을 확인한 뒤 다시 참여해 주세요.';
 export function isParticipantChanged(error: unknown) { return error instanceof ApiError && error.code === 'participant_changed'; }
-export function saveActivityAnswer(detail: Detail, answer: { ranking: string[] }, participantId: string) {
-  return api<{ ballotVersion?: string }>('/activities/' + detail.activity.id + '/answer', 'PUT', { ...answer, revision: detail.activity.revision,
-    expectedParticipantId: participantId, expectedDraftSessionKey: detail.draftSessionKey });
+export function saveActivityAnswer(detail: Detail, ranking: string[], participantId: string, submission: BallotSubmission) {
+  // Older Workers reject unknown JSON fields but ignore these headers.
+  return api<BallotReceipt & { superseded?: boolean; mine?: Detail['mine'] }>('/activities/' + detail.activity.id + '/answer', 'PUT',
+    { ranking, revision: detail.activity.revision, expectedParticipantId: participantId, expectedDraftSessionKey: detail.draftSessionKey },
+    { 'X-Ballot-Submission-Id': submission.id, 'X-Ballot-Sequence': String(submission.seq) });
 }
 type Prefetch = { url: string; response: Promise<Response>; at?: number; abort?: () => void };
 // startup.js starts the first read early; only the very first API call may use it, so a later read never gets a stale answer.
@@ -47,11 +51,10 @@ function takePrefetch(url: string, method: string, data: unknown, headers: Recor
   if (!usable) { early?.abort?.(); return null; }
   return early;
 }
-export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
+export async function api<T>(path: string, method = 'GET', data?: unknown, headers: Record<string, string> = {}): Promise<T> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 20000);
   try {
-    const headers: Record<string, string> = {};
     if (data !== undefined && !(data instanceof FormData)) headers['Content-Type'] = 'application/json';
     if (memberCsrfToken && (path.startsWith('/admin/') || (method !== 'GET' && path.startsWith('/members/')))) headers['X-Member-CSRF'] = memberCsrfToken;
     const url = apiPath(path);

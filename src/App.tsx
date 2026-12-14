@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type SetStateAction } from 'react';
-import { api, apiPath, ApiError, isParticipantChanged, participantChangedMessage, pollWhileVisible, saveActivityAnswer, statusText, type Activity, type Bootstrap, type ByobResult, type Candidate, type Detail, type Id, type Participant, type Results, type VotingMethod } from './api';
+import { api, apiPath, ApiError, isParticipantChanged, participantChangedMessage, pollWhileVisible, saveActivityAnswer, statusText, type Activity, type BallotSubmission, type Bootstrap, type ByobResult, type Candidate, type Detail, type Id, type Participant, type Results, type VotingMethod } from './api';
 import { hasScores, questionHeading, rankLabel, submissionStatusText, wineControlName, wineNumber } from './format';
 import { initialBallot, isCompleteRanking, moveCandidateRank, moveSelectedCandidateRank, sameRanking, selectCustomRank, updateBallot, type BallotDraft, type BallotEvent, type BallotState } from './forms';
 import RankedBallot from './RankedBallot';
@@ -70,6 +70,23 @@ function bootstrapDraftKey(data: Bootstrap | null) {
     const activity = data?.activities.find(row => row.id === 'byob');
     return activity && data?.participant ? ballotDraftKey(activity, data.participant.id, data.participant.draftSessionKey) : null;
 }
+// Tabs share the participant cookie. Release the lock before starting the request.
+function nextSubmission(state: BallotState, ranking: string[]) {
+    const last = state.attempts.at(-1);
+    if (last?.submission && !last.acknowledged && sameRanking(last.ranking, ranking)) return last.submission;
+    const counter = 'byob-ballot-sequence';
+    const reserve = () => {
+        // Use the same floor with and without storage so a blocked tab cannot jump ahead on recovery.
+        let seq = Math.max(Date.now(), state.submissionSeq + 1);
+        try {
+            const previous = Number(window.localStorage.getItem(counter));
+            if (Number.isSafeInteger(previous) && previous < Number.MAX_SAFE_INTEGER) seq = Math.max(seq, previous + 1);
+            window.localStorage.setItem(counter, String(seq));
+        } catch { /* The tab still has its own counter and the Worker's receipt. */ }
+        return { id: crypto.randomUUID(), seq };
+    };
+    return window.navigator?.locks ? window.navigator.locks.request(counter, reserve).catch(reserve) : reserve();
+}
 function clearBallotDraft(key: string | null) {
     if (!key) return true;
     try { sessionStorage.removeItem(key); return true; } catch { return false; }
@@ -92,12 +109,14 @@ function storeBallotDraft(key: string | null, method: VotingMethod, count: numbe
     }
     let serialized: string | undefined;
     try {
-        // On restore we only need the distinct possible answers and versions, not the PUT history.
+        // Keep one copy of each outstanding PUT across retries, including a PUT of the draft itself.
         const { attempts, sentRanking, ...snapshot } = draft;
-        const unresolvedRankings = attempts?.filter(put => !put.acknowledged && !sameRanking(put.ranking, draft.ranking)).map(put => put.ranking);
+        const pending = attempts?.filter((put, i) => !put.acknowledged && (!put.submission || put.submission.id !== attempts[i + 1]?.submission?.id));
+        const unresolvedRankings = pending?.filter(put => !sameRanking(put.ranking, draft.ranking)).map(put => put.ranking);
+        const submissions = pending?.length ? pending.map(put => ({ ...put.submission, matchesDraft: sameRanking(put.ranking, draft.ranking) })) : undefined;
         const observedVersions = attempts && [...new Set(attempts.flatMap(put => put.observedVersions))];
         // Keep the legacy single-choice field without duplicating a full order.
-        serialized = JSON.stringify({ method, count, ...snapshot, unresolvedRankings, observedVersions,
+        serialized = JSON.stringify({ method, count, ...snapshot, unresolvedRankings, submissions, observedVersions,
             sentRanking: method === 'winner' && !sameRanking(draft.ranking, sentRanking) ? sentRanking : undefined });
         sessionStorage.setItem(key, serialized);
     } catch {
@@ -118,13 +137,22 @@ function readBallotDraft(key: string, legacyKey: string, method: VotingMethod, c
         let draft;
         try { draft = JSON.parse(serialized ?? 'null'); } catch { clearBallotDraft(sourceKey); return null; }
         if (!draft) return null;
+        if (Array.isArray(draft.submissions)) {
+            let index = 0;
+            draft.attempts = draft.submissions.map((put: BallotSubmission & { matchesDraft: boolean }) => ({
+                ranking: put?.matchesDraft ? draft.ranking : draft.unresolvedRankings?.[index++],
+                submission: { id: put?.id, seq: put?.seq }, acknowledged: false, observedVersions: draft.observedVersions ?? [],
+            }));
+        }
         if (draft.method !== method || draft.count !== count || !Array.isArray(draft.ranking) || draft.ranking.length > count
             || !draft.ranking.every((id: unknown) => typeof id === 'string' && ((id === '' && method === 'custom') || candidates.some(candidate => candidate.id === id)))
             || new Set(draft.ranking.filter(Boolean)).size !== draft.ranking.filter(Boolean).length
             || (method === 'full' && !isCompleteRanking(draft.ranking, candidates, count))
             || (draft.observedVersions !== undefined && !Array.isArray(draft.observedVersions))
             || (draft.attempts !== undefined && (!Array.isArray(draft.attempts) || !draft.attempts.every((put: BallotState['attempts'][number]) =>
-                put && Array.isArray(put.ranking) && typeof put.acknowledged === 'boolean' && Array.isArray(put.observedVersions))))) {
+                put && Array.isArray(put.ranking) && typeof put.acknowledged === 'boolean' && Array.isArray(put.observedVersions)
+                && (!put.submission || (typeof put.submission.id === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(put.submission.id)
+                    && Number.isSafeInteger(put.submission.seq) && put.submission.seq > 0)))))) {
             clearBallotDraft(sourceKey);
             return null;
         }
@@ -182,6 +210,7 @@ function ParticipantApp() {
                 if (draftBackup.current?.key === key) retryDraftStorage(draftBackup);
                 // Polls and PUT replies can be batched into one render. Record the read on receipt.
                 ballot.current = updateBallot(ballot.current, { type: 'bootstrap', key,
+                    sessionSubmission: next.participant?.sessionSubmission,
                     ballotVersion: next.participant?.ballotVersion, detailVersion: next.participant?.detailVersion, submitted: next.participant?.submitted?.byob });
                 latestBootstrap.current = { data: next, epoch };
                 if (!renamePending.current) { setData(next); setConnectionError(''); }
@@ -372,7 +401,7 @@ export function RankedVote({ activity, eventTitle, participant, ballot, draftBac
   </section>;
 }
 type Submission =
-    | { state: 'sending' | 'confirming' | 'saved' }
+    | { state: 'sending' | 'confirming' | 'saved' | 'superseded' }
     | { state: 'unconfirmed' | 'participantChanged'; after: number }
     | { state: 'failed'; message: string; ranking: string[]; after?: number };
 function matchesSession(detail: Detail, participant: Participant) {
@@ -470,7 +499,8 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
             const unreadable = restoring && restore === undefined;
             verifiedDetail.current = verified;
             loadedBootstrap.current = observed;
-            ballot.current = updateBallot(ballot.current, { type: 'detail', ranking: saved, ballotVersion: next.ballotVersion, restore: unreadable ? null : restore });
+            ballot.current = updateBallot(ballot.current, { type: 'detail', ranking: saved, ballotVersion: next.ballotVersion,
+                sessionSubmission: next.sessionSubmission, appliedSubmissionId: next.appliedSubmissionId, restore: unreadable ? null : restore });
             const { draft } = ballot.current;
             if (unreadable) backup.current = { key: submissionKey, method, count, draft: null, error: 'read' };
             else storeBallotDraft(draftKey, method, count, draft, backup);
@@ -479,7 +509,7 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
             setSubmission(result => {
                 if (result?.state === 'failed')
                     return saved && (!draft || sameRanking(result.ranking, saved)) ? null : { ...result, after: undefined };
-                return result?.state === 'saved' && !same ? null : result;
+                return (result?.state === 'saved' && !same) || (result?.state === 'superseded' && !draft) ? null : result;
             });
             if (!draft) setSelectionNotice('');
             currentRanking.current = draft?.ranking ?? (saved && isCompleteRanking(saved, candidates, count) ? saved : initial);
@@ -550,7 +580,7 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
         setRanking(next);
         setSelectionNotice('');
         applyBallot({ type: 'edit', ranking: next });
-        if (status !== 'checking' && (!ballot.current.draft || submission?.state === 'saved')) setSubmission(null);
+        if (status !== 'checking' && (!ballot.current.draft || submission?.state === 'saved' || submission?.state === 'superseded')) setSubmission(null);
     }
     function chooseRank(id: string, place: number | null) {
         const current = currentRanking.current;
@@ -568,15 +598,23 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
         event.preventDefault();
         if (!detail || busy || disabled || !canSubmit || ballot.current.key !== submissionKey) return;
         if (!matchesSession(detail, currentParticipant.current)) return refreshSession();
-        applyBallot({ type: 'send', ranking });
         ++loadEpoch.current;
         loading.current = false;
         setSubmission({ state: 'sending' });
         const finishSubmission = onSubmissionStart?.(submissionKey);
         try {
-            const { ballotVersion } = await saveActivityAnswer(detail, { ranking }, participant.id);
+            const reserved = nextSubmission(ballot.current, ranking);
+            const submission = reserved instanceof Promise ? await reserved : reserved;
             if (ballot.current.key !== submissionKey) return;
-            applyBallot({ type: 'ack', ballotVersion });
+            applyBallot({ type: 'send', ranking, submission });
+            const result = await saveActivityAnswer(detail, ranking, participant.id, submission);
+            if (ballot.current.key !== submissionKey) return;
+            if (result.superseded) {
+                applyBallot({ ...result, type: 'superseded', ranking: result.mine?.ranking });
+                setSubmission({ state: 'superseded' });
+                return;
+            }
+            applyBallot({ ...result, type: 'ack' });
             const confirmationAfter = ballot.current.sequence;
             setSubmission({ state: 'confirming' });
             retry.current = { at: 0, delay: 3000 };
@@ -626,6 +664,7 @@ function AnswerForm({ activity, eventTitle, view, participant, ballot: sharedBal
           {storage?.error === 'write' && <Notice error>선택을 임시 저장하지 못했습니다. 새로고침하면 사라질 수 있습니다.</Notice>}
           {storage?.removalFailed && <Notice error>임시 저장한 선택을 지우지 못했습니다. 새로고침하면 이전 선택이 다시 나타날 수 있습니다.</Notice>}
           {submission?.state === 'failed' && <Notice error>{submission.message}</Notice>}
+          {submission?.state === 'superseded' && <Notice>더 최근에 제출된 표가 있어 이번 요청은 저장하지 않았습니다.{hasDraft && ' 현재 선택을 확인한 뒤 다시 제출할 수 있습니다.'}</Notice>}
           {submission?.state === 'unconfirmed' && <Notice error>투표는 저장됐지만 최신 저장본은 확인 중입니다. 연결을 확인해 주세요.</Notice>}
           {submission?.state === 'saved' && !hasDraft && sameRanking(ranking, savedRanking) && <Notice>투표를 저장했습니다.</Notice>}
           {status === 'checking' && !disabled && submission?.state !== 'unconfirmed' && <p className="submission" role="status">최신 저장본 확인 중…</p>}

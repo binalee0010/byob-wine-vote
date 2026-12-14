@@ -201,7 +201,7 @@ for(const legacy of [false,true])test(`a participant renames in place and keeps 
     const {draftSessionKey,detailVersion,ballotVersion,...bootstrapped}=(await person('/api/bootstrap')).body.participant;
     assert.match(ballotVersion,/^[a-f0-9]{64}$/);
     assert.match(detailVersion,/^[a-f0-9]{64}$/);
-    assert.match(draftSessionKey,/^[a-f0-9]{64}$/);assert.deepEqual(bootstrapped,{id,name:'New name',submitted:{byob:true}});
+    assert.match(draftSessionKey,/^[a-f0-9]{64}$/);assert.deepEqual(bootstrapped,{id,name:'New name',submitted:{byob:true},appliedSubmissionId:null,sessionSubmission:null});
     assert.deepEqual((await person('/api/activities/byob')).body.mine,{ranking:[wine]});
     // The same normalized name only updates how it is written.
     const recased=await person('/api/session','PATCH',{name:'NEW name'});assert.equal(recased.status,200);assert.deepEqual(recased.body,{participant:{id,name:'NEW name'}});
@@ -284,7 +284,7 @@ for(const mode of ['fresh','legacy','member poll'])test(`renaming to a name an e
       assert.equal((await device.api(base+'/activities/byob')).body.ballotVersion,ballotVersion);
       assert.match(detailVersion,/^[a-f0-9]{64}$/);
       assert.match(draftSessionKey,/^[a-f0-9]{64}$/);assert.equal(draftSessionKey,draftKeys[index]);
-      assert.deepEqual(bootstrapped,{id:minsu.id,name:'MINSU',submitted:{byob:true}});
+      assert.deepEqual(bootstrapped,{id:minsu.id,name:'MINSU',submitted:{byob:true},appliedSubmissionId:null,sessionSubmission:null});
     }
     assert.deepEqual((await guest.api(base+'/activities/byob')).body.mine,{ranking:[wine]});
     assert.equal((await vote(tablet,wine,typo.id)).body.code,'participant_changed');

@@ -28,10 +28,10 @@ require a reload until the migration is applied.
 
 ## Participant polling and drafts
 
-While voting is open, bootstrap, detail and successful submissions derive `ballotVersion` from the session hash,
-saved answer and update time. Each accepted submission advances the row's timestamp by at least one millisecond,
-even for identical rankings. Bootstrap includes the candidate version in `detailVersion` and never reads the
-candidate list. A wine edit followed by an undo still invalidates detail while leaving `ballotVersion` unchanged.
+While voting is open, bootstrap, detail and PUT replies derive `ballotVersion` from the session hash, saved
+answer and update time. Each new write advances the row's timestamp by at least one millisecond, even for
+identical rankings. Bootstrap includes the candidate version in `detailVersion` and never reads the candidate
+list. A wine edit followed by an undo still invalidates detail while leaving `ballotVersion` unchanged.
 
 Detail joins the active session, participant and optional answer, then rechecks the session, round and availability.
 Before using a ballot or draft, the client checks the participant ID and `draftSessionKey` against bootstrap.
@@ -40,25 +40,62 @@ when its retry matches. A session-bound draft requires both matching fields to r
 it. With unbound detail from an older Worker, manual selections stay in memory. A substituted full ranking
 requires an explicit edit or confirmation before submission. Verified detail can restore the bound draft.
 
-`updateBallot` in `src/forms.ts` numbers each applied bootstrap and detail read. It tracks the confirmed
-ranking and version, and each PUT's ranking, acknowledgement, returned version and versions seen while
-outstanding. An edit freezes that evidence. Retry timing never determines whether a PUT is unresolved.
-On reload or pending refresh, either the confirmed or observed version can match, even if a stale poll
-arrived last. An unresolved PUT matching the saved ranking also preserves the edit. An unexplained newer
-ballot supersedes a pending or restored edit. Live ordinary edits survive polling. A definite rejection
-of an unchanged ballot leaves no edit unless evidence conflicts. A poll repeating a version known before
-dispatch cannot conflict with that PUT's acknowledgement. The last poll matching the acknowledged version
-resolves any earlier conflicts. Later observations can still conflict.
-Verified detail retires the attempts and clears an identical draft or rebases the surviving edit.
-Repeated uncertain sends of one ranking share evidence. Each PUT retains up to 32 distinct recent poll
-versions. Within the same session and round, a remounted form prefers the last verified in-memory choice
-or removal. A blocked read leaves storage untouched. Polls and page exit retry saving the latest draft
-after a write failure. Only obsolete or explicitly cleared choices are removed. A failed removal warns
-the voter and retries on the same events. Restoration never submits a ballot.
-See `tests/ballot-state.test.mjs`, `tests/participant-draft.test.mjs` and `tests/bug-properties.test.mjs`.
+### Submission ordering
 
-**Known limitations** — Applying a pre-commit detail snapshot can retire an uncertain PUT too early.
-The late commit can then replace a newer local edit. Resolving this requires server-side write ordering or submission IDs.
+Each new ballot PUT carries a random `X-Ballot-Submission-Id` and a strictly increasing positive
+`X-Ballot-Sequence`. Retrying the last uncertain PUT with the same ranking reuses both. The tab saves
+pending identities and choices in its session-bound draft before dispatch. Tabs sharing a cookie reserve
+numbers using Web Locks and a single numeric localStorage counter. The next number exceeds the counter,
+this session's receipts and restored attempts. The browser uses the current time in milliseconds as a
+lower bound even when storage fails. Reloading never submits a ballot.
+
+The Worker derives the ordering key from the authenticated participant session. The guarded UPSERT accepts
+a numbered request only above that session's last applied sequence for this ballot. It merges the session's
+`{id, seq}` into `answers.payload.submissions` and changes `appliedSubmissionId` in the same statement.
+Other sessions' entries survive, so a new login can start at 1, and its write cannot make an old request
+from the first device eligible again. The receipts move with the answer on rename and disappear on reset.
+The table layout is unchanged. Triggers and tally queries read `ranking`, detail strips the internal metadata
+from `mine`, and admin, results and CSV never receive it.
+
+An exact retry of the current submission returns its existing version. Any other non-advancing request gets
+`superseded: true` with the current ballot and receipt. Neither changes the row or its timestamp. The form
+keeps a differing selection as an unsent edit and lets the voter decide whether to submit again.
+
+### Resolving drafts
+
+Open-round bootstrap, detail and PUT replies report the current ballot's `appliedSubmissionId` and the
+calling session's `sessionSubmission`, each nullable. Bootstrap can prompt a read. Only verified detail
+showing the attempted ID in that session or a higher sequence from that session can resolve an uncertain
+PUT by polling. A definitive PUT reply can also settle it. Until then a pre-commit snapshot, a matching
+ranking or another session's write leaves the attempt and the latest selection intact, even across reload
+and even if the voter selected the previously saved ranking again. Once settled, the form clears a matching
+draft or rebases an edit explained by its own write. An unexplained newer ballot can supersede a restored
+edit. Live ordinary edits survive polling.
+
+`updateBallot` in `src/forms.ts` numbers applied reads separately from submissions. Each edit freezes the
+confirmed and observed versions. Either can match after reload, even if a stale poll arrived last. A definite
+rejection of an unchanged ballot leaves no edit unless evidence conflicts. A poll repeating a version known
+before dispatch cannot conflict with that PUT's acknowledgement. The last poll matching the acknowledged
+version resolves earlier conflicts. Later observations can still conflict. Each PUT retains up to 32 distinct
+recent poll versions.
+
+Within the same session and round, a remounted form prefers the last verified in-memory choice or removal.
+A blocked read leaves storage untouched. Polls and page exit retry saving the latest draft after a write
+failure. Only obsolete or explicitly cleared choices are removed. A failed removal warns the voter and
+retries on the same events.
+
+**Scope and compatibility.** Different logins sharing a name still share a ballot. Their eligible writes
+take effect in commit order. Old clients can write without headers, clearing the current ID but preserving
+each session's receipt. Old Workers ignore the headers and omit the receipt fields. In that case the client
+uses the earlier version and ranking rules, which cannot distinguish a pre-commit read or prevent a late
+write. If browser storage is unavailable, drafts can be lost on reload. Without shared storage or Web Locks,
+tabs can reserve equal numbers. The Worker refuses the conflicting write and the voter can submit again.
+The payload retains one receipt per submitting session until reset.
+
+See `tests/ballot-state.test.mjs`, `tests/participant-draft.test.mjs`, `tests/bug-properties.test.mjs` and
+`tests/voting.test.mjs`. `formal/ByobRound.tla` models a committed ranking as one atomic `Vote` and allows
+stuttering for writes that change nothing. It has no sessions, requests, reads or drafts, so it does not
+prove submission ordering or client reconciliation.
 
 ## Not invariants (by design)
 

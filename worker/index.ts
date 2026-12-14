@@ -282,8 +282,16 @@ function draftSessionKey(request: Request, env: Env, revision: number, hash: str
   return digest(JSON.stringify(['byob-local-draft:v1', new URL(request.url).origin, env.WORKSPACE?.namespace ?? env.WORKSPACE?.slug ?? 'standalone', 'byob', revision, hash]));
 }
 type BallotRow = { payload: string | null; updated_at: string | null };
-function ballotVersion(hash: string, answer: BallotRow | null) {
-  return answer?.payload ? digest(JSON.stringify([hash, answer.updated_at, answer.payload])) : undefined;
+type Submission = { id: string; seq: number };
+type BallotPayload = { ranking?: string[]; candidateId?: string; appliedSubmissionId?: string; submissions?: Record<string, Submission> };
+// Never put a credential hash or another browser's draft binding in an answer.
+function submissionKey(hash: string) { return digest('byob-submission:v1:' + hash); }
+async function readBallot(hash: string, answer: BallotRow | null) {
+  const payload: BallotPayload | null = answer?.payload ? JSON.parse(answer.payload) : null;
+  const { submissions, appliedSubmissionId, ...mine } = payload ?? {};
+  const ballotVersion = answer?.payload ? await digest(JSON.stringify([hash, answer.updated_at, answer.payload])) : undefined;
+  const sessionSubmission = submissions?.[await submissionKey(hash)] ?? null;
+  return { mine: payload ? mine : null, receipt: { ballotVersion, appliedSubmissionId: appliedSubmissionId ?? null, sessionSubmission } };
 }
 async function bootstrap(request: Request, env: Env) {
   const [all, event, hash] = await Promise.all([
@@ -302,10 +310,10 @@ async function bootstrap(request: Request, env: Env) {
         SELECT ?,revision FROM activities WHERE id='byob' AND revision=? AND status IN ('waiting','open') AND ${activeParticipant} AND ${activePoll(env)}`)
         .bind(person.id, round.revision, hash, person.id, Date.now()).run();
       // A wine edit invalidates detail without superseding an unsent ballot.
-      const ballot = round.status === 'open' ? await ballotVersion(hash, person) : undefined;
-      const detailVersion = round.status === 'open' ? await digest(JSON.stringify([hash, ballot, round.candidate_version])) : undefined;
+      const receipt = round.status === 'open' ? (await readBallot(hash, person)).receipt : undefined;
+      const detailVersion = receipt ? await digest(JSON.stringify([hash, receipt.ballotVersion, round.candidate_version])) : undefined;
       participant = { id: person.id, name: person.name, submitted: { byob: person.payload !== null },
-        draftSessionKey: await draftSessionKey(request, env, round.revision, hash), ballotVersion: ballot, detailVersion };
+        draftSessionKey: await draftSessionKey(request, env, round.revision, hash), ...receipt, detailVersion };
     }
   }
   return json({ event, activities: all.results.map(activityPublic), participant, admin: false, mode: 'ranked-byob' });
@@ -324,13 +332,13 @@ async function detail(request: Request, env: Env, id: ActivityId) {
   const candidateRows = (await candidates(env)).map(c => candidatePublic(c, env));
   const displayedCandidates = initial.candidate_order === 'random' ? await randomCandidateOrder(candidateRows, env, initial, initial.participant_id) : candidateRows;
   const key = await draftSessionKey(request, env, initial.revision, hash);
-  const version = await ballotVersion(hash, row);
+  const { mine, receipt } = await readBallot(hash, row);
   const current = await readRound();
   sameRevision(current, initial.revision);
   checkParticipantIdentity(initial.participant_id, current.participant_id);
   if (current.status !== 'open' || current.published) fail(403, '현재 참여할 수 없는 투표입니다.', 'activity_unavailable');
-  return json({ activity: activityPublic(current), participantId: initial.participant_id, draftSessionKey: key, ballotVersion: version,
-    mine: row?.payload ? JSON.parse(row.payload) : null, candidates: displayedCandidates,
+  return json({ activity: activityPublic(current), participantId: initial.participant_id, draftSessionKey: key, ...receipt,
+    mine, candidates: displayedCandidates,
     selectionCount: current.voting_method === 'winner' ? 1 : current.voting_method === 'top2' ? rankPoints(current).length : candidateRows.length });
 }
 async function randomCandidateOrder<T extends { id: string }>(rows: T[], env: Env, a: Activity, participantId: string): Promise<T[]> {
@@ -339,6 +347,13 @@ async function randomCandidateOrder<T extends { id: string }>(rows: T[], env: En
   // Independent hash keys give a stable permutation without changing candidate numbers or saved rankings.
   keyed.sort((left, right) => left.key < right.key ? -1 : left.key > right.key ? 1 : left.candidate.id.localeCompare(right.candidate.id));
   return keyed.map(row => row.candidate);
+}
+function ballotSubmission(request: Request): Submission | null {
+  const id = request.headers.get('X-Ballot-Submission-Id'), sequence = request.headers.get('X-Ballot-Sequence');
+  if (id === null && sequence === null) return null;
+  if (!id || !/^[A-Za-z0-9_-]{8,80}$/.test(id) || !sequence || !/^[1-9]\d*$/.test(sequence) || !Number.isSafeInteger(Number(sequence)))
+    fail(400, '투표 제출 정보를 확인해 주세요.', 'invalid_submission');
+  return { id, seq: Number(sequence) };
 }
 async function submit(request: Request, env: Env, id: ActivityId) {
   const participant = await requireParticipant(request, env), data = await body(request);
@@ -355,29 +370,49 @@ async function submit(request: Request, env: Env, id: ActivityId) {
     || new Set(ranking).size !== ranking.length) {
     fail(400, '투표 방식에 맞는 와인을 한 번씩 선택해 주세요.', 'invalid_ranking');
   }
+  const submission = ballotSubmission(request);
+  const key = await submissionKey(participant.token_hash);
+  const payload = submission ? { ranking, appliedSubmissionId: submission.id, submissions: { [key]: submission } } : { ranking };
   let result: BallotRow | null;
   try {
-    // Even identical submissions in one millisecond must advance the ballot version.
+    // Merge session receipts even across legacy writes. Only a new write may advance the version.
     result = await env.DB.prepare(`INSERT INTO answers(activity_id,participant_id,payload,updated_at)
       SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM activities WHERE id=? AND revision=? AND status='open' AND published=0)
         AND EXISTS(SELECT 1 FROM participants WHERE id=?) AND ${activeParticipant} AND ${activePoll(env)}
-      ON CONFLICT(activity_id,participant_id) DO UPDATE SET payload=excluded.payload,
+      ON CONFLICT(activity_id,participant_id) DO UPDATE SET
+        payload=json_patch(json_remove(answers.payload,'$.candidateId','$.appliedSubmissionId'),excluded.payload),
         updated_at=max(excluded.updated_at,coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',answers.updated_at,'+0.001 seconds'),excluded.updated_at))
+      WHERE ? IS NULL OR coalesce(json_extract(answers.payload,?),0) < ?
       RETURNING payload,updated_at`)
-      .bind(id, participant.id, JSON.stringify({ ranking }), new Date().toISOString(), id, revision, participant.id,
-        participant.token_hash, participant.id, Date.now()).first<BallotRow>();
+      .bind(id, participant.id, JSON.stringify(payload), new Date().toISOString(), id, revision, participant.id,
+        participant.token_hash, participant.id, Date.now(), submission?.id ?? null, `$.submissions.${key}.seq`, submission?.seq ?? null).first<BallotRow>();
   } catch (error) {
     if (error instanceof Error && error.message.includes('candidate_missing')) {
       fail(400, '투표 방식에 맞는 와인을 한 번씩 선택해 주세요.', 'invalid_ranking');
     }
     throw error;
   }
+  if (!result && submission) {
+    const current = await env.DB.prepare(`SELECT a.payload,a.updated_at ${participantJoin}
+      JOIN answers a ON a.participant_id=p.id JOIN activities r ON r.id=a.activity_id
+      WHERE p.id=? AND r.id=? AND r.revision=? AND r.status='open' AND r.published=0 AND ${activePoll(env)}`)
+      .bind(participant.token_hash, Date.now(), participant.id, id, revision).first<BallotRow>();
+    if (current) {
+      const { mine, receipt } = await readBallot(participant.token_hash, current);
+      const last = receipt.sessionSubmission;
+      if (last && last.seq >= submission.seq) {
+        if (last.seq === submission.seq && last.id === submission.id && receipt.appliedSubmissionId === submission.id
+          && JSON.stringify(mine?.ranking) === JSON.stringify(ranking)) return json({ ok: true, ...receipt });
+        return json({ ok: false, superseded: true, mine, ...receipt });
+      }
+    }
+  }
   if (!result) {
     sameRevision(await activity(env, id), revision);
     checkParticipantIdentity(participant.id, (await requireParticipant(request, env)).id);
     fail(409, '참여 상태나 와인이 변경되었습니다. 다시 확인해 주세요.', 'activity_closed');
   }
-  return json({ ok: true, ballotVersion: await ballotVersion(participant.token_hash, result) });
+  return json({ ok: true, ...(await readBallot(participant.token_hash, result)).receipt });
 }
 async function resultAccess(request: Request, env: Env, a: Activity): Promise<string | null> {
   if (a.status !== 'closed' || !a.published || a.result_visibility === 'private') fail(403, '결과가 아직 공개되지 않았습니다.', 'results_unpublished');

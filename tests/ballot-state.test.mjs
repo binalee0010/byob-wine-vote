@@ -12,6 +12,39 @@ const ack = ballotVersion => ({ type: 'ack', ballotVersion });
 const run = (state, ...events) => events.reduce(updateBallot, state);
 const start = run(initialBallot(), poll('a1'), detail('a', 'a1'));
 
+test('a pre-commit snapshot cannot retire an unknown PUT or clear an edit back to the saved vote', () => {
+  const submission = { id: 'first-put', seq: 1 };
+  const before = { ...detail('a', 'a1'), appliedSubmissionId: null, sessionSubmission: null };
+  const after = { ...detail('b', 'b1'), appliedSubmissionId: submission.id, sessionSubmission: submission };
+  for (const choice of ['a', 'c']) {
+    const pending = run(start, { ...send('b'), submission }, { type: 'lost' }, edit(choice), before, before);
+    assert.deepEqual(pending.draft?.ranking, [choice]);
+    assert.deepEqual(pending.attempts.map(put => put.submission), [submission]);
+    const restored = run(initialBallot(), poll('a1'), { ...before, restore: structuredClone(pending.draft) });
+    for (const state of [pending, restored]) {
+      const committed = run(state, after);
+      assert.deepEqual(committed.attempts, []);
+      assert.deepEqual(committed.draft.ranking, [choice]);
+      assert.deepEqual(committed.draft.submittedRanking, ['b']);
+    }
+  }
+});
+
+test('only the session receipt covers numbered PUTs, even when another session saves the same ranking', () => {
+  const one = { id: 'first-put', seq: 1 }, two = { id: 'second-put', seq: 2 };
+  const pending = run(start, { ...send('b'), submission: one }, { type: 'lost' },
+    { ...send('c'), submission: two }, { type: 'lost' }, edit('a'));
+  const foreign = run(pending, { ...detail('c', 'other'), appliedSubmissionId: 'other-put', sessionSubmission: null });
+  assert.deepEqual(foreign.attempts.map(put => put.submission), [one, two]);
+  const first = run(foreign, { ...detail('b', 'b1'), appliedSubmissionId: one.id, sessionSubmission: one });
+  assert.deepEqual(first.attempts.map(put => put.submission), [two]);
+  for (const state of [first, pending]) {
+    const last = run(state, { ...detail('c', 'c1'), appliedSubmissionId: two.id, sessionSubmission: two });
+    assert.deepEqual(last.attempts, []);
+    assert.deepEqual(last.draft.ranking, ['a']);
+  }
+});
+
 test('applied reads advance the sequence even for identical versions, and acknowledgements preserve intervening observations', () => {
   const waiting = run(start, send('b'), poll('a1'), poll('a2'), poll('a2'));
   assert.equal(waiting.sequence, start.sequence + 3);

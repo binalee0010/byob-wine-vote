@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Activity, AdminSettingsPatch, AdminState, CandidateOrder, VotingMethod } from './api';
+import type { Activity, AdminSettingsPatch, AdminState, BallotReceipt, BallotSubmission, CandidateOrder, VotingMethod } from './api';
 import { positiveInteger } from './format';
 
 export function candidateNameValue(input: string, saved: string) { return input === saved ? saved : input.normalize('NFKC').trim(); }
@@ -56,19 +56,24 @@ export function sameRanking(selection: string[], saved?: string[] | null) {
 }
 
 type PutAttempt = {
-  ranking: string[]; acknowledged: boolean; ballotVersion?: string; pollAtSend?: string; observedVersions: string[];
+  ranking: string[]; submission?: BallotSubmission; acknowledged: boolean; ballotVersion?: string; pollAtSend?: string; observedVersions: string[];
 };
-// shortcut: keep the 32 most recent distinct observations per PUT until writes have server-side ordering.
+// shortcut: keep 32 recent observations per PUT until version-only Workers are retired.
 const observationLimit = 32;
 type PendingBallot = {
   submittedRanking: string[] | null; submittedBallotVersion?: string; observedBallotVersion?: string;
   attempts?: PutAttempt[]; sentRanking?: string[]; unresolvedRankings?: string[][]; observedVersions?: string[];
 };
-export function draftMatchesBallot(draft: PendingBallot, saved?: string[], ballotVersion?: string) {
+export function draftMatchesBallot(draft: PendingBallot, saved?: string[], ballotVersion?: string, receipt?: BallotReceipt) {
   if (!saved) return draft.submittedRanking === null;
   if (draft.attempts) {
-    if (draft.attempts.some(put => (!put.acknowledged && sameRanking(saved, put.ranking))
-      || (ballotVersion && put.observedVersions.includes(ballotVersion)))) return true;
+    for (const put of draft.attempts) {
+      if (ballotVersion && put.observedVersions.includes(ballotVersion)) return true;
+      if (put.acknowledged) continue;
+      if (put.submission && receipt?.sessionSubmission !== undefined) {
+        if (put.submission.id === receipt.sessionSubmission?.id && put.submission.id === receipt.appliedSubmissionId) return true;
+      } else if (sameRanking(saved, put.ranking)) return true;
+    }
   } else {
     const unresolved = draft.unresolvedRankings ?? [draft.sentRanking];
     if (Array.isArray(unresolved) && unresolved.some(sent => sameRanking(saved, sent))) return true;
@@ -79,9 +84,9 @@ export function draftMatchesBallot(draft: PendingBallot, saved?: string[], ballo
 }
 
 export type BallotDraft = PendingBallot & { key?: string; ranking: string[] };
-type BallotPoll = { ballotVersion?: string; detailVersion?: string; submitted?: boolean };
+type BallotPoll = BallotReceipt & { detailVersion?: string; submitted?: boolean };
 export type BallotState = {
-  key: string; sequence: number;
+  key: string; sequence: number; submissionSeq: number;
   bootstrap: BallotPoll & { sequence: number };
   confirmed: { sequence: number; ranking: string[] | null; ballotVersion?: string; conflict?: boolean };
   attempts: PutAttempt[];
@@ -89,14 +94,14 @@ export type BallotState = {
   active: boolean;
 };
 export function initialBallot(key = ''): BallotState {
-  return { key, sequence: 0, bootstrap: { sequence: 0 }, confirmed: { sequence: 0, ranking: null },
+  return { key, sequence: 0, submissionSeq: 0, bootstrap: { sequence: 0 }, confirmed: { sequence: 0, ranking: null },
     attempts: [], draft: null, active: false };
 }
 export type BallotEvent =
   | ({ type: 'bootstrap'; key: string } & BallotPoll)
-  | { type: 'detail'; ranking?: string[]; ballotVersion?: string; restore?: BallotDraft | null }
-  | { type: 'edit' | 'send'; ranking: string[] }
-  | { type: 'ack'; ballotVersion?: string }
+  | ({ type: 'detail' | 'superseded'; ranking?: string[]; restore?: BallotDraft | null } & BallotReceipt)
+  | { type: 'edit' | 'send'; ranking: string[]; submission?: BallotSubmission }
+  | ({ type: 'ack' } & BallotReceipt)
   | { type: 'reject' | 'lost' };
 
 // Freeze the evidence at the edit. Later polls can inform the next edit, never this one.
@@ -115,18 +120,31 @@ export function updateBallot(state: BallotState, event: BallotEvent): BallotStat
     case 'bootstrap': {
       const { key, ballotVersion, detailVersion, submitted } = event;
       const current = key === state.key ? state : initialBallot(key);
-      return { ...current, sequence, bootstrap: { sequence, ballotVersion, detailVersion, submitted },
+      return { ...current, sequence, submissionSeq: Math.max(current.submissionSeq, event.sessionSubmission?.seq ?? 0),
+        bootstrap: { sequence, ballotVersion, detailVersion, submitted },
         attempts: current.attempts.map(put => put.acknowledged || !ballotVersion || put.observedVersions.at(-1) === ballotVersion
           ? put : { ...put, observedVersions: [...put.observedVersions.filter(v => v !== ballotVersion), ballotVersion].slice(-observationLimit) }) };
     }
+    case 'superseded':
     case 'detail': {
-      const { ranking, ballotVersion, restore } = event;
-      const candidate = restore === undefined ? draft : restore;
-      const next = { ...state, sequence, confirmed: { sequence, ranking: ranking ?? null, ballotVersion },
-        attempts: [], draft: null, active: false };
-      if (!candidate || (candidate.key !== undefined && candidate.key !== state.key) || sameRanking(candidate.ranking, ranking)) return next;
-      const active = restore === undefined && state.active;
-      return active || draftMatchesBallot(candidate, ranking, ballotVersion) ? withDraft(next, candidate.ranking, true) : next;
+      const { ranking, ballotVersion, restore, sessionSubmission } = event;
+      let candidate = restore === undefined ? draft : restore;
+      if (candidate?.key !== undefined && candidate.key !== state.key) candidate = null;
+      const previous = restore === undefined ? attempts : candidate?.attempts ?? [];
+      // An absent field means a legacy read. Explicit null means no write by this session yet.
+      const pending = sessionSubmission === undefined || event.type === 'superseded' ? [] : previous.filter(put => {
+        if (put.acknowledged || !put.submission) return false;
+        return !sessionSubmission || (put.submission.id !== sessionSubmission.id && put.submission.seq >= sessionSubmission.seq);
+      });
+      const submissionSeq = Math.max(state.submissionSeq, sessionSubmission?.seq ?? 0, previous.at(-1)?.submission?.seq ?? 0);
+      const next = { ...state, sequence, submissionSeq, confirmed: { sequence, ranking: ranking ?? null, ballotVersion },
+        attempts: pending, draft: null, active: false };
+      if (!candidate) return next;
+      // Even a selection equal to this snapshot could be displaced by an outstanding write.
+      if (pending.length) return withDraft(next, candidate.ranking, false);
+      if (sameRanking(candidate.ranking, ranking)) return next;
+      const active = event.type === 'superseded' || (restore === undefined && state.active);
+      return active || draftMatchesBallot(candidate, ranking, ballotVersion, event) ? withDraft(next, candidate.ranking, true) : next;
     }
     case 'edit': {
       const observed = bootstrap.sequence > confirmed.sequence;
@@ -137,8 +155,10 @@ export function updateBallot(state: BallotState, event: BallotEvent): BallotStat
       return withDraft(state, event.ranking, !pending, draft?.sentRanking);
     }
     case 'send': {
-      const put = { ranking: event.ranking, acknowledged: false, pollAtSend: bootstrap.ballotVersion, observedVersions: [] };
-      return withDraft({ ...state, attempts: [...attempts, put] }, event.ranking, false, event.ranking);
+      const put = { ranking: event.ranking, ...(event.submission && { submission: event.submission }),
+        acknowledged: false, pollAtSend: bootstrap.ballotVersion, observedVersions: [] };
+      const submissionSeq = Math.max(state.submissionSeq, event.submission?.seq ?? 0);
+      return withDraft({ ...state, submissionSeq, attempts: [...attempts, put] }, event.ranking, false, event.ranking);
     }
     case 'ack': {
       const sent = attempts.at(-1);
@@ -150,7 +170,9 @@ export function updateBallot(state: BallotState, event: BallotEvent): BallotStat
       const conflict = sent.observedVersions.some((version, index) => index > matched
         && version !== confirmed.ballotVersion && version !== pollAtSend
         && !attempts.some(put => put.acknowledged && put.observedVersions.includes(version)));
-      const next = { ...state, attempts: [...attempts.slice(0, -1).filter(put => !put.acknowledged), ack], active: false, draft: null,
+      const pending = attempts.slice(0, -1).filter(put => !put.acknowledged &&
+        (!event.sessionSubmission || !put.submission || put.submission.seq > event.sessionSubmission.seq));
+      const next = { ...state, attempts: [...pending, ack], active: false, draft: null,
         confirmed: { sequence: state.sequence, ranking: sent.ranking, ballotVersion: event.ballotVersion, conflict } };
       return draft && !sameRanking(draft.ranking, sent.ranking) ? withDraft(next, draft.ranking, false) : next;
     }
@@ -160,7 +182,8 @@ export function updateBallot(state: BallotState, event: BallotEvent): BallotStat
       if (!sent || sent.acknowledged) return state;
       const remaining = attempts.slice(0, -1);
       // An earlier unresolved send of the same ranking already covers every poll during this retry.
-      if (event.type === 'lost' && !remaining.some(put => !put.acknowledged && sameRanking(put.ranking, sent.ranking))) return state;
+      if (event.type === 'lost' && !remaining.some(put => !put.acknowledged && put.submission?.id === sent.submission?.id
+        && sameRanking(put.ranking, sent.ranking))) return state;
       const unresolved = remaining.some(put => !put.acknowledged);
       const conflict = bootstrap.sequence > confirmed.sequence ? bootstrap.ballotVersion !== confirmed.ballotVersion : confirmed.conflict;
       if (draft && !unresolved && !conflict && sameRanking(draft.ranking, confirmed.ranking))
