@@ -23,11 +23,16 @@ function mount(render) {
   };
   return { render() { cursor = 0; globalThis.participantHooks = hooks; const tree = render(); pending.splice(0).forEach(run => run()); return tree; }, close() { slots.forEach(slot => slot.cleanup?.()); } };
 }
-function environment(method = 'winner', saved = null) {
+function sentSubmission(init) {
+  return { id: init.headers['X-Ballot-Submission-Id'], seq: Number(init.headers['X-Ballot-Sequence']) };
+}
+function environment(method = 'winner', saved = null, { ordered = false } = {}) {
   const previous = Object.fromEntries(['window', 'document', 'fetch', 'location', 'sessionStorage', 'clearTimeout', 'participantHooks'].map(key => [key, globalThis[key]]));
   const polls = [], timers = new Map(), storage = new Map(), requests = []; let nextTimer = 0;
   globalThis.sessionStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
   globalThis.window = { setTimeout(fn, delay) { const id = ++nextTimer; if ([3000, 6000, 12000, 24000, 30000].includes(delay)) { polls.push(id); timers.set(id, fn); } return id; }, clearTimeout(id) { timers.delete(id); }, requestAnimationFrame() {} };
+  const counters = new Map();
+  window.localStorage = { getItem: key => counters.get(key) ?? null, setItem: (key, value) => counters.set(key, value) };
   globalThis.clearTimeout = window.clearTimeout;
   globalThis.document = { getElementById: () => null, addEventListener() {}, removeEventListener() {} };
   globalThis.location = { pathname: '/v/poll' };
@@ -36,10 +41,11 @@ function environment(method = 'winner', saved = null) {
     activity: { id: 'byob', title: '질문', revision: 2, status: 'open', started: true, published: false, resultVisibility: 'private', votingMethod: method, rankPoints: [5, 2] },
     participant: { id: 'joined', name: '참가자', submitted: { byob: !!saved }, draftSessionKey: 'a'.repeat(64) },
     get saved() { return saved; },
-    set saved(value) { saved = value; revision++; },
+    set saved(value) { saved = value; revision++; if (ordered) this.participant.appliedSubmissionId = null; },
     get ballotVersion() { return saved ? 'ballot-' + revision : undefined; },
     bootstrapFailure: false, saveFailure: false,
   };
+  if (ordered) Object.assign(state.participant, { sessionSubmission: null, appliedSubmissionId: null });
   const candidates = ['a', 'b', 'c'].map((id, index) => ({ id, name: id, number: index + 1, photoUrl: null }));
   state.candidates = candidates;
   globalThis.fetch = async (path, init) => {
@@ -61,16 +67,23 @@ function environment(method = 'winner', saved = null) {
     }
     if (init.method === 'GET' && state.activity.status !== 'open') return Response.json({ error: '투표 마감', code: 'activity_unavailable' }, { status: 403 });
     if (init.method === 'GET' && state.detailFailure) return Response.json({ error: '상세 조회 실패' }, { status: 503 });
-    if (init.method === 'GET') return Response.json({ activity: state.activity, participantId: state.participant?.id, draftSessionKey: state.participant?.draftSessionKey, ballotVersion, candidates, selectionCount: method === 'full' ? candidates.length : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
+    const receipt = () => ({ sessionSubmission: state.participant?.sessionSubmission, appliedSubmissionId: state.participant?.appliedSubmissionId, ballotVersion: state.ballotVersion });
+    if (init.method === 'GET') return Response.json({ activity: state.activity, participantId: state.participant?.id, draftSessionKey: state.participant?.draftSessionKey, ...receipt(), candidates, selectionCount: method === 'full' ? candidates.length : method === 'winner' ? 1 : 2, mine: state.saved ? { ranking: state.saved } : null });
     const { expectedDraftSessionKey } = JSON.parse(init.body);
     if (expectedDraftSessionKey !== undefined && expectedDraftSessionKey !== state.participant.draftSessionKey)
       return Response.json({ error: '참여 세션이 변경되었습니다.', code: 'participant_changed' }, { status: 409 });
     if (state.activity.status !== 'open') return Response.json({ error: '투표 마감', code: 'activity_closed' }, { status: 409 });
     if (state.saveFailure) return Response.json({ error: '실제 저장 실패' }, { status: state.saveFailure === true ? 503 : state.saveFailure });
+    const submission = sentSubmission(init);
+    if (ordered && submission.seq <= (state.participant.sessionSubmission?.seq ?? 0)) {
+      if (submission.id === state.participant.appliedSubmissionId) return Response.json({ ok: true, ...receipt() });
+      return Response.json({ ok: false, superseded: true, mine: { ranking: saved }, ...receipt() });
+    }
     state.saved = JSON.parse(init.body).ranking;
+    if (ordered) Object.assign(state.participant, { sessionSubmission: submission, appliedSubmissionId: submission.id });
     state.participant = { ...state.participant, submitted: { byob: true } };
     if (state.lostResponse) throw new Error('lost response');
-    return Response.json({ ok: true, ballotVersion: state.ballotVersion });
+    return Response.json({ ok: true, ...receipt() });
   };
   return { state, storage, polls, requests, async poll() { let id; do { id = polls.shift(); } while (id !== undefined && !timers.has(id)); assert.ok(id !== undefined, 'an active poll is scheduled'); const fn = timers.get(id); timers.delete(id); await fn(); await settle(); }, restore() { Object.assign(globalThis, previous); } };
 }
@@ -108,4 +121,4 @@ function ranking(app, method) {
 const submit = app => nodes(app.render().tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
 const hasText = (app, text) => JSON.stringify(app.render().tree).includes(text);
 
-export { App, mount, nodes, named, settle, environment, open, choose, ranking, submit, hasText };
+export { App, mount, nodes, named, settle, environment, open, choose, ranking, submit, hasText, sentSubmission };

@@ -14,6 +14,9 @@ async function participation(admin) {
   return { expectedRosterRevision: rosterRevision, expectedSubmittedCount: submittedCount };
 }
 const vote = (participant, ranking, revision) => participant(`${detail}/answer`, 'PUT', { ranking, revision });
+const ballotHeaders = ({ id, seq }) => ({ 'X-Ballot-Submission-Id': id, 'X-Ballot-Sequence': String(seq) });
+const numberedVote = (person, ranking, submission) => person(detail + '/answer', 'PUT', { ranking, revision: 0 },
+  { headers: ballotHeaders(submission) });
 const getAdmin = async admin => {
   const response = await admin('/api/admin/state');
   assert.equal(response.status, 200);
@@ -133,6 +136,120 @@ test('detail rejects a ballot moved before the answer read and a session replace
     assert.equal(replaced.status, 401);
     assert.equal((await replaced.json()).code, 'unauthorized');
     assert.deepEqual((await person(detail)).body.mine, current.mine);
+  } finally { await mf.dispose(); }
+});
+
+test('a late ballot PUT cannot overwrite a later-confirmed vote, including after a different device or legacy vote', async () => {
+  const { mf, db } = await createApp();
+  try {
+    const admin = client(mf), phone = client(mf), other = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    const a = (await addName(admin, 'A')).id, b = (await addName(admin, 'B')).id;
+    await admin(config, 'PATCH', { votingMethod: 'winner', revision: 0 });
+    assert.equal((await control(admin, 'open', 0)).status, 200);
+    const joined = await phone('/api/session', 'POST', { name: 'Shared' });
+    assert.equal((await other('/api/session', 'POST', { name: 'Shared' })).body.participant.id, joined.body.participant.id);
+    const old = { id: crypto.randomUUID(), seq: Date.now() }, latest = { id: crypto.randomUUID(), seq: old.seq + 1 };
+    const fresh = { id: crypto.randomUUID(), seq: 1 };
+    const row = () => db.prepare("SELECT payload,updated_at FROM answers WHERE activity_id='byob'").first();
+    // Let the second request finish after the first has passed its checks, just before its D1 write.
+    let saved, confirmed;
+    const DB = { prepare(sql) {
+      const statement = db.prepare(sql);
+      if (!sql.startsWith('INSERT INTO answers')) return statement;
+      return { bind: (...args) => ({ first: async () => {
+        saved = await numberedVote(phone, [b], latest);
+        confirmed = await row();
+        return statement.bind(...args).first();
+      } }) };
+    } };
+    const response = await worker.fetch(new Request('https://vote.test' + detail + '/answer', {
+      method: 'PUT', body: JSON.stringify({ ranking: [a], revision: 0 }),
+      headers: { ...ballotHeaders(old), Cookie: joined.headers.get('set-cookie').split(';')[0], Origin: 'https://vote.test', 'Content-Type': 'application/json' }
+    }), { DB });
+    assert.equal(saved.status, 200);
+    assert.deepEqual((await phone(detail)).body.mine, { ranking: [b] });
+    assert.deepEqual(await row(), confirmed);
+    assert.equal(response.status, 200);
+    const late = await response.json();
+    assert.equal(late.superseded, true);
+    assert.deepEqual(late.mine, { ranking: [b] });
+    assert.deepEqual(late.sessionSubmission, latest);
+    assert.equal(late.ballotVersion, saved.body.ballotVersion);
+    for (const response of [saved.body, (await phone(detail)).body, (await phone('/api/bootstrap')).body.participant]) {
+      assert.equal(response.appliedSubmissionId, latest.id);
+      assert.deepEqual(response.sessionSubmission, latest);
+      assert.equal(response.ballotVersion, saved.body.ballotVersion);
+    }
+    const retry = await numberedVote(phone, [b], latest);
+    assert.equal(retry.body.ok, true);
+    assert.equal(retry.body.ballotVersion, saved.body.ballotVersion);
+    assert.equal((await numberedVote(phone, [a], { ...latest, id: crypto.randomUUID() })).body.superseded, true);
+    assert.equal((await numberedVote(phone, [a], latest)).body.superseded, true);
+    assert.deepEqual(await row(), confirmed);
+
+    const otherDetail = (await other(detail)).body;
+    assert.equal(otherDetail.sessionSubmission, null);
+    assert.equal(otherDetail.appliedSubmissionId, latest.id);
+    assert.deepEqual((await numberedVote(other, [a], fresh)).body.sessionSubmission, fresh);
+    const replaced = await row();
+    const replay = await numberedVote(phone, [b], latest);
+    assert.equal(replay.body.superseded, true);
+    assert.equal(replay.body.appliedSubmissionId, fresh.id);
+    assert.deepEqual(replay.body.sessionSubmission, latest);
+    assert.deepEqual((await phone(detail)).body.mine, { ranking: [a] });
+    assert.deepEqual(await row(), replaced);
+
+    // The old request shape still writes, but does not erase either device's ordering history.
+    assert.equal((await vote(phone, [b], 0)).status, 200);
+    const legacy = await row();
+    assert.equal((await numberedVote(phone, [a], old)).body.superseded, true);
+    assert.equal((await numberedVote(other, [a], fresh)).body.superseded, true);
+    assert.deepEqual(await row(), legacy);
+    assert.equal((await phone(detail)).body.appliedSubmissionId, null);
+    assert.deepEqual((await other('/api/bootstrap')).body.participant.sessionSubmission, fresh);
+    const next = { id: crypto.randomUUID(), seq: latest.seq + 1 };
+    assert.equal((await numberedVote(phone, [a], next)).body.appliedSubmissionId, next.id);
+    const state = await getAdmin(admin);
+    assert.equal(state.submittedCount, 1);
+    assert.deepEqual(state.byobResults.map(row => [row.id, row.votes]), [[a, 1], [b, 0]]);
+    assert.equal((await control(admin, 'close', 0)).status, 200);
+    assert.equal((await numberedVote(phone, [a], old)).body.code, 'activity_closed');
+    await control(admin, 'publish', 0);
+    const published = (await client(mf)(results)).body;
+    assert.deepEqual(published.rows, state.byobResults);
+    for (const value of [state, published]) {
+      assert.ok(!JSON.stringify(value).includes(next.id));
+      assert.ok(!JSON.stringify(value).includes('submissions'));
+    }
+  } finally { await mf.dispose(); }
+});
+
+test('ordered ballots require both valid headers, old clients still submit without either', async () => {
+  const { mf } = await createApp({ legacy: true });
+  try {
+    const admin = client(mf), person = client(mf);
+    await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD });
+    const wine = (await addName(admin, 'Wine')).id;
+    await control(admin, 'open', 0);
+    await person('/api/session', 'POST', { name: 'Guest' });
+    const id = crypto.randomUUID();
+    for (const [key, number] of [[null, '1'], [id, null], ['', '1'], ['x'.repeat(81), '1'], ['invalid.id', '1'],
+      [id, '0'], [id, '-1'], [id, '1.2'], [id, '1e2'], [id, '9007199254740992']]) {
+      const headers = {};
+      if (key !== null) headers['X-Ballot-Submission-Id'] = key;
+      if (number !== null) headers['X-Ballot-Sequence'] = number;
+      const reply = await person(detail + '/answer', 'PUT', { ranking: [wine], revision: 0 }, { headers });
+      assert.equal(reply.status, 400);
+      assert.equal(reply.body.code, 'invalid_submission');
+    }
+    assert.equal((await person(detail)).body.mine, null);
+    assert.equal((await vote(person, [wine], 0)).status, 200);
+    const first = { id, seq: 1 };
+    assert.deepEqual((await numberedVote(person, [wine], first)).body.sessionSubmission, first);
+    const newer = await numberedVote(person, [wine], { id: crypto.randomUUID(), seq: 2 });
+    assert.equal(newer.body.ok, true);
+    assert.equal((await numberedVote(person, [wine], first)).body.superseded, true);
   } finally { await mf.dispose(); }
 });
 

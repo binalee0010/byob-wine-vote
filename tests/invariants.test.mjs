@@ -133,7 +133,7 @@ async function walk(seed, steps) {
     const { mf, db } = local;
     const admin = client(mf);
     assert.equal((await admin('/api/admin/login', 'POST', { password: TEST_PASSWORD })).status, 200);
-    let ip = 0;
+    let ip = 0, submissionSeq = 0;
     const people = ['가', '나', '다'].map(name => ({ name, request: client(mf), joined: false }));
     const anonymous = { name: 'anonymous', request: client(mf) };
     const current = async () => (await snapshot(db)).activity;
@@ -212,7 +212,9 @@ async function walk(seed, steps) {
         if (r < 0.1) ranking = [...ranking, ranking[0]].filter(Boolean);
         else if (r < 0.2) ranking = ranking.slice(1);
         else if (r < 0.25) ranking = ['missing-candidate', ...ranking.slice(1)];
-        await person.request('/api/activities/byob/answer', 'PUT', { ranking, revision: random() < 0.1 ? state.activity.revision + 1 : state.activity.revision });
+        const seq = ++submissionSeq;
+        await person.request('/api/activities/byob/answer', 'PUT', { ranking, revision: random() < 0.1 ? state.activity.revision + 1 : state.activity.revision },
+          { headers: { 'X-Ballot-Submission-Id': 'walk-put-' + seq, 'X-Ballot-Sequence': String(seq) } });
       },
     };
     const weights = [['addCandidate', 5], ['deleteCandidate', 1], ['method', 2], ['audience', 2], ['open', 3], ['close', 2], ['publish', 2], ['reset', 1], ['resetAll', 0.5], ['rename', 1.5], ['reorder', 1], ['resetWines', 0.3], ['renamePerson', 1], ['finish', 1], ['join', 4], ['vote', 8]];

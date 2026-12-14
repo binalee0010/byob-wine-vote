@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { App, mount, nodes, named, settle, environment, open, choose, ranking, submit, hasText } from './participant-harness.mjs';
+import { App, mount, nodes, named, settle, environment, open, choose, ranking, submit, hasText, sentSubmission } from './participant-harness.mjs';
 
 for (const method of ['winner', 'full', 'custom']) for (const submitted of [false, true]) test(`${method}: ordinary polls and result audience changes preserve ${submitted ? 'edited submitted' : 'unsubmitted'} draft without remounting`, async () => {
   const saved = submitted ? method === 'winner' ? ['a'] : method === 'full' ? ['a', 'b', 'c'] : ['a', 'b'] : null;
@@ -88,6 +88,159 @@ test('a failed detail reload suppresses stale confirmation and backs off indepen
     assert.equal(hasText(app, '상세 조회 실패'), false);
     env.state.participant.detailVersion = 'next'; env.state.saved = ['c']; await tick(3000);
     assert.deepEqual(ranking(app, 'winner'), ['c']);
+  } finally { app?.close(); env.restore(); }
+});
+
+for (const edit of ['a', 'c']) test(`applying a detail read before a late commit keeps the next edit (${edit}) on reload`, async () => {
+  const env = environment('winner', ['a'], { ordered: true }); let app, commit;
+  const original = fetch;
+  try {
+    app = await open();
+    globalThis.fetch = async (path, init) => {
+      if (init.method === 'PUT') {
+        commit = () => original(path, init);
+        throw new Error('timeout before commit');
+      }
+      const snapshot = await original(path, init);
+      if (path.endsWith('/activities/byob')) await commit();
+      return snapshot;
+    };
+    choose(app, 'winner'); await submit(app);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect(edit);
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.deepEqual(env.state.saved, ['b']);
+    assert.equal(hasText(app, '제출 완료'), false);
+    globalThis.fetch = original;
+    app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), [edit]);
+    assert.ok(hasText(app, '수정 중'));
+    assert.deepEqual(JSON.parse([...env.storage.values()][0]).submittedRanking, ['b']);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 1);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('an unknown PUT keeps its ID and sequence through reload, lost and rejected retries, then a new vote advances both', async () => {
+  const env = environment('winner', ['a'], { ordered: true }); let app;
+  const original = fetch, sent = [];
+  globalThis.fetch = (path, init) => {
+    if (init.method === 'PUT') sent.push(sentSubmission(init));
+    return original(path, init);
+  };
+  try {
+    const previous = { id: crypto.randomUUID(), seq: Date.now() + 10000 };
+    Object.assign(env.state.participant, { sessionSubmission: previous, appliedSubmissionId: previous.id });
+    app = await open(); choose(app, 'winner');
+    for (const status of [503, 503, 409]) {
+      env.state.saveFailure = status;
+      await submit(app); app.close(); app = await open();
+      assert.deepEqual(ranking(app, 'winner'), ['b']);
+    }
+    env.state.saveFailure = false;
+    await submit(app);
+    assert.match(sent[0].id, /^[a-f0-9-]{36}$/);
+    assert.ok(sent[0].seq > previous.seq);
+    assert.deepEqual(sent, Array(4).fill(sent[0]));
+    assert.equal(env.storage.size, 0);
+    app.close(); app = await open(); await submit(app);
+    assert.notEqual(sent[4].id, sent[0].id);
+    assert.ok(sent[4].seq > sent[0].seq);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a delayed PUT across reload cannot replace the later confirmed ballot', async () => {
+  const env = environment('winner', ['a'], { ordered: true }); let app, late;
+  const original = fetch, sent = [];
+  globalThis.fetch = async (path, init) => {
+    if (init.method === 'PUT') {
+      sent.push(sentSubmission(init));
+      if (!late) { late = () => original(path, init); throw new Error('timeout'); }
+    }
+    return original(path, init);
+  };
+  try {
+    app = await open(); choose(app, 'winner'); await submit(app);
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    app.close(); app = await open();
+    await submit(app);
+    assert.ok(sent[1].seq > sent[0].seq);
+    assert.notEqual(sent[1].id, sent[0].id);
+    const version = env.state.ballotVersion;
+    assert.equal((await (await late()).json()).superseded, true);
+    await env.poll(); app.render(); await settle();
+    assert.equal(env.state.ballotVersion, version);
+    assert.deepEqual(env.state.saved, ['c']);
+    assert.deepEqual(ranking(app, 'winner'), ['c']);
+    assert.equal(env.storage.size, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a late PUT from a storage-blocked tab cannot outrank a subsequent vote after storage recovers', async t => {
+  const env = environment('winner', ['a'], { ordered: true }); let app, late, now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const original = fetch, storage = window.localStorage;
+  try {
+    window.localStorage = { getItem() { throw new Error('blocked'); } };
+    app = await open(); choose(app, 'winner');
+    globalThis.fetch = async (path, init) => {
+      if (init.method !== 'PUT') return original(path, init);
+      late = () => original(path, init); throw new Error('timeout');
+    };
+    await submit(app); app.close();
+    now++; window.localStorage = storage; globalThis.fetch = original;
+    // A new tab shares this login, but has no copy of the other tab's draft.
+    env.storage.clear(); app = await open();
+    named(app.render().tree, 'SingleWineBallot').props.onSelect('c');
+    await submit(app); await late();
+    assert.deepEqual(env.state.saved, ['c']);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('a superseded response preserves the selection and requires an explicit new submission', async () => {
+  const env = environment('winner', ['a'], { ordered: true }); let app;
+  const original = fetch, newer = { id: crypto.randomUUID(), seq: Date.now() + 10000 };
+  let reservations = 0;
+  window.navigator = { locks: { async request(_key, reserve) { reservations++; return reserve(); } } };
+  try {
+    app = await open(); choose(app, 'winner');
+    globalThis.fetch = (path, init) => {
+      if (init.method === 'PUT') {
+        env.state.saved = ['c'];
+        Object.assign(env.state.participant, { sessionSubmission: newer, appliedSubmissionId: newer.id });
+      }
+      return original(path, init);
+    };
+    await submit(app);
+    assert.ok(hasText(app, '더 최근에 제출된 표'));
+    assert.doesNotMatch(JSON.stringify(app.render().tree), /제출 완료|투표를 저장했습니다|요청을 처리하지 못했습니다/);
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.deepEqual(env.state.saved, ['c']);
+    globalThis.fetch = original; app.close(); app = await open();
+    assert.deepEqual(ranking(app, 'winner'), ['b']);
+    assert.equal(env.requests.filter(([, verb]) => verb === 'PUT').length, 1);
+    await submit(app);
+    assert.equal(reservations, 2);
+    assert.ok(env.state.participant.sessionSubmission.seq > newer.seq);
+    assert.deepEqual(env.state.saved, ['b']);
+    assert.equal(env.storage.size, 0);
+  } finally { app?.close(); env.restore(); }
+});
+
+test('the new client sends legacy-compatible JSON and reconciles a lost reply without receipt fields', async () => {
+  const env = environment('winner', ['a']); let app, put;
+  const original = fetch;
+  globalThis.fetch = (path, init) => {
+    if (init.method === 'PUT') put = init;
+    return original(path, init);
+  };
+  try {
+    app = await open(); choose(app, 'winner'); env.state.lostResponse = true;
+    await submit(app);
+    assert.ok(sentSubmission(put).id && sentSubmission(put).seq > 0);
+    assert.deepEqual(JSON.parse(put.body), { ranking: ['b'], revision: 2, expectedParticipantId: 'joined', expectedDraftSessionKey: env.state.participant.draftSessionKey });
+    await env.poll(); app.render(); await settle(); app.render();
+    assert.ok(hasText(app, '제출 완료'));
+    assert.equal(env.storage.size, 0);
+    assert.deepEqual(env.state.saved, ['b']);
   } finally { app?.close(); env.restore(); }
 });
 

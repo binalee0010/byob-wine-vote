@@ -297,8 +297,79 @@ test('only an unresolved send can explain a conflicting ballot version, even whe
   }), runs(200));
 });
 
+test('pre-commit reads and reloads retain exactly the PUTs beyond this session’s last receipt', async () => {
+  const bundle = await build({ entryPoints: ['src/forms.ts'], bundle: true, write: false, format: 'esm', platform: 'browser' });
+  const { initialBallot, updateBallot } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+  const choice = fc.constantFrom('a', 'b', 'c');
+  fc.assert(fc.property(fc.array(choice, { minLength: 1, maxLength: 8 }), choice, fc.array(fc.nat(8), { maxLength: 12 }), (votes, edit, reads) => {
+    const puts = votes.map((_, i) => ({ id: 'submission-' + i, seq: i + 1 }));
+    let state = initialBallot('session');
+    for (const [i, vote] of votes.entries()) {
+      state = updateBallot(state, { type: 'send', ranking: [vote], submission: puts[i] });
+      state = updateBallot(state, { type: 'lost' });
+    }
+    state = updateBallot(state, { type: 'edit', ranking: [edit] });
+    // Partial commits can skip earlier requests and several reads may return the same snapshot.
+    for (const n of [0, ...reads.filter(n => n < votes.length).sort((a, b) => a - b), votes.length]) {
+      const receipt = puts[n - 1] ?? null;
+      const detail = { type: 'detail', ranking: [votes[n - 1] ?? 'a'], ballotVersion: 'v' + n,
+        appliedSubmissionId: receipt?.id ?? null, sessionSubmission: receipt };
+      const live = updateBallot(state, detail);
+      const restored = updateBallot(initialBallot('session'), { ...detail, restore: structuredClone(state.draft) });
+      for (const result of [live, restored]) {
+        assert.deepEqual(result.attempts.map(put => put.submission), puts.slice(n));
+        assert.deepEqual(result.draft?.ranking ?? result.confirmed.ranking, [edit]);
+        if (n < votes.length) assert.ok(result.draft);
+      }
+      state = restored;
+    }
+  }), runs(200));
+});
+
+test('any arrival order of two same-name sessions, duplicate deliveries and a legacy vote respects each session’s sequence', async () => {
+  const { mf } = await createApp({ bindings: { SUPERADMIN_EMAIL: OWNER } });
+  try {
+    const owner = await ownerClient(mf);
+    const created = await owner('/api/members/polls', 'POST', { title: 'Ballot order', requestId: 'ballot-order-poll' });
+    const base = '/v/' + created.body.poll.slug + '/api';
+    const wines = [];
+    for (const name of ['A', 'B']) {
+      const added = await owner(base + '/admin/candidates', 'POST', { name, requestId: 'wine-order-' + name, revision: 0 });
+      wines.push(added.body.candidate.id);
+    }
+    assert.equal((await owner(base + '/admin/activities/byob/state', 'POST', { action: 'open', revision: 0 })).status, 200);
+    const deliveries = fc.shuffledSubarray([0, 1, 2, 3, 4, 5, 4, 1, -1], { minLength: 9 });
+    let round = 0;
+    await fc.assert(fc.asyncProperty(deliveries, fc.integer({ min: 10, max: 1_000_000 }), async (order, offset) => {
+      const devices = [client(mf), client(mf)], name = 'Guest ' + ++round;
+      for (const device of devices) assert.equal((await device(base + '/session', 'POST', { name })).status, 200);
+      const last = [null, null];
+      let current;
+      for (const i of order) {
+        const who = i > 2 ? 1 : 0;
+        const submission = i < 0 ? null : { id: 'submission-' + i, seq: who ? i - 2 : offset + i };
+        const ranking = i % 2 ? wines : wines.toReversed();
+        const headers = submission ? { 'X-Ballot-Submission-Id': submission.id, 'X-Ballot-Sequence': String(submission.seq) } : {};
+        const response = await devices[who](base + '/activities/byob/answer', 'PUT', { ranking, revision: 0 }, { headers });
+        assert.equal(response.status, 200);
+        if (!submission || submission.seq > (last[who]?.seq ?? 0)) {
+          if (submission) last[who] = submission;
+          current = { ranking, id: submission?.id ?? null };
+        }
+        assert.equal(response.body.ok, current.id === (submission?.id ?? null));
+        assert.equal(response.body.appliedSubmissionId, current.id);
+        assert.deepEqual(response.body.sessionSubmission, last[who]);
+        const other = (await devices[1 - who](base + '/activities/byob')).body;
+        assert.deepEqual(other.mine, { ranking: current.ranking });
+        assert.equal(other.appliedSubmissionId, current.id);
+        assert.deepEqual(other.sessionSubmission, last[1 - who]);
+      }
+    }), runs(16));
+  } finally { await mf.dispose(); }
+});
+
 test('ballot interleavings preserve the latest edit, truthful submission status and session isolation', async t => {
-  const { environment, open, named, ranking, settle, submit } = await import('./participant-harness.mjs');
+  const { environment, open, named, ranking, settle, submit, sentSubmission } = await import('./participant-harness.mjs');
   let now = 100000;
   t.mock.method(Date, 'now', () => now);
   const step = fc.constantFrom('edit a', 'edit b', 'edit c', 'edit b', 'send', 'send', 'commit', 'commit oldest',
@@ -307,6 +378,8 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
   const prefix = fc.constantFrom([], ['edit b', 'other c', 'detail'], ['edit b', 'send', 'lose', 'edit c', 'login'],
     ['start detail', 'read poll', 'other b', 'detail', 'deliver poll', 'edit c', 'detail'],
     ['edit b', 'send', 'lose', 'edit c', 'commit', 'reload'],
+    ['edit b', 'send', 'lose', 'edit a', 'read detail', 'commit', 'detail', 'reload'],
+    ['edit b', 'send', 'lose', 'edit c', 'send', 'commit', 'ack', 'commit oldest'],
     ['edit b', 'send', 'commit', 'other a', 'poll', 'poll failure', 'ack', 'edit c'],
     ['edit b', 'send', 'commit', 'other a', 'poll', 'poll failure', 'ack', 'edit b', 'send', 'reject', 'reload'],
     ['edit b', 'poll failure', 'send', 'commit', 'ack', 'edit a', 'send', 'close', 'reject', 'reopen'],
@@ -315,28 +388,31 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
   async function runSchedule(method, steps) {
     const order = id => ({ a: ['a', 'b', 'c'], b: ['b', 'c', 'a'], c: ['c', 'a', 'b'] })[id]
       .slice(0, method === 'winner' ? 1 : method === 'custom' ? 2 : 3);
-    const env = environment(method, order('a')), { state } = env;
+    const env = environment(method, order('a'), { ordered: true }), { state } = env;
     const original = fetch;
-    const snapshot = (choice, version) => ({ choice, version, token: state.ballotVersion });
+    const snapshot = (choice, version) => ({ choice, version, token: state.ballotVersion,
+      applied: state.participant.appliedSubmissionId, seq: state.participant.sessionSubmission?.seq ?? 0 });
     let server = snapshot('a', 0), sessions = 0, changes = 0;
     const invalidate = () => { state.participant.detailVersion = 'detail-' + ++changes; };
     invalidate();
 
     // Only supersession uses commit order. Conflicts depend on delivered opaque tokens.
     let confirmed = server, seen = 0, awaiting = false, conflict = false, intent, restoring = true;
-    const uncertain = new Set(), delivered = new Set();
+    const uncertain = new Map(), delivered = new Set();
+    let issued = 0;
     const remember = (choice, sending = false) => {
       const pending = uncertain.size || awaiting || conflict;
       intent = !sending && !pending && choice === confirmed.choice ? null
-        : { choice, active: !sending && !pending, seen, possible: new Set(uncertain), key: state.participant.draftSessionKey };
+        : { choice, active: !sending && !pending, seen, possible: new Set(uncertain.keys()), key: state.participant.draftSessionKey };
     };
     const confirm = ballot => {
       seen = Math.max(seen, ballot.version);
       delivered.add(ballot.token);
-      confirmed = ballot; awaiting = conflict = false; uncertain.clear();
+      confirmed = ballot; awaiting = conflict = false;
+      for (const [id, seq] of uncertain) if (seq <= ballot.seq) uncertain.delete(id);
       if (intent) {
-        const superseded = ballot.version > intent.seen && !intent.possible.has(ballot.choice);
-        if (intent.choice === ballot.choice || (superseded && (restoring || !intent.active))) intent = null;
+        const superseded = ballot.version > intent.seen && !intent.possible.has(ballot.applied);
+        if (!uncertain.size && (intent.choice === ballot.choice || (superseded && (restoring || !intent.active)))) intent = null;
         else remember(intent.choice);
       }
       restoring = false;
@@ -381,21 +457,20 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
         detail.reply = await original(detail.path, detail.init);
       }
       if (action === 'read detail') return;
-      if (detail.reply.ok && detail.since === lastDetailVersion) {
-        // Astra P2-2: only an applied pre-commit snapshot retires a still-uncertain PUT.
-        fc.pre(!detail.commitSinceRead);
-        writes.length = 0;
-        confirm(detail.snapshot);
-      }
+      if (detail.reply.ok && detail.since === lastDetailVersion) confirm(detail.snapshot);
       detail.resolve(detail.reply); detail = null;
       await settle();
     };
     const deliver = async kind => {
       if (kind === 'lose') {
-        uncertain.add(intent.choice); intent.possible.add(intent.choice);
+        uncertain.set(request.submission.id, request.submission.seq); intent.possible.add(request.submission.id);
         request.reject(new Error('lost reply'));
+      } else if (kind === 'ack' && request.superseded) {
+        intent.seen = request.committed.version;
+        confirm(request.committed);
+        request.resolve(request.reply);
       } else if (kind === 'ack') {
-        writes.length = 0; // A3 excludes older writes only once a newer PUT is acknowledged.
+        uncertain.clear();
         confirmed = request.committed; seen = Math.max(seen, confirmed.version);
         delivered.add(confirmed.token);
         conflict = false;
@@ -429,15 +504,26 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
           const body = JSON.parse(request.init.body);
           assert.deepEqual(body.ranking, order(choice));
           assert.equal(body.expectedDraftSessionKey, intent.key);
+          request.submission = sentSubmission(request.init);
+          const { id, seq } = request.submission;
+          if (uncertain.has(id)) assert.equal(seq, uncertain.get(id));
+          else { assert.ok(seq > issued); issued = seq; }
           request.choice = choice;
           writes.push(request);
         } else if ((action === 'commit' || action === 'commit oldest') && writes.length && state.activity.status === 'open') {
           const write = action === 'commit oldest' ? writes.shift() : writes.pop();
           write.reply = await original(write.path, write.init);
           assert.equal(write.reply.status, 200);
-          write.committed = server = snapshot(write.choice, server.version + 1);
-          if (detail?.snapshot) detail.commitSinceRead = true;
-          invalidate();
+          if (write.submission.seq > server.seq) {
+            server = snapshot(write.choice, server.version + 1);
+            assert.equal(server.applied, write.submission.id);
+            invalidate();
+          } else {
+            write.superseded = write.submission.id !== server.applied;
+            assert.equal(state.ballotVersion, server.token);
+            assert.deepEqual(state.saved, order(server.choice));
+          }
+          write.committed = server;
         } else if ((action === 'ack' && request?.committed && !poll) || (action === 'reject' && request && !request.committed) || (action === 'lose' && request)) {
           await deliver(action);
         } else if (action.startsWith('other') && state.activity.status === 'open') {
@@ -452,6 +538,7 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
           if (action === 'reload') { app.close(); app = await open(); }
           else {
             state.participant.draftSessionKey = (++sessions).toString(16).padStart(64, '0');
+            state.participant.sessionSubmission = null; server = { ...server, seq: 0 }; issued = 0;
             intent = null; writes.length = 0; uncertain.clear(); delivered.clear();
             await env.poll();
             // Check before a matching detail can mask a leaked draft or PUT from the old session.
@@ -504,15 +591,22 @@ test('ballot interleavings preserve the latest edit, truthful submission status 
     }
   });
 
-  await t.test('two lost responses allow the first PUT to commit last without replacing the newest edit', async () => {
+  await t.test('two lost responses cannot let the first PUT replace the second or the newest edit', async () => {
     const result = await runSchedule('winner', ['edit b', 'send', 'lose', 'edit c', 'send', 'commit', 'lose',
       'edit a', 'commit oldest', 'reload']);
-    assert.deepEqual(result, { saved: ['b'], selected: ['a'] });
+    assert.deepEqual(result, { saved: ['c'], selected: ['a'] });
+  });
+
+  await t.test('a late PUT cannot replace a confirmed vote', async () => {
+    const result = await runSchedule('winner', ['edit b', 'send', 'lose', 'edit c', 'send', 'commit', 'ack', 'commit oldest']);
+    assert.deepEqual(result, { saved: ['c'], selected: ['c'] });
   });
 
   for (const [name, schedule] of [
     ['after a rejected retry', ['send', 'reject', 'commit']],
     ['before a retry is rejected', ['send', 'commit oldest', 'reject']],
+    ['after a pre-commit detail snapshot is applied', ['read detail', 'detail', 'commit']],
+    ['between reading and applying a detail snapshot', ['read detail', 'commit', 'detail']],
     ['after a discarded detail snapshot', ['read detail', 'other a', 'poll', 'detail', 'commit']],
     ['before a stale detail snapshot is discarded', ['read detail', 'commit', 'poll', 'detail']],
   ]) await t.test('a lost PUT can still commit ' + name, async () => {
