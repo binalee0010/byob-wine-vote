@@ -198,6 +198,8 @@ main .panel > .notice:last-child { margin-bottom: 0; }
 .rank-actions { display: flex; gap: 2px; }
 .rank-actions button { flex: none; width: 44px; height: 44px; padding: 0; border: 0; background: transparent; font-size: 20px; }
 .rank-actions button:disabled { background: transparent; }
+.ranked-ballot .rank-actions button:enabled, .rank-ghost:not(.custom-rank-summary-row) .rank-actions button:enabled { color: var(--wine); font-weight: 700; }
+.ranked-ballot .rank-actions button:disabled, .rank-ghost:not(.custom-rank-summary-row) .rank-actions button:disabled { visibility: hidden; }
 .rank-announcement, .compact-single-ballot legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .wine-number { display: grid; place-items: center; min-height: 44px; padding: 4px; background: var(--soft); color: var(--muted); text-align: center; }
@@ -282,6 +284,9 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 50%, transparent); 
 .member-reset-result:focus { outline: 3px solid var(--focus); outline-offset: 2px; }
 .member-polls .site-header, .admin-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .member-polls .site-header button { flex-shrink: 0; }
+.member-polls-heading { position: relative; padding-right: 100px; margin-bottom: 16px; }
+.member-polls-heading .new-poll-shortcut { position: absolute; right: 0; top: 50%; transform: translateY(-50%); padding: 8px 5px; border: 0; background: transparent; color: var(--wine); font-size: 14px; }
+.member-polls-heading .new-poll-shortcut:disabled { color: var(--muted); }
 .member-polls fieldset > button { margin-top: 16px; }
 .member-settings-dialog { width: min(680px, calc(100% - 24px)); padding: 24px; overflow-y: auto; }
 .member-settings-dialog > .member-email { margin-top: 16px; }

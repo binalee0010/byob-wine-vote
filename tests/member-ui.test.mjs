@@ -575,6 +575,37 @@ test('an owner suspends a member only after confirming and re-approves a stopped
   } finally { app.close(); restore(); }
 });
 
+for (const result of ['loading', 'empty', 'many', 'error']) test(`new poll shortcut focuses the existing draft without navigating or submitting during ${result}`, async () => {
+  const restore = environment(); const requests = [], actions = [];
+  let loggingOut = false, finishLoading;
+  const polls = Array.from({ length: 16 }, (_, i) => ({ slug: 'poll-' + i, title: '보존된 투표 ' + i, status: 'waiting' }));
+  globalThis.fetch = async (url, init) => {
+    requests.push([url, init.method]);
+    if (result === 'loading') return new Promise(resolve => { finishLoading = resolve; });
+    return result === 'error' ? Response.json({ error: '목록 실패' }, { status: 503 }) : Response.json({ polls: result === 'empty' ? [] : polls });
+  };
+  const onSessionEnded = () => { assert.fail('session remains active'); };
+  const app = mount(() => MemberPolls({ loggingOut, onSessionEnded }));
+  try {
+    app.render(); await settle(); let tree = app.render();
+    const input = nodes(tree).find(node => node.type === 'input');
+    input.props.ref.current = { focus(options) { assert.deepEqual(options, { preventScroll: true }); actions.push('focus'); } };
+    nodes(tree).find(node => node.type === 'section' && node.props.ref).props.ref.current = { scrollIntoView(options) { assert.deepEqual(options, { block: 'start' }); actions.push('scroll'); } };
+    input.props.onChange({ target: { value: '작성 중 제목' } }); tree = app.render();
+    const shortcut = button(tree, '＋ 새 투표');
+    assert.equal(shortcut.props.type, 'button'); assert.equal(shortcut.props.disabled, false);
+    assert.equal(shortcut.props['aria-controls'], input.props.id);
+    shortcut.props.onClick();
+    assert.deepEqual(actions, ['focus', 'scroll']);
+    assert.equal(nodes(app.render()).find(node => node.type === 'input').props.value, '작성 중 제목');
+    assert.equal(nodes(tree).filter(node => node.type === 'li').length, result === 'many' ? 16 : 0);
+    assert.deepEqual(requests, [['/api/members/polls', 'GET']]);
+    assert.deepEqual(location.assignments, []); assert.deepEqual(history.replacements, []); assert.equal(location.hash, '');
+    loggingOut = true; tree = app.render(); assert.equal(button(tree, '＋ 새 투표').props.disabled, true);
+    button(tree, '＋ 새 투표').props.onClick(); assert.deepEqual(actions, ['focus', 'scroll']);
+  } finally { app.close(); finishLoading?.(Response.json({ polls: [] })); await settle(); restore(); }
+});
+
 test('poll list opens independent polls and creates once with a stable retry request ID', async () => {
   const restore = environment(); const requests = []; let fail = true; let settings = 0;
   globalThis.fetch = async (url, init) => {
@@ -583,7 +614,7 @@ test('poll list opens independent polls and creates once with a stable retry req
     return fail ? Response.json({ error: '잠시 후 다시 시도' }, { status: 503 }) : Response.json({ poll: { slug: 'new-poll', title: '여행지', status: 'waiting' } });
   };
   const onSettings = () => { settings++; }; const onSessionEnded = () => { assert.fail('session remains active'); };
-  const app = mount(() => MemberPolls({ onSettings, onSessionEnded }));
+  const app = mount(() => MemberPolls({ onSettings, onSessionEnded, loggingOut: false }));
   try {
     let tree = app.render(); assert.ok(nodes(tree).some(node => node.props?.role === 'status')); await settle(); tree = app.render();
     const sections = nodes(tree).find(node => node.type === 'main').props.children.filter(node => node?.type === 'section');
@@ -603,9 +634,12 @@ test('poll list opens independent polls and creates once with a stable retry req
     assert.equal(nodes(header).filter(node => node.type === 'button' && node.props.children === '로그아웃').length, 1);
     nodes(tree).find(node => node.type === 'input').props.onChange({ target: { value: '여행지' } }); tree = app.render();
     const submit = nodes(tree).find(node => node.type === 'form').props.onSubmit;
-    setMemberCsrfToken('poll-csrf'); const first = submit({ preventDefault }); await submit({ preventDefault }); await first; tree = app.render();
+    setMemberCsrfToken('poll-csrf'); const first = submit({ preventDefault });
+    assert.equal(button(app.render(), '＋ 새 투표').props.disabled, true);
+    await submit({ preventDefault }); await first; tree = app.render();
     assert.equal(requests.filter(([, init]) => init.method === 'POST').length, 1);
     assert.equal(nodes(tree).find(node => node.type === 'input').props.value, '여행지'); assert.equal(button(tree, '투표 만들기').props.disabled, false);
+    assert.equal(button(tree, '＋ 새 투표').props.disabled, false);
     const createNotice = nodes(tree).find(node => node.type?.name === 'Notice' && node.props.children === '잠시 후 다시 시도');
     assert.equal(createNotice?.props.error, true, 'creation failures keep their live alert announcement');
     assert.ok(nodes(nodes(tree).find(node => node.type === 'form')).includes(createNotice), 'creation failures stay inside the creation form');
@@ -615,6 +649,7 @@ test('poll list opens independent polls and creates once with a stable retry req
     assert.equal(posts[0][1].body, posts[1][1].body); assert.equal(JSON.parse(posts[1][1].body).title, '여행지'); assert.ok(JSON.parse(posts[1][1].body).requestId);
     assert.ok(posts.every(([url, init]) => url === '/api/members/polls' && init.headers['X-Member-CSRF'] === 'poll-csrf'));
     assert.deepEqual(globalThis.location.assignments, ['/admin/p/new-poll']); assert.equal(nodes(tree).find(node => node.type === 'form'), undefined);
+    assert.equal(button(tree, '＋ 새 투표').props.disabled, true);
     await submit({ preventDefault }); assert.equal(requests.filter(([, init]) => init.method === 'POST').length, 2);
   } finally { app.close(); restore(); }
 });

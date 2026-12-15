@@ -244,6 +244,31 @@ test('rank controls distinguish duplicate wine names and keep the actual number 
   } finally { app.close(); env.restore(); }
 });
 
+for (const edge of ['first', 'last']) test(`keyboard rank move to ${edge} keeps focus on the same wine's available arrow`, () => {
+  const env = environment(); const focuses = [];
+  const candidates = ['a', 'b', 'c'].map(id => ({ id, name: id, photoUrl: null }));
+  let ranking = ['a', 'b', 'c'];
+  const app = mount(() => RankedBallot({ candidates, ranking, disabled: false, onPhoto() {}, onMove(id, index) {
+    ranking = ranking.filter(value => value !== id); ranking.splice(index, 0, id);
+  } }));
+  try {
+    window.innerHeight = 600;
+    const tree = app.render(), row = nodes(tree).filter(node => node.type === 'li')[1];
+    const buttons = nodes(row).filter(node => node.type === 'button');
+    const clicked = { disabled: false, parentElement: { querySelector(selector) { assert.equal(selector, 'button:not(:disabled)'); return available; } } };
+    const available = { focus(options) { assert.deepEqual(options, { preventScroll: true }); focuses.push('b'); }, getBoundingClientRect: () => ({ top: 100, bottom: 144 }) };
+    document.activeElement = clicked;
+    buttons[edge === 'first' ? 0 : 1].props.onClick({ currentTarget: clicked });
+    clicked.disabled = true;
+    const moved = nodes(app.render()).filter(node => node.type === 'li')[edge === 'first' ? 0 : 2];
+    const controls = nodes(moved).filter(node => node.type === 'button');
+    assert.equal(ranking[edge === 'first' ? 0 : 2], 'b');
+    assert.deepEqual(controls.map(node => node.props.disabled), edge === 'first' ? [true, false] : [false, true]);
+    assert.match(controls[edge === 'first' ? 1 : 0].props['aria-label'], /b/);
+    assert.deepEqual(focuses, ['b']);
+  } finally { app.close(); env.restore(); }
+});
+
 test('the sticky footer excludes hidden drops and scrolls only a covered arrow into view', () => {
   const env = environment(), previous = { getComputedStyle: globalThis.getComputedStyle, cancelAnimationFrame: globalThis.cancelAnimationFrame };
   const candidates = ['a', 'b'].map((id, i) => ({ id, number: i+1, name: id, photoUrl: null }));
